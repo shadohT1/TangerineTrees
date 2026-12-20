@@ -242,6 +242,8 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_READ_ONLY                        0x88B8
 #define GL_TEXTURE_BASE_LEVEL               0x813C
 #define GL_TEXTURE_MAX_LEVEL                0x813D
+#define GL_DEPTH_COMPONENT24                0x81A6
+#define GL_TEXTURE_COMPARE_MODE             0x884C
 #define GL_VERTEX_ARRAY_BINDING             0x85B5
 #define GL_SAMPLER_BINDING                  0x8919
 #define GL_BLEND_DST_RGB                    0x80C8
@@ -2098,6 +2100,10 @@ static const GLuint TEX_ID_BLDRELIEF = 0x5454000Au; // building remaster relief,
 static const GLuint TEX_ID_FXAA = 0x5454000Bu;      // copy of the 3D view for the FXAA pass
 static const GLuint TEX_ID_BLOOM_A = 0x5454000Cu;   // bloom, a quarter of the view: glow, then blurred
 static const GLuint TEX_ID_BLOOM_B = 0x5454000Du;   // bloom's half-blurred step
+static const GLuint TEX_ID_AO_DEPTH = 0x5454000Eu;  // copy of the 3D view's depth for ambient occlusion
+static const GLuint TEX_ID_AO_A = 0x5454000Fu;      // ambient occlusion (r) and its distance (g, b), then blurred
+static const GLuint TEX_ID_AO_B = 0x54540010u;      // ambient occlusion's half-blurred step
+static const GLuint TEX_ID_LUT = 0x54540011u;       // the colour grade's look-up table, as its strip image
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -2605,6 +2611,32 @@ static bool gBloomFailed = false;
 static GLint gBloomW = 0, gBloomH = 0; // TEX_ID_BLOOM_A/B's allocated size (a quarter of the view)
 static GLint gLocBloomTex = -1, gLocBloomMode = -1, gLocBloomDir = -1, gLocBloomSigma = -1, gLocBloomRcp = -1,
 	gLocBloomOrigin = -1, gLocBloomAmount = -1;
+static float gAo = 0.0f;               // ambient occlusion strength, 0..2 (0 = off)
+static float gAoRadius = 1.5f;         // how far occlusion reaches, metres
+static float gSunShadow = 0.0f;        // screen-space sun shadows' strength, 0..1 (0 = off); needs the map's own sun
+static float gAoBias = 0.5f;           // TangerineTrees::SetAoBias: sine of the smallest rise that occludes (30 degrees:
+                                       // the terrain mesh folds less, so its triangles do not outline themselves)
+static int gAoDebug = 0;               // TangerineTrees::SetAoDebug: 1 the occlusion alone (white: none), 2 the facing
+static GLuint gAoProg = 0, gAoFbo = 0;
+static bool gAoFailed = false;
+static GLint gAoW = 0, gAoH = 0;       // TEX_ID_AO_* allocated size (the view's)
+static GLint gLocAoTex = -1, gLocAoMode = -1, gLocAoProj = -1, gLocAoProjOff = -1, gLocAoVp = -1, gLocAoOrigin = -1, gLocAoWin = -1,
+	gLocAoRadius = -1, gLocAoStrength = -1, gLocAoBias = -1, gLocAoSun = -1, gLocAoShadow = -1, gLocAoFade = -1, gLocAoDir = -1;
+static float gAoProj[16] = {};          // the 3D view's projection, taken at the terrain pass
+static GLint gAoVp[4] = {};             // and its viewport (window pixels)
+static bool gAoProjValid = false;       // set by this frame's terrain pass when it is a perspective view
+static float gToneCurve = 0.0f;        // S-shaped tone curve on brightness, 0..1 (0 = off)
+static int gGrade = 0;                 // colour grade: 0 off, else 1 + index into gLutNames
+static float gGradeStrength = 1.0f;    // how much of the grade is mixed in, 0..1
+static std::vector<std::string> gLutNames;   // plugins\TangerineTrees\luts\*.png stems, sorted
+static bool gLutScanned = false;
+static std::vector<uint8_t> gLutRgba;  // the chosen grade's strip, gLutN * gLutN wide and gLutN high
+static int gLutN = 0;
+static bool gLutDirty = false;         // gLutRgba waits to be uploaded (commands do not call OpenGL)
+static GLuint gGradeProg = 0;
+static bool gGradeFailed = false;
+static GLint gLocGradeTex = -1, gLocGradeLut = -1, gLocGradeRcp = -1, gLocGradeOrigin = -1, gLocGradeCurve = -1,
+	gLocGradeAmount = -1, gLocGradeN = -1;
 static GLuint gSceneFbo = 0;          // sky + haze bank: what far terrain and buildings dissolve into
 static bool gSceneValid = false;      // TEX_ID_SCENE holds this frame's view
 static float gMistDist = 0.0f;        // set by the last terrain pass: visibleDistance, or 0 = draw no haze bank
@@ -4290,13 +4322,207 @@ static bool ensureFxaa() {
 	return true;
 }
 
+// Ambient occlusion, horizon based (HBAO): each pixel's position and facing are rebuilt from the depth buffer and the
+// 3D view's projection, and nearby surfaces that rise above its tangent plane within uRadius metres darken it.
+// Mode 0 works it out from the depth copy into r, with the distance (over uFade.y) in g and b for the blur; mode 1 blurs
+// it along uDir, not across a jump in distance; mode 2 is the result, multiplied into the view (or shown alone).
+// Debug view 2: mode 3 writes the rebuilt facing (view space, 0.5 + 0.5 * normal) and mode 4 shows it.
+static const char* kAoFS =
+"#version 330 compatibility\n"
+"uniform sampler2D uTex;\n"
+"uniform int uMode;\n"
+"uniform vec4 uProj;\n"    // projection [0], [5], [10], [14]
+"uniform vec2 uProjOff;\n" // projection [8], [9]
+"uniform vec4 uVp;\n"      // the 3D viewport, window pixels
+"uniform vec2 uOrigin;\n"  // subtracted from gl_FragCoord to give the texel
+"uniform vec2 uWin;\n"     // window position of the copy's first pixel
+"uniform float uRadius;\n"
+"uniform float uStrength;\n"
+"uniform float uBias;\n"   // sine of the smallest rise that occludes: the terrain mesh's shallow folds do not
+"uniform vec2 uFade;\n"    // occlusion fades out over this distance range (the haze)
+"uniform vec2 uDir;\n"
+"uniform vec3 uSun;\n"     // toward the sun, view space
+"uniform float uShadow;\n" // sun shadows' strength, 0 = none
+"out vec4 fragColor;\n"
+"ivec2 size;\n"
+"float depthAt(ivec2 p) { return texelFetch(uTex, clamp(p, ivec2(0), size - 1), 0).r; }\n"
+"vec3 viewPos(ivec2 p, float d) {\n"
+"    vec2 ndc = (vec2(p) + uWin + 0.5 - uVp.xy) / uVp.zw * 2.0 - 1.0;\n"
+"    float dist = uProj.w / (d * 2.0 - 1.0 + uProj.z);\n"
+"    return vec3((ndc + uProjOff) * dist / uProj.xy, -dist);\n"
+"}\n"
+"vec3 posAt(ivec2 p) { return viewPos(p, depthAt(p)); }\n"
+"uint hash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }\n"
+"float decode(vec2 gb) { return (gb.x * 255.0 + gb.y) / 256.0 * uFade.y; }\n"
+"void main() {\n"
+"    size = textureSize(uTex, 0);\n"
+"    ivec2 p = ivec2(gl_FragCoord.xy - uOrigin);\n"
+"    if (uMode == 0 || uMode == 3) {\n"
+"        float d = depthAt(p);\n"
+"        if (d >= 1.0) { fragColor = vec4(1.0); return; }\n"
+"        vec3 P = viewPos(p, d);\n"
+"        float dist = -P.z;\n"
+"        float x = clamp(dist / uFade.y, 0.0, 1.0) * 255.0;\n"
+"        vec2 enc = vec2(floor(x) / 255.0, fract(x));\n"
+"        float rPx = min(uRadius * uProj.x * uVp.z * 0.5 / dist, 64.0);\n"
+"        if (rPx < 1.0 || dist >= uFade.y) { fragColor = vec4(1.0, enc, 1.0); return; }\n"
+"        vec3 R = posAt(p + ivec2(1, 0)), L = posAt(p - ivec2(1, 0)), U = posAt(p + ivec2(0, 1)), D = posAt(p - ivec2(0, 1));\n"
+"        vec3 dx = abs(R.z - P.z) < abs(P.z - L.z) ? R - P : P - L;\n"
+"        vec3 dy = abs(U.z - P.z) < abs(P.z - D.z) ? U - P : P - D;\n"
+"        vec3 N = normalize(cross(dx, dy));\n"
+"        if (dot(N, P) > 0.0) N = -N;\n"
+"        if (uMode == 3) { fragColor = vec4(N * 0.5 + 0.5, 1.0); return; }\n"
+"        uint h = hash(uint(p.x) * 1973u + uint(p.y) * 9277u);\n"
+"        float turn = float(h & 1023u) / 1024.0, jitter = float((h >> 10) & 1023u) / 1024.0;\n"
+"        const int DIRS = 8, STEPS = 4;\n"
+"        float stepPx = rPx / float(STEPS), r2 = uRadius * uRadius, occ = 0.0;\n"
+"        for (int i = 0; i < (uStrength > 0.0 ? DIRS : 0); ++i) {\n"
+"            float a = (float(i) + turn) * 6.2831853 / float(DIRS);\n"
+"            vec2 dir = vec2(cos(a), sin(a));\n"
+"            float horizon = 0.0;\n"
+"            for (int s = 0; s < STEPS; ++s) {\n"
+"                ivec2 q = p + ivec2(round(dir * (1.0 + (float(s) + jitter) * stepPx)));\n"
+"                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) break;\n"
+"                float dq = depthAt(q);\n"
+"                if (dq >= 1.0) continue;\n"
+"                vec3 V = viewPos(q, dq) - P;\n"
+"                float vv = dot(V, V);\n"
+"                horizon = max(horizon, clamp(dot(N, V) * inversesqrt(vv + 1e-6) - uBias, 0.0, 1.0) / (1.0 - uBias) * clamp(1.0 - vv / r2, 0.0, 1.0));\n"
+"            }\n"
+"            occ += horizon;\n"
+"        }\n"
+"        float ao = clamp(1.0 - occ / float(DIRS) * uStrength, 0.0, 1.0);\n"
+"        float nearby = 1.0 - smoothstep(60.0, 120.0, dist);\n" // contact shadows: farther, thin objects shade themselves and the sky's depth is a surface
+"        if (uShadow > 0.0 && nearby > 0.0 && dot(N, uSun) > 0.05) {\n" // a sun-facing surface: march 5 m toward the sun
+"            vec3 Q0 = P + N * (0.02 + dist * 0.002);\n"
+"            for (int s = 1; s <= 16; ++s) {\n"
+"                vec3 Q = Q0 + uSun * ((float(s) - jitter) * (5.0 / 16.0));\n"
+"                if (Q.z > -0.05) break;\n"
+"                vec2 ndc = vec2(uProj.x * Q.x + uProjOff.x * Q.z, uProj.y * Q.y + uProjOff.y * Q.z) / -Q.z;\n"
+"                ivec2 q = ivec2((ndc * 0.5 + 0.5) * uVp.zw + uVp.xy - uWin);\n"
+"                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) break;\n"
+"                float dq = depthAt(q);\n"
+"                if (dq >= 1.0) continue;\n"
+"                float front = -Q.z - uProj.w / (dq * 2.0 - 1.0 + uProj.z);\n" // how far the scene there is in front of the ray
+"                if (front > 0.03 + dist * 0.003 && front < 2.0) { ao *= 1.0 - uShadow * nearby; break; }\n"
+"            }\n"
+"        }\n"
+"        fragColor = vec4(mix(ao, 1.0, smoothstep(uFade.x, uFade.y, dist)), enc, 1.0);\n"
+"    } else if (uMode == 1) {\n"
+"        vec4 c = texelFetch(uTex, p, 0);\n"
+"        float z = decode(c.gb), sum = c.r, wsum = 1.0;\n"
+"        for (int k = -4; k <= 4; ++k) {\n"
+"            if (k == 0) continue;\n"
+"            vec4 t = texelFetch(uTex, clamp(p + ivec2(uDir) * k, ivec2(0), size - 1), 0);\n"
+"            float w = exp(-float(k * k) / 18.0) * clamp(1.0 - abs(decode(t.gb) - z) / max(z, 0.01) * 20.0, 0.0, 1.0);\n"
+"            sum += t.r * w;\n"
+"            wsum += w;\n"
+"        }\n"
+"        fragColor = vec4(sum / wsum, c.gb, 1.0);\n"
+"    } else if (uMode == 4) {\n"
+"        fragColor = vec4(texelFetch(uTex, p, 0).rgb, 1.0);\n"
+"    } else {\n"
+"        fragColor = vec4(vec3(texelFetch(uTex, p, 0).r), 1.0);\n"
+"    }\n"
+"}\n";
+
+// Ambient occlusion rebuilds positions from the depth buffer with the 3D view's own projection, taken while the view is
+// drawn (a perspective one: the commander map's is orthographic).
+static void captureAoView() {
+	glGetFloatv(GL_PROJECTION_MATRIX, gAoProj);
+	glGetIntegerv(GL_VIEWPORT, gAoVp);
+	gAoProjValid = gAoProj[11] == -1.0f && gAoProj[15] == 0.0f && gAoProj[0] > 0.0f && gAoVp[2] > 0 && gAoVp[3] > 0;
+}
+
+static bool ensureAo() {
+	if (gAoFailed) return false;
+	if (gAoProg) return true;
+	gAoProg = glfn.glUniform4fv ? buildProgram(kFxaaVS, kAoFS) : 0;
+	if (gAoProg) glfn.glGenFramebuffers(1, &gAoFbo);
+	if (!gAoProg || !gAoFbo) {
+		gAoFailed = true;
+		print("TangerineTrees: ambient occlusion unavailable on this driver.");
+		return false;
+	}
+	gLocAoTex = glfn.glGetUniformLocation(gAoProg, "uTex");
+	gLocAoMode = glfn.glGetUniformLocation(gAoProg, "uMode");
+	gLocAoProj = glfn.glGetUniformLocation(gAoProg, "uProj");
+	gLocAoProjOff = glfn.glGetUniformLocation(gAoProg, "uProjOff");
+	gLocAoVp = glfn.glGetUniformLocation(gAoProg, "uVp");
+	gLocAoOrigin = glfn.glGetUniformLocation(gAoProg, "uOrigin");
+	gLocAoWin = glfn.glGetUniformLocation(gAoProg, "uWin");
+	gLocAoRadius = glfn.glGetUniformLocation(gAoProg, "uRadius");
+	gLocAoStrength = glfn.glGetUniformLocation(gAoProg, "uStrength");
+	gLocAoBias = glfn.glGetUniformLocation(gAoProg, "uBias");
+	gLocAoSun = glfn.glGetUniformLocation(gAoProg, "uSun");
+	gLocAoShadow = glfn.glGetUniformLocation(gAoProg, "uShadow");
+	gLocAoFade = glfn.glGetUniformLocation(gAoProg, "uFade");
+	gLocAoDir = glfn.glGetUniformLocation(gAoProg, "uDir");
+	return true;
+}
+
+// Colour grading, last of the screen passes: an S-shaped tone curve on brightness (colour kept), then a look-up table in
+// the common strip layout (ReShade's: N*N by N, x = blue * N + red, y = green, row 0 the darkest green) mixed in by
+// uAmount. Unit 7 is the view's copy, unit 6 the table.
+static const char* kGradeFS =
+"#version 330 compatibility\n"
+"uniform sampler2D uTex;\n"
+"uniform sampler2D uLut;\n"
+"uniform vec2 uRcp;\n"
+"uniform vec2 uOrigin;\n"
+"uniform float uCurve;\n"
+"uniform float uAmount;\n"
+"uniform float uN;\n"     // table size, 0 = no table
+"out vec4 fragColor;\n"
+"vec3 lut(vec3 c) {\n"
+"    float b = c.b * (uN - 1.0), b0 = floor(b);\n"
+"    vec2 size = vec2(uN * uN, uN), at = c.rg * (uN - 1.0) + 0.5;\n"
+"    vec3 lo = texture(uLut, (at + vec2(b0 * uN, 0.0)) / size).rgb;\n"
+"    vec3 hi = texture(uLut, (at + vec2(min(b0 + 1.0, uN - 1.0) * uN, 0.0)) / size).rgb;\n"
+"    return mix(lo, hi, b - b0);\n"
+"}\n"
+"void main() {\n"
+"    vec3 c = texture(uTex, (gl_FragCoord.xy - uOrigin) * uRcp).rgb;\n"
+"    if (uCurve > 0.0) {\n"
+"        float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+"        float s = mix(l, l * l * (3.0 - 2.0 * l), uCurve);\n"
+"        c = clamp(c * (s / max(l, 1e-4)), 0.0, 1.0);\n"
+"    }\n"
+"    if (uN > 0.0) c = mix(c, lut(c), uAmount);\n"
+"    fragColor = vec4(c, 1.0);\n"
+"}\n";
+
+static bool ensureGrade() {
+	if (gGradeFailed) return false;
+	if (gGradeProg) return true;
+	gGradeProg = buildProgram(kFxaaVS, kGradeFS);
+	if (!gGradeProg) {
+		gGradeFailed = true;
+		print("TangerineTrees: colour grading unavailable on this driver.");
+		return false;
+	}
+	gLocGradeTex = glfn.glGetUniformLocation(gGradeProg, "uTex");
+	gLocGradeLut = glfn.glGetUniformLocation(gGradeProg, "uLut");
+	gLocGradeRcp = glfn.glGetUniformLocation(gGradeProg, "uRcp");
+	gLocGradeOrigin = glfn.glGetUniformLocation(gGradeProg, "uOrigin");
+	gLocGradeCurve = glfn.glGetUniformLocation(gGradeProg, "uCurve");
+	gLocGradeAmount = glfn.glGetUniformLocation(gGradeProg, "uAmount");
+	gLocGradeN = glfn.glGetUniformLocation(gGradeProg, "uN");
+	return true;
+}
+
+static bool gradeActive() { return gToneCurve > 0.0f || (gGrade > 0 && gLutN > 0 && gGradeStrength > 0.0f); }
+
 // Filters the window rectangle x, y, w, h (GL window coordinates, origin bottom left) of the current draw buffer:
-// FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then bloom (gBloom > 0) added over it. Restores every
-// state it touches.
+// ambient occlusion (gAo > 0) first, then FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then bloom
+// (gBloom > 0) added over it, then the colour grade (tone curve, look-up table). Restores every state it touches.
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
+	const bool ao = (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) && gAoProjValid && ensureAo();
+	gAoProjValid = false; // the next frame's terrain pass sets it again
 	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
 	const bool bloom = gBloom > 0.0f && ensureBloom();
-	if (w < 16 || h < 16 || !(fxaa || sharpen || bloom)) return;
+	const bool grade = gradeActive() && ensureGrade();
+	if (w < 16 || h < 16 || !(ao || fxaa || sharpen || bloom || grade)) return;
 	GLint prevProgram = 0, prevVao = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevSampler = 0;
 	GLint prevReadFbo = 0, prevDrawFbo = 0, prevReadBuf = GL_BACK, prevDrawBuf = GL_BACK;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
@@ -4308,6 +4534,14 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	glGetIntegerv(GL_DRAW_BUFFER, &prevDrawBuf);
 	glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_POLYGON_BIT | GL_TEXTURE_BIT |
 		GL_CURRENT_BIT | GL_VIEWPORT_BIT | GL_SCISSOR_BIT | GL_STENCIL_BUFFER_BIT);
+	GLint prevSampler6 = 0; // the units' bindings come back with glPopAttrib (GL_TEXTURE_BIT); samplers do not
+	if (grade) {
+		glfn.glActiveTexture(GL_TEXTURE6);
+		if (glfn.hasSamplers) {
+			glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler6);
+			if (prevSampler6) glfn.glBindSampler(6, 0);
+		}
+	}
 	glfn.glActiveTexture(GL_TEXTURE7);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
 	if (glfn.hasSamplers) {
@@ -4360,6 +4594,107 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		glEnd();
 	};
 	bool copied = false; // TEX_ID_FXAA holds the view (its alpha, the bloom mark, is never changed by these passes)
+	if (ao) {
+		bool ok = true;
+		if (gAoW != w || gAoH != h) {
+			{
+				ScopedGlUploadState glGuard;
+				glfn.glActiveTexture(GL_TEXTURE7);
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_DEPTH);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+				for (GLuint id : { TEX_ID_AO_A, TEX_ID_AO_B }) {
+					glBindTexture(GL_TEXTURE_2D, id);
+					glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+				}
+			}
+			glfn.glActiveTexture(GL_TEXTURE7);
+			for (GLuint id : { TEX_ID_AO_DEPTH, TEX_ID_AO_A, TEX_ID_AO_B }) {
+				glBindTexture(GL_TEXTURE_2D, id);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+				if (id == TEX_ID_AO_DEPTH) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+			}
+			gAoW = w;
+			gAoH = h;
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gAoFbo);
+			glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX_ID_AO_A, 0);
+			ok = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+			if (!ok) {
+				gAoFailed = true;
+				print("TangerineTrees: ambient occlusion unavailable on this driver (render target).");
+			}
+		}
+		if (ok) {
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_DEPTH);
+			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+			const float* m = gAoProj;
+			const float proj[4] = { m[0], m[5], m[10], m[14] }, vp[4] = { (float)gAoVp[0], (float)gAoVp[1],
+				(float)gAoVp[2], (float)gAoVp[3] };
+			// Occlusion fades out with the haze; with no terrain range known, over 300..600 m.
+			const float fadeFar = gLastTrsVisDist > 1.0f ? gLastTrsVisDist : 600.0f;
+			const float fadeNear = gLastTrsHazeDist > 0.0f && gLastTrsHazeDist < fadeFar ? gLastTrsHazeDist : fadeFar * 0.5f;
+			glfn.glUseProgram(gAoProg);
+			glfn.glUniform1i(gLocAoTex, 7);
+			glfn.glUniform4fv(gLocAoProj, 1, proj);
+			glfn.glUniform2f(gLocAoProjOff, m[8], m[9]);
+			glfn.glUniform4fv(gLocAoVp, 1, vp);
+			glfn.glUniform2f(gLocAoWin, (float)x, (float)y);
+			glfn.glUniform1f(gLocAoRadius, gAoRadius);
+			glfn.glUniform1f(gLocAoStrength, gAoDebug && gAo <= 0.0f && gSunShadow <= 0.0f ? 1.0f : gAo);
+			glfn.glUniform2f(gLocAoFade, fadeNear, fadeFar);
+			glfn.glUniform1f(gLocAoBias, gAoBias);
+			// Sun shadows only with the map's own sun (Planet::shadowDirection points away from it), in the camera's
+			// space (gViewRot, taken at this frame's terrain pass).
+			float sunEye[3] = {}, shadow = 0.0f;
+			if (gSunShadow > 0.0f && *gPlanetShadows) {
+				const float* d = gPlanetShadowDir;
+				const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+				if (isfinite(len) && len > 0.5f && len < 2.0f) {
+					const float* r = gViewRot;
+					for (int i = 0; i < 3; ++i) sunEye[i] = -(r[i] * d[0] + r[3 + i] * d[1] + r[6 + i] * d[2]) / len;
+					shadow = gSunShadow;
+				}
+			}
+			glfn.glUniform3f(gLocAoSun, sunEye[0], sunEye[1], sunEye[2]);
+			glfn.glUniform1f(gLocAoShadow, shadow);
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gAoFbo);
+			auto pass = [&](GLuint src, GLuint dst, int mode, float dx, float dy) {
+				glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+				glBindTexture(GL_TEXTURE_2D, src);
+				glfn.glUniform1i(gLocAoMode, mode);
+				glfn.glUniform2f(gLocAoDir, dx, dy);
+				fullScreen();
+			};
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+			glViewport(0, 0, w, h);
+			glfn.glUniform2f(gLocAoOrigin, 0.0f, 0.0f);
+			if (gAoDebug == 2) {
+				pass(TEX_ID_AO_DEPTH, TEX_ID_AO_A, 3, 0.0f, 0.0f);
+			} else {
+				pass(TEX_ID_AO_DEPTH, TEX_ID_AO_A, 0, 0.0f, 0.0f);
+				pass(TEX_ID_AO_A, TEX_ID_AO_B, 1, 1.0f, 0.0f);
+				pass(TEX_ID_AO_B, TEX_ID_AO_A, 1, 0.0f, 1.0f);
+			}
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+			// Multiplied into the view, colour only (the debug view shows it alone).
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+			glViewport(x, y, w, h);
+			glfn.glUniform2f(gLocAoOrigin, (float)x, (float)y);
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_A);
+			glfn.glUniform1i(gLocAoMode, gAoDebug == 2 ? 4 : 2);
+			if (!gAoDebug) {
+				glEnable(GL_BLEND);
+				glBlendFunc(GL_ZERO, GL_SRC_COLOR);
+			}
+			fullScreen();
+			glDisable(GL_BLEND);
+		}
+	}
 	if (fxaa) {
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
 		copied = true;
@@ -4444,6 +4779,44 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			}
 			fullScreen();
 		}
+	}
+	if (grade) {
+		glDisable(GL_BLEND);
+		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+		glViewport(x, y, w, h);
+		glfn.glActiveTexture(GL_TEXTURE6);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_LUT);
+		if (gLutDirty) {
+			{
+				ScopedGlUploadState glGuard;
+				glfn.glActiveTexture(GL_TEXTURE6);
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_LUT);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, gLutN * gLutN, gLutN, 0, GL_RGBA, GL_UNSIGNED_BYTE, gLutRgba.data());
+			}
+			glfn.glActiveTexture(GL_TEXTURE6);
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_LUT);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+			gLutDirty = false;
+		}
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		glfn.glUseProgram(gGradeProg);
+		glfn.glUniform1i(gLocGradeTex, 7);
+		glfn.glUniform1i(gLocGradeLut, 6);
+		glfn.glUniform2f(gLocGradeRcp, 1.0f / (float)w, 1.0f / (float)h);
+		glfn.glUniform2f(gLocGradeOrigin, (float)x, (float)y);
+		glfn.glUniform1f(gLocGradeCurve, gToneCurve);
+		glfn.glUniform1f(gLocGradeAmount, gGradeStrength);
+		glfn.glUniform1f(gLocGradeN, gGrade > 0 && gLutN > 0 ? (float)gLutN : 0.0f);
+		fullScreen();
+		if (prevSampler6) glfn.glBindSampler(6, (GLuint)prevSampler6);
+		glfn.glActiveTexture(GL_TEXTURE7);
 	}
 
 	glfn.glUseProgram((GLuint)prevProgram);
@@ -5282,12 +5655,16 @@ struct BldPending { GLuint name; int master; std::vector<uint8_t> live; }; // ma
 static std::vector<BldMaster> gBldMasters;
 static std::vector<BldSwap> gBldSwaps;
 static std::vector<BldLight> gBldLights;
-static std::vector<std::pair<GLuint, float>> gLightTex; // engine textures found to be lights, with their strength
+static std::vector<std::pair<GLuint, int>> gLightTex; // engine textures found to be lights, with their gBldLights index
 static unsigned gLightDraws = 0;                         // light batches marked for bloom, since the last Info
-// The bloom strength of the light texture tex, 0 when it is not one (or Mode 5 is off: the list is emptied).
+// The bloom strength of the light texture tex, 0 when it is not one (or Mode 5 is off: the list is emptied). Its
+// bloom.csv strength is read here, not at the scan, so SetBloomItem changes it live.
 static float lightBloom(GLuint tex) {
 	for (const auto& l : gLightTex) // ponytail: linear scan (a few dozen at most); a map if it shows in a profile
-		if (l.first == tex) return l.second;
+		if (l.first == tex && l.second < (int)gBldLights.size()) {
+			const BldLight& b = gBldLights[l.second];
+			return b.bright * fxBloomStrength(b.name.c_str(), b.name.size());
+		}
 	return 0.0f;
 }
 // The light whose stock frame the w x h readback is (each channel within 8; colour ignored where both are clear).
@@ -5307,6 +5684,187 @@ static int matchLight(const uint8_t* live, int w, int h) {
 static BldLoad* gBldLoad = NULL;
 static bool gBldLoaded = false;
 static std::string gBldDir;
+
+// Per-item bloom strengths. buildings\bloom.csv holds the defaults (shipped, and written by the Skinner). The player's
+// own values live apart in plugins\TangerineTrees_bloom.csv, which no release contains, laid over the defaults and
+// saved on every change (SetBloomItem, the menu's Bloom per effect screen). gFxBloom holds the result, which effects
+// and lights read as they draw; the building list load replaces it, so the player's rows are laid over again then.
+typedef std::vector<std::pair<std::string, float>> BloomRows;
+static BloomRows gBloomDefaults;              // bloom.csv as loaded
+static bool gBloomDefaultsRead = false;       // the building list loads only in Mode 5 with buildings on
+static BloomRows gBloomUser;                  // the player's file
+static bool gBloomUserRead = false;
+static std::string gBloomUserPath;            // set by the smoke test; else plugins\TangerineTrees_bloom.csv
+static std::vector<std::string> gFxSeenGlow;  // glowing effects drawn this game, the first seen last
+static const char* const FX_NAMES[] = { "beam", "lightning", "repair", "trail", "tracer" }; // FX_HOOKS[].name
+// Every effect that can glow: its weapon group (a key starting with '#') and its menu label. Models from the stock
+// data blocks (baseProjData.cs, baseExpData.cs, item.cs, turret.cs).
+struct BloomPart { const char* name; const char* group; const char* label; };
+static const BloomPart BLOOM_PARTS[] = {
+	{ "discb", "#disc", "Disc: disc" }, { "bluex", "#disc", "Disc: explosion" },
+	{ "plasmabolt", "#plasma", "Plasma: bolt" }, { "plasmaex", "#plasma", "Plasma: explosion" },
+	{ "fiery", "#grenade", "Grenade: explosion" }, { "mortarex", "#mortar", "Mortar: explosion" },
+	{ "shotgunbolt", "#blaster", "Blaster: bolt" }, { "shotgunex", "#blaster", "Blaster: explosion" },
+	{ "chainspk", "#chaingun", "Chaingun: sparks" }, { "tracer", "#chaingun", "Chaingun: tracers" },
+	{ "beam", "#laser", "Laser: beam" }, { "laserhit", "#laser", "Laser: hit" },
+	{ "lightning", "#elf", "ELF gun: lightning" }, { "repair", "#repair", "Repair gun: beam" },
+	{ "fusionbolt", "#turrets", "Turret: fusion bolt" }, { "fusionex", "#turrets", "Turret: fusion blast" },
+	{ "enbolt", "#turrets", "Turret: energy bolt" }, { "enex", "#turrets", "Turret: energy blast" },
+	{ "tumult_small", "#explosions", "Debris: small" }, { "tumult_medium", "#explosions", "Debris: medium" },
+	{ "tumult_large", "#explosions", "Debris: large" }, { "flash_small", "#explosions", "Flash: small" },
+	{ "flash_medium", "#explosions", "Flash: medium" }, { "flash_large", "#explosions", "Flash: large" },
+	{ "shockwave", "#explosions", "Mine shockwave" }, { "shockwave_large", "#explosions", "Big shockwave" },
+	{ "shield", "#shields", "Shield hit" }, { "shield_medium", "#shields", "Shield hit: medium" },
+	{ "shield_large", "#shields", "Shield hit: large" },
+	{ "lflame", "", "Jets: light armour" }, { "mflame", "", "Jets: medium armour" }, { "hflame", "", "Jets: heavy armour" },
+	{ "trail", "", "Swoosh trails" }, { "plasmatrail", "", "Plasma trail" }, { "plastrail", "", "Plasma trail 2" },
+	{ "pulse", "", "Pulse" }, { "zap", "", "Electric zap" }, { "zap_5", "", "Electric zap 5" },
+};
+struct BloomGroup { const char* key; const char* label; };
+static const BloomGroup BLOOM_GROUPS[] = {
+	{ "#disc", "Disc launcher" }, { "#plasma", "Plasma gun" }, { "#grenade", "Grenade launcher" }, { "#mortar", "Mortar" },
+	{ "#blaster", "Blaster" }, { "#chaingun", "Chaingun" }, { "#laser", "Laser rifle" }, { "#elf", "ELF gun" },
+	{ "#repair", "Repair gun" }, { "#turrets", "Turrets" }, { "#explosions", "Object explosions" },
+	{ "#shields", "Shield hits" },
+};
+static const char* const BLOOM_SECTIONS[] = { "Seen this game", "Weapons", "Jets", "Each effect part", "Building lights",
+	"Screens and textures" };
+static const int BLOOM_SECTION_COUNT = sizeof(BLOOM_SECTIONS) / sizeof(BLOOM_SECTIONS[0]);
+static void readBloomCsv(const std::string& path, BloomRows& rows) { // name,strength; the header line fails the scan
+	FILE* fp = fopen(path.c_str(), "r");
+	if (!fp) return;
+	char line[256], name[96];
+	float k = 1.0f;
+	while (fgets(line, sizeof(line), fp))
+		if (sscanf(line, "%95[^,],%f", name, &k) == 2 && isfinite(k))
+			rows.emplace_back(name, (std::max)(0.0f, (std::min)(1.0f, k)));
+	fclose(fp);
+}
+static void setBloomRow(BloomRows& rows, const std::string& name, float k) {
+	for (auto& r : rows)
+		if (_stricmp(r.first.c_str(), name.c_str()) == 0) { r.second = k; return; }
+	rows.emplace_back(name, k);
+}
+// Effects and lights read gFxBloom as they draw; a texture's strength is uploaded with its material on the next tick.
+static void applyBloomItem(const std::string& name, float k) {
+	setBloomRow(gFxBloom, name, k);
+	for (BldMaster& m : gBldMasters)
+		if (_stricmp(m.name.c_str(), name.c_str()) == 0) m.bloomDim = (uint8_t)lroundf((1.0f - k) * 100.0f);
+}
+static void eraseBloomRow(BloomRows& rows, const std::string& name) {
+	for (size_t i = 0; i < rows.size(); ++i)
+		if (_stricmp(rows[i].first.c_str(), name.c_str()) == 0) { rows.erase(rows.begin() + i); return; }
+}
+static const BloomPart* bloomPart(const std::string& name) {
+	for (const BloomPart& p : BLOOM_PARTS)
+		if (_stricmp(p.name, name.c_str()) == 0) return &p;
+	return NULL;
+}
+static float bloomDefault(const std::string& name) {
+	for (const auto& r : gBloomDefaults)
+		if (_stricmp(r.first.c_str(), name.c_str()) == 0) return r.second;
+	return 1.0f;
+}
+// The names a key sets: a weapon group's parts, else the name itself, spelt as the plugin knows it.
+static std::vector<std::string> bloomNames(const std::string& key) {
+	std::vector<std::string> out;
+	if (!key.empty() && key[0] == '#') {
+		for (const BloomPart& p : BLOOM_PARTS)
+			if (_stricmp(p.group, key.c_str()) == 0) out.emplace_back(p.name);
+		return out;
+	}
+	out.push_back(key);
+	if (const BloomPart* p = bloomPart(key)) out[0] = p->name;
+	for (const BldLight& l : gBldLights)
+		if (_stricmp(l.name.c_str(), key.c_str()) == 0) out[0] = l.name;
+	for (const BldMaster& m : gBldMasters)
+		if (_stricmp(m.name.c_str(), key.c_str()) == 0) out[0] = m.name;
+	return out;
+}
+static std::string bloomLabel(const std::string& key) {
+	for (const BloomGroup& g : BLOOM_GROUPS)
+		if (_stricmp(g.key, key.c_str()) == 0) return g.label;
+	const BloomPart* p = bloomPart(key);
+	return p ? p->label : key;
+}
+// A glowing effect drawn: listed first in Seen this game the first time.
+static void noteSeenEffect(const char* name, size_t n) {
+	for (const std::string& s : gFxSeenGlow)
+		if (s.size() == n && _strnicmp(s.c_str(), name, n) == 0) return;
+	gFxSeenGlow.insert(gFxSeenGlow.begin(), std::string(name, n));
+}
+// The keys menu section s lists (BLOOM_SECTIONS); building sections hold what this map's list has, by name.
+static void bloomSection(int s, std::vector<std::string>& keys) {
+	if (s == 0) keys = gFxSeenGlow;
+	else if (s == 1) for (const BloomGroup& g : BLOOM_GROUPS) keys.emplace_back(g.key);
+	else if (s == 2) keys = { "lflame", "mflame", "hflame" };
+	else if (s == 3) for (const BloomPart& p : BLOOM_PARTS) keys.emplace_back(p.name);
+	else if (s == 4 || s == 5) {
+		auto add = [&](const std::string& n) {
+			if (bloomPart(n)) return;
+			bool light = false;
+			for (const BldLight& l : gBldLights) light |= _stricmp(l.name.c_str(), n.c_str()) == 0;
+			if (light != (s == 4)) return;
+			for (const std::string& k : keys)
+				if (_stricmp(k.c_str(), n.c_str()) == 0) return;
+			keys.push_back(n);
+		};
+		for (const BldLight& l : gBldLights) add(l.name);
+		for (const BldMaster& m : gBldMasters)
+			if (m.glow) add(m.name);
+		for (const auto& r : gBloomDefaults) add(r.first);
+		for (const auto& r : gBloomUser) add(r.first);
+		std::sort(keys.begin(), keys.end());
+	}
+}
+static std::string bloomUserPath() {
+	return gBloomUserPath.empty() ? getPluginSubdir("TangerineTrees_bloom.csv") : gBloomUserPath;
+}
+// The player's file, read once: at startup, so effects use it even before the building list loads.
+static void ensureUserBloom() {
+	if (gBloomUserRead) return;
+	gBloomUserRead = true;
+	readBloomCsv(bloomUserPath(), gBloomUser);
+	for (const auto& r : gBloomUser) applyBloomItem(r.first, r.second);
+}
+// Writes the player's file whole, sorted, through a temporary file so a failed write leaves the old one.
+static bool saveUserBloom() {
+	BloomRows rows = gBloomUser;
+	std::sort(rows.begin(), rows.end(), [](const BloomRows::value_type& a, const BloomRows::value_type& b) {
+		return strcmp(a.first.c_str(), b.first.c_str()) < 0; });
+	const std::string path = bloomUserPath(), tmp = path + ".tmp";
+	FILE* fp = fopen(tmp.c_str(), "w");
+	if (!fp) return false;
+	bool ok = fprintf(fp, "name,strength\n") > 0;
+	for (const auto& r : rows) ok = ok && fprintf(fp, "%s,%g\n", r.first.c_str(), r.second) > 0;
+	ok = fclose(fp) == 0 && ok && MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+	if (!ok) DeleteFileA(tmp.c_str());
+	return ok;
+}
+// Sets every name of key to k at once and saves; a value equal to the default drops the player's row, so a later
+// change of the default reaches it (kept while the defaults are unread). reset: back to the default.
+static bool setBloomItem(const std::string& key, float k, bool reset) {
+	ensureUserBloom();
+	for (const std::string& n : bloomNames(key)) {
+		const float v = reset ? bloomDefault(n) : k;
+		applyBloomItem(n, v);
+		if (reset || (gBloomDefaultsRead && fabsf(v - bloomDefault(n)) < 0.005f)) eraseBloomRow(gBloomUser, n);
+		else setBloomRow(gBloomUser, n, v);
+	}
+	return saveUserBloom();
+}
+// "60 percent", with "(default 30)" when it differs, or "(parts differ)" for a weapon whose parts were set apart.
+static std::string bloomText(const std::string& key) {
+	const std::vector<std::string> names = bloomNames(key);
+	if (names.empty()) return "";
+	const float v = fxBloomStrength(names[0].c_str(), names[0].size()), d = bloomDefault(names[0]);
+	bool mixed = false;
+	for (const std::string& n : names) mixed |= fabsf(fxBloomStrength(n.c_str(), n.size()) - v) > 0.005f;
+	std::string text = std::to_string(lroundf(v * 100.0f)) + " percent";
+	if (mixed) text += "  (parts differ)";
+	else if (fabsf(v - d) > 0.005f) text += "  (default " + std::to_string(lroundf(d * 100.0f)) + ")";
+	return text;
+}
 static BldDecode* gBldDecode = NULL;          // at most one decode in flight
 static std::vector<int> gBldQueue;            // masters waiting for the next decode
 static std::vector<BldPending> gBldPending;
@@ -5578,18 +6136,7 @@ static void loadBuildingMasters(BldLoad* job) {
 		fclose(fp);
 	}
 	// bloom.csv: name,strength (0..1), how strongly a texture's glow mask blooms; unlisted textures bloom fully.
-	std::map<std::string, uint8_t> bloomDims;
-	if (FILE* fp = fopen((job->dir + "\\bloom.csv").c_str(), "r")) {
-		char line[256], name[96];
-		float k = 1.0f;
-		while (fgets(line, sizeof(line), fp))
-			if (sscanf(line, "%95[^,],%f", name, &k) == 2 && isfinite(k)) {
-				k = (std::max)(0.0f, (std::min)(1.0f, k));
-				bloomDims[name] = (uint8_t)lroundf((1.0f - k) * 100.0f);
-				job->fxBloom.emplace_back(name, k);
-			}
-		fclose(fp);
-	}
+	readBloomCsv(job->dir + "\\bloom.csv", job->fxBloom);
 	WIN32_FIND_DATAA fd;
 	HANDLE f = FindFirstFileA((job->dir + "\\*.ref.png").c_str(), &fd);
 	if (f != INVALID_HANDLE_VALUE) {
@@ -5610,8 +6157,8 @@ static void loadBuildingMasters(BldLoad* job) {
 				if (at != antiTile.end()) { m.antiTile = true; std::copy(at->second.begin(), at->second.end(), m.at); }
 				auto mat = materials.find(name);
 				if (mat != materials.end()) m.mat = mat->second;
-				auto dim = bloomDims.find(name);
-				if (dim != bloomDims.end()) m.bloomDim = dim->second;
+				for (const auto& r : job->fxBloom) // any case, as effects and SetBloomItem match
+					if (_stricmp(r.first.c_str(), name.c_str()) == 0) m.bloomDim = (uint8_t)lroundf((1.0f - r.second) * 100.0f);
 				job->out.push_back(std::move(m));
 				InterlockedIncrement(&job->decoded);
 			}
@@ -5846,6 +6393,10 @@ static void tickBuildings() {
 		gBldMasters = std::move(gBldLoad->out);
 		gBldLights = std::move(gBldLoad->lights);
 		gFxBloom = std::move(gBldLoad->fxBloom);
+		gBloomDefaults = gFxBloom;
+		gBloomDefaultsRead = true;
+		ensureUserBloom();
+		for (const auto& r : gBloomUser) applyBloomItem(r.first, r.second); // the player's values over the defaults
 		const DWORD ms = GetTickCount() - gBldLoad->started;
 		const bool outOfMemory = gBldLoad->outOfMemory;
 		delete gBldLoad;
@@ -5934,11 +6485,8 @@ static void tickBuildings() {
 		++readbacks;
 		if (glGetError() != GL_NO_ERROR) continue;
 		const int light = matchLight(live.data(), w, h);
-		if (light >= 0) { // it blooms by the stock frame's brightness, and is still swapped if it has a master
-			const BldLight& l = gBldLights[light];
-			const float k = l.bright * fxBloomStrength(l.name.c_str(), l.name.size());
-			if (k > 0.0f) gLightTex.emplace_back(name, k);
-		}
+		// it blooms by the stock frame's brightness, and is still swapped if it has a master
+		if (light >= 0 && gBldLights[light].bright > 0.0f) gLightTex.emplace_back(name, light);
 		bool opaque = true;
 		for (size_t i = 3; i < live.size() && opaque; i += 4) opaque = live[i] == 255;
 		// a see-through texture is an effect frame: only clear masters are compared with it, and the other way round
@@ -6150,6 +6698,7 @@ static float glowFxModel(const char* image, int shapeAt) {
 	const char* base;
 	size_t n;
 	shapeBaseName(name, base, n);
+	noteSeenEffect(base, n);
 	return fxBloomStrength(base, n);
 }
 
@@ -6159,6 +6708,8 @@ template <int I> static void __fastcall hookFxRender(void* self, void* /*edx*/, 
 	gFxBloomK = !(gMode > 0 && gBloom > 0.0f) ? 0.0f : FX_HOOKS[I].shapeAt < 0 ?
 		fxBloomStrength(FX_HOOKS[I].name, strlen(FX_HOOKS[I].name)) : glowFxModel((const char*)self, FX_HOOKS[I].shapeAt);
 	gInGlowFx = gFxBloomK > 0.0f;
+	if (FX_HOOKS[I].shapeAt < 0 && gMode > 0 && gBloom > 0.0f)
+		noteSeenEffect(FX_HOOKS[I].name, strlen(FX_HOOKS[I].name));
 	((TerrainRenderFn)gOrigFxRender[I])(self, rc);
 	gInGlowFx = was;
 	gFxBloomK = wasK;
@@ -6244,7 +6795,7 @@ static BYTE* const TS_HUD_CALL = (BYTE*)0x00557cb3;       // e8 rel32, after pus
 typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, int a, int* b, int* c);
 
 static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
-	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
+	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f || gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive()) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
 		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
 		// The top control (the canvas content) spans the window, so its extent is the window's size.
 		const char* p = (const char*)ctl;
@@ -6294,6 +6845,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	gHasSkyTex = gSkyBlitValid;
 	gHasFrameStockHaze = false;
 	if (gBackdrop != BackdropDone) gSceneValid = false;
+	if (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) captureAoView();
 	if (rc && self) {
 		char* camPre = *((char**)rc + 1);
 		char* surfPre = *(char**)rc;
@@ -6668,6 +7220,194 @@ static const char* __cdecl cmdSetBloom(void*, int, int argc, const char** argv) 
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 4.0f) return "False";
 	gBloom = v;
 	print("TangerineTrees: bloom = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+// Per-item bloom, for the menu's Bloom per effect screen and the console. A key is a name from bloom.csv (a model,
+// an effect, a light or a texture) or a weapon group ("#disc"), which sets all its parts.
+static const char* __cdecl cmdBloomSection(void*, int, int argc, const char** argv) { // its name, "" past the end
+	const int s = argc > 1 && argv[1] ? atoi(argv[1]) : -1;
+	return s >= 0 && s < BLOOM_SECTION_COUNT ? BLOOM_SECTIONS[s] : "";
+}
+static const char* __cdecl cmdBloomEntry(void*, int, int argc, const char** argv) { // section, index: a key or ""
+	static std::string result;
+	std::vector<std::string> keys;
+	if (argc > 2 && argv[1] && argv[2]) bloomSection(atoi(argv[1]), keys);
+	const int i = argc > 2 && argv[2] ? atoi(argv[2]) : -1;
+	result = i >= 0 && i < (int)keys.size() ? keys[i] : "";
+	return result.c_str();
+}
+static const char* __cdecl cmdBloomEntryLabel(void*, int, int argc, const char** argv) {
+	static std::string result;
+	result = bloomLabel(argc > 1 && argv[1] ? argv[1] : "");
+	return result.c_str();
+}
+static const char* __cdecl cmdBloomItemText(void*, int, int argc, const char** argv) {
+	static std::string result;
+	ensureUserBloom();
+	result = bloomText(argc > 1 && argv[1] ? argv[1] : "");
+	return result.c_str();
+}
+static const char* __cdecl cmdListBloomItems(void*, int, int, const char**) {
+	ensureUserBloom();
+	for (int s = 0; s < BLOOM_SECTION_COUNT; ++s) {
+		std::vector<std::string> keys;
+		bloomSection(s, keys);
+		print("%s:", BLOOM_SECTIONS[s]);
+		for (const std::string& k : keys) {
+			char line[200];
+			snprintf(line, sizeof(line), "  %-22s %-18s %s", bloomLabel(k).c_str(), k.c_str(), bloomText(k).c_str());
+			print("%s", line);
+		}
+	}
+	print("TangerineTrees: SetBloomItem(key, 0..1) changes one, ResetBloomItem(key) puts its default back; your values "
+		"are saved in %s", bloomUserPath().c_str());
+	return "True";
+}
+static const char* __cdecl cmdGetBloomItem(void*, int, int argc, const char** argv) { // a group: its first part
+	static char result[16];
+	ensureUserBloom();
+	const std::vector<std::string> names = bloomNames(argc > 1 && argv[1] ? argv[1] : "");
+	snprintf(result, sizeof(result), "%g", names.empty() ? 1.0f : fxBloomStrength(names[0].c_str(), names[0].size()));
+	return result;
+}
+static const char* __cdecl cmdSetBloomItem(void*, int, int argc, const char** argv) {
+	float k = 0.0f;
+	if (argc < 3 || !argv[1] || !argv[1][0] || strlen(argv[1]) > 95 || strchr(argv[1], ',') ||
+		!parseFiniteFloat(argv[2], k) || k < 0.0f || k > 1.0f) {
+		print("TangerineTrees::SetBloomItem(name, strength 0..1); ListBloomItems() lists the names");
+		return "False";
+	}
+	k = roundf(k * 100.0f) / 100.0f;
+	if (bloomNames(argv[1]).empty()) {
+		print("TangerineTrees: no weapon %s; ListBloomItems() lists them", argv[1]);
+		return "False";
+	}
+	if (!setBloomItem(argv[1], k, false)) {
+		print("TangerineTrees: failed to save %s", bloomUserPath().c_str());
+		return "False";
+	}
+	print("TangerineTrees: %s blooms at %s%%", bloomLabel(argv[1]).c_str(), std::to_string(lroundf(k * 100.0f)).c_str());
+	return "True";
+}
+static const char* __cdecl cmdResetBloomItem(void*, int, int argc, const char** argv) {
+	if (argc < 2 || !argv[1] || !argv[1][0]) return "False";
+	if (!setBloomItem(argv[1], 1.0f, true)) {
+		print("TangerineTrees: failed to save %s", bloomUserPath().c_str());
+		return "False";
+	}
+	return "True";
+}
+
+// The colour grades: plugins\TangerineTrees\luts\*.png, listed once.
+static void scanLuts() {
+	if (gLutScanned) return;
+	gLutScanned = true;
+	WIN32_FIND_DATAA fd;
+	HANDLE f = FindFirstFileA((getPluginSubdir("TangerineTrees\\luts") + "\\*.png").c_str(), &fd);
+	if (f == INVALID_HANDLE_VALUE) return;
+	do {
+		std::string stem = fd.cFileName;
+		stem.resize(stem.size() - 4);
+		for (char& c : stem) c = (char)tolower((unsigned char)c);
+		gLutNames.push_back(stem);
+	} while (FindNextFileA(f, &fd));
+	FindClose(f);
+	std::sort(gLutNames.begin(), gLutNames.end());
+}
+
+// Chooses grade g (0 off, else 1 + index in gLutNames) and reads its table; the next frame uploads it.
+static bool chooseGrade(int g) {
+	scanLuts();
+	if (g < 0 || g > (int)gLutNames.size()) return false;
+	if (g == 0) {
+		gGrade = 0;
+		return true;
+	}
+	const std::string path = getPluginSubdir("TangerineTrees\\luts") + "\\" + gLutNames[g - 1] + ".png";
+	WicSession wic;
+	CachedImage img;
+	if (!decodeImageRgbaWic(wic, path, img) || !((img.h == 16 || img.h == 32) && img.w == img.h * img.h)) {
+		print("TangerineTrees: %s is not a colour grade (a 256x16 or 1024x32 strip).", path.c_str());
+		return false;
+	}
+	gLutRgba = std::move(img.rgba);
+	gLutN = img.h;
+	gLutDirty = true;
+	gGrade = g;
+	return true;
+}
+
+static const char* __cdecl cmdSetToneCurve(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1.0f) return "False";
+	gToneCurve = v;
+	print("TangerineTrees: tone curve = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+// SetGrade(index or name): 0 or "off" turns it off; 1.. are the luts folder's files in name order.
+static const char* __cdecl cmdSetGrade(void*, int, int argc, const char** argv) {
+	if (argc < 2 || !argv[1]) return "False";
+	scanLuts();
+	int g = -1;
+	std::string name = argv[1];
+	for (char& c : name) c = (char)tolower((unsigned char)c);
+	if (name == "off" || name.empty()) g = 0;
+	else if (!parseStrictInt(argv[1], g))
+		for (size_t i = 0; i < gLutNames.size(); ++i) if (gLutNames[i] == name) g = (int)i + 1;
+	if (!chooseGrade(g)) return "False";
+	print("TangerineTrees: colour grade = %s", g == 0 ? "off" : gLutNames[g - 1].c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetGradeStrength(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1.0f) return "False";
+	gGradeStrength = v;
+	print("TangerineTrees: colour grade strength = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetAo(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 2.0f) return "False";
+	gAo = v;
+	print("TangerineTrees: ambient occlusion = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetSunShadow(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1.0f) return "False";
+	gSunShadow = v;
+	print("TangerineTrees: sun shadows = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetAoRadius(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.25f || v > 5.0f) return "False";
+	gAoRadius = v;
+	char text[16];
+	snprintf(text, sizeof(text), "%.2f", v);
+	print("TangerineTrees: ambient occlusion radius = %s m", text);
+	return "True";
+}
+
+static const char* __cdecl cmdSetAoBias(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 0.9f) return "False";
+	gAoBias = v;
+	print("TangerineTrees: ambient occlusion bias = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetAoDebug(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v) || v < 0 || v > 2) return "False";
+	gAoDebug = v;
+	print("TangerineTrees: ambient occlusion debug view = %s", v == 1 ? "occlusion" : v == 2 ? "facing" : "off");
 	return "True";
 }
 
@@ -7161,7 +7901,15 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	for (char& c : key) c = (char)tolower((unsigned char)c);
 	float v;
 	if (key == "presetname") return kPresets[gCurrentPreset].name;
-	if (key == "enabled") v = gMode > 0 ? 1.0f : 0.0f;
+	if (key == "gradename") {
+		scanLuts();
+		return gGrade > 0 && gGrade <= (int)gLutNames.size() ? gLutNames[gGrade - 1].c_str() : "off";
+	}
+	if (key == "gradecount") { scanLuts(); v = (float)gLutNames.size(); }
+	else if (key == "grade") v = (float)gGrade;
+	else if (key == "gradestrength") v = gGradeStrength;
+	else if (key == "tonecurve") v = gToneCurve;
+	else if (key == "enabled") v = gMode > 0 ? 1.0f : 0.0f;
 	else if (key == "preset") v = (float)(gCurrentPreset + 1);
 	else if (key == "presetcount") v = (float)kPresetCount;
 	else if (key == "aniso") v = gAniso;
@@ -7188,6 +7936,10 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "worldhaze") v = gWorldHazeSync ? 1.0f : 0.0f;
 	else if (key == "skyclamp") v = gSkyClamp ? 1.0f : 0.0f;
 	else if (key == "bloomdebug") v = (float)gBloomDebug;
+	else if (key == "ao") v = gAo;
+	else if (key == "aoradius") v = gAoRadius;
+	else if (key == "sunshadow") v = gSunShadow;
+	else if (key == "aodebug") v = (float)gAoDebug;
 	else if (key == "buildings") v = gBldEnabled ? 1.0f : 0.0f;
 	else if (key == "buildingrelief") v = gBldRelief;
 	else if (key == "buildingglow") v = gBldGlow;
@@ -7245,6 +7997,14 @@ static void resetToDefaults() {
 	gFxaa = true;
 	gSharpen = 0.3f;
 	gBloom = 1.0f;
+	gAo = 0.0f;
+	gAoRadius = 1.5f;
+	gSunShadow = 0.0f;
+	gAoBias = 0.5f;
+	gAoDebug = 0;
+	gToneCurve = 0.0f;
+	gGrade = 0;
+	gGradeStrength = 1.0f;
 	gAntiTile = true;
 	gTerrainDrop = kTerrainDropDefault;
 	gShowGrid = true;
@@ -7336,6 +8096,21 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("terraindrop", gTerrainDrop, 0.0f, 0.5f);
 	tryFloat("sharpen", gSharpen, 0.0f, 1.0f);
 	tryFloat("bloom", gBloom, 0.0f, 4.0f);
+	tryFloat("ao", gAo, 0.0f, 2.0f);
+	tryFloat("aoradius", gAoRadius, 0.25f, 5.0f);
+	tryFloat("sunshadow", gSunShadow, 0.0f, 1.0f);
+	tryFloat("tonecurve", gToneCurve, 0.0f, 1.0f);
+	tryFloat("gradestrength", gGradeStrength, 0.0f, 1.0f);
+	{
+		auto it = kv.find("grade");
+		if (it != kv.end()) {
+			scanLuts();
+			std::string name = it->second;
+			for (char& c : name) c = (char)tolower((unsigned char)c);
+			for (size_t i = 0; i < gLutNames.size(); ++i)
+				if (gLutNames[i] == name && chooseGrade((int)i + 1)) anyApplied = true;
+		}
+	}
 	tryFloat("normals", gNormalStrength, 0.0f, 2.0f);
 	tryFloat("lighting", gLightingStrength, 0.0f, 2.0f);
 	tryFloat("occlusion", gOcclusionStrength, 0.0f, 2.0f);
@@ -7450,6 +8225,12 @@ static bool savePrefsToFile(const std::string& path) {
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
 	if (fabsf(gSharpen - 0.3f) > 1e-3f) fprintf(fp, "Sharpen=%.2f\n", gSharpen);
 	if (fabsf(gBloom - 1.0f) > 1e-3f) fprintf(fp, "Bloom=%.2f\n", gBloom);
+	if (gAo > 0.0f) fprintf(fp, "Ao=%.2f\n", gAo);
+	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.2f\n", gAoRadius);
+	if (gSunShadow > 0.0f) fprintf(fp, "SunShadow=%.2f\n", gSunShadow);
+	if (gToneCurve > 0.0f) fprintf(fp, "ToneCurve=%.2f\n", gToneCurve);
+	if (gGrade > 0 && gGrade <= (int)gLutNames.size()) fprintf(fp, "Grade=%s\n", gLutNames[gGrade - 1].c_str());
+	if (fabsf(gGradeStrength - 1.0f) > 1e-3f) fprintf(fp, "GradeStrength=%.2f\n", gGradeStrength);
 	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
 	if (fabsf(gTerrainDrop - kTerrainDropDefault) > 1e-5f) fprintf(fp, "TerrainDrop=%g\n", gTerrainDrop);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
@@ -7627,6 +8408,22 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetSharpen", cmdSetSharpen, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloom", cmdSetBloom, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloomDebug", cmdSetBloomDebug, 0);
+	addCommand(console, 0, "TangerineTrees::BloomSection", cmdBloomSection, 0);
+	addCommand(console, 0, "TangerineTrees::BloomEntry", cmdBloomEntry, 0);
+	addCommand(console, 0, "TangerineTrees::BloomEntryLabel", cmdBloomEntryLabel, 0);
+	addCommand(console, 0, "TangerineTrees::BloomItemText", cmdBloomItemText, 0);
+	addCommand(console, 0, "TangerineTrees::ListBloomItems", cmdListBloomItems, 0);
+	addCommand(console, 0, "TangerineTrees::GetBloomItem", cmdGetBloomItem, 0);
+	addCommand(console, 0, "TangerineTrees::SetBloomItem", cmdSetBloomItem, 0);
+	addCommand(console, 0, "TangerineTrees::ResetBloomItem", cmdResetBloomItem, 0);
+	addCommand(console, 0, "TangerineTrees::SetAo", cmdSetAo, 0);
+	addCommand(console, 0, "TangerineTrees::SetAoRadius", cmdSetAoRadius, 0);
+	addCommand(console, 0, "TangerineTrees::SetSunShadow", cmdSetSunShadow, 0);
+	addCommand(console, 0, "TangerineTrees::SetAoDebug", cmdSetAoDebug, 0);
+	addCommand(console, 0, "TangerineTrees::SetAoBias", cmdSetAoBias, 0);
+	addCommand(console, 0, "TangerineTrees::SetToneCurve", cmdSetToneCurve, 0);
+	addCommand(console, 0, "TangerineTrees::SetGrade", cmdSetGrade, 0);
+	addCommand(console, 0, "TangerineTrees::SetGradeStrength", cmdSetGradeStrength, 0);
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);
@@ -7757,6 +8554,7 @@ static void __stdcall onFrame() {
 			print("TangerineTrees: could not restore endFrame page protection.");
 		addCommands();
 		loadAllPrefs(false);
+		ensureUserBloom();
 		setup();
 	}
 	// Reap completed background decode workers even when disabled or outside a mission (H01).

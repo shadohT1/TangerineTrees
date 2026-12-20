@@ -1760,6 +1760,107 @@ static void testOpenGL() {
 				gBldSwaps.empty() && wb == 4 && unitsKept() && glGetError() == GL_NO_ERROR,
 				"Lights: each blink frame is found unswapped with its own bloom strength; the off frame and another "
 				"colour get none");
+			{ // Bloom items: the player's file over bloom.csv's defaults, weapons set all parts, every change saved, reset
+				char tmpDir[MAX_PATH];
+				GetTempPathA(MAX_PATH, tmpDir);
+				gBloomUserPath = std::string(tmpDir) + "tt_bloom_user.csv";
+				if (FILE* fp = fopen(gBloomUserPath.c_str(), "w")) { fputs("name,strength\nlflame,0.2\n", fp); fclose(fp); }
+				auto userFile = [&]() {
+					std::string text;
+					if (FILE* fp = fopen(gBloomUserPath.c_str(), "r")) {
+						char buf[512] = {};
+						text.assign(buf, fread(buf, 1, sizeof(buf) - 1, fp));
+						fclose(fp);
+					}
+					return text;
+				};
+				auto approx = [](float a, float b) { return fabsf(a - b) < 1e-4f; };
+				gBloomUserRead = false;
+				gBloomUser.clear();
+				gBloomDefaults = { { "dsply_x", 0.3f }, { "bluex", 0.5f } };
+				gFxBloom = gBloomDefaults;
+				gBldMasters.resize(1);
+				gBldMasters[0].name = "dsply_x";
+				gBldMasters[0].glow = true;
+				gBldMasters[0].bloomDim = 70;
+				ensureUserBloom();
+				const bool userRead = approx(fxBloomStrength("lflame", 6), 0.2f);
+				// before the building list has loaded, a value that may equal its default is kept, not dropped
+				const BloomRows defaults = gBloomDefaults;
+				gBloomDefaults.clear();
+				gBloomDefaultsRead = false;
+				const char* early[3] = { "", "dsply_x", "1" };
+				const bool keptEarly = strcmp(cmdSetBloomItem(0, 0, 3, early), "True") == 0 &&
+					userFile() == "name,strength\ndsply_x,1\nlflame,0.2\n";
+				gBloomDefaults = defaults;
+				gBloomDefaultsRead = true;
+				const char* setDisc[3] = { "", "#disc", "0.4" };
+				const char* setLight[3] = { "", "blink1", "0.5" };
+				const char* setTex[3] = { "", "DSPLY_X", "0.25" };
+				const char* setJet[3] = { "", "lflame", "1" };
+				const char* badGroup[3] = { "", "#nope", "0.5" };
+				const char* badK[3] = { "", "plasmabolt", "2" };
+				const bool set = strcmp(cmdSetBloomItem(0, 0, 3, setDisc), "True") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, setLight), "True") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, setTex), "True") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, setJet), "True") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, badGroup), "False") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, badK), "False") == 0;
+				const float kl = lightBloom(tex[0]);
+				const bool live = approx(kl, kb * 0.5f) && gBldMasters[0].bloomDim == 75 &&
+					approx(fxBloomStrength("discb", 5), 0.4f) && approx(fxBloomStrength("bluex", 5), 0.4f) &&
+					approx(fxBloomStrength("lflame", 6), 1.0f);
+				const std::string saved = userFile();
+				const bool texts = bloomText("#disc") == "40 percent  (default 100)" &&
+					bloomText("dsply_x") == "25 percent  (default 30)" && bloomText("lflame") == "100 percent";
+				const char* setPart[3] = { "", "discb", "0.6" };
+				cmdSetBloomItem(0, 0, 3, setPart);
+				const bool mixed = bloomText("#disc") == "60 percent  (parts differ)";
+				const char* resetDisc[2] = { "", "#disc" };
+				const bool reset = strcmp(cmdResetBloomItem(0, 0, 2, resetDisc), "True") == 0 &&
+					approx(fxBloomStrength("discb", 5), 1.0f) && approx(fxBloomStrength("bluex", 5), 0.5f) &&
+					userFile() == "name,strength\nblink1,0.5\ndsply_x,0.25\n";
+				noteSeenEffect("plasmabolt", 10);
+				noteSeenEffect("beam", 4);
+				noteSeenEffect("plasmabolt", 10);
+				const char* sec1[2] = { "", "1" };
+				const char* weapon0[3] = { "", "1", "0" };
+				const char* seen0[3] = { "", "0", "0" };
+				const char* seen2[3] = { "", "0", "2" };
+				const char* labelDisc[2] = { "", "#disc" };
+				std::vector<std::string> lights, screens;
+				bloomSection(4, lights);
+				bloomSection(5, screens);
+				const bool sections = strcmp(cmdBloomSection(0, 0, 2, sec1), "Weapons") == 0 &&
+					strcmp(cmdBloomEntry(0, 0, 3, weapon0), "#disc") == 0 &&
+					strcmp(cmdBloomEntryLabel(0, 0, 2, labelDisc), "Disc launcher") == 0 &&
+					strcmp(cmdBloomEntry(0, 0, 3, seen0), "beam") == 0 && strcmp(cmdBloomEntry(0, 0, 3, seen2), "") == 0 &&
+					bloomLabel("plasmabolt") == "Plasma: bolt" &&
+					std::find(lights.begin(), lights.end(), "blink4") != lights.end() &&
+					std::find(screens.begin(), screens.end(), "dsply_x") != screens.end() &&
+					std::find(screens.begin(), screens.end(), "blink1") == screens.end();
+				bool labelled = true; // every effect that can glow has a menu label
+				for (const char* n : GLOW_SHAPES) labelled &= bloomPart(n) != NULL;
+				for (const char* n : FX_NAMES) labelled &= bloomPart(n) != NULL;
+				printf("  bloom items: light %.3f (was %.3f), texture dim %d, disc %s; saved:\n%s", kl, kb,
+					gBldMasters[0].bloomDim, bloomText("#disc").c_str(), saved.c_str());
+				printf("  read %d early %d set %d live %d texts %d mixed %d reset %d sections %d labelled %d\n", userRead,
+					keptEarly, set, live, texts, mixed, reset, sections, labelled);
+				check(userRead && keptEarly && set && live && texts && mixed && reset && sections && labelled &&
+					saved == "name,strength\nblink1,0.5\nbluex,0.4\ndiscb,0.4\ndsply_x,0.25\n",
+					"Bloom items: the player's file is laid over bloom.csv; a weapon sets all its parts; a light, a "
+					"texture and an effect change live and are saved at once, a default value drops its row; texts show "
+					"the default or mixed parts; reset puts defaults back; sections and seen list; every effect labelled");
+				DeleteFileA(gBloomUserPath.c_str());
+				gBloomUserPath.clear();
+				gBloomUserRead = false;
+				gBloomUser.clear();
+				gBloomDefaults.clear();
+				gBloomDefaultsRead = false;
+				gFxBloom.clear();
+				gFxSeenGlow.clear();
+				gBldMasters.clear();
+			}
 			gMode = 0;
 			tickBuildings();
 			const bool cleared = lightBloom(tex[0]) == 0.0f;
@@ -2169,6 +2270,210 @@ static void testOpenGL() {
 		gBloom = bloomWas;
 		gFxaa = fxaaWas;
 		gSharpen = sharpenWas;
+	}
+
+	// Ambient occlusion: a floor 1 m below the eye, with a wall 2 m ahead across the left half of the view, in a 90
+	// degree glFrustum view (as 1.40 sets it), over a cleared sky. The corner darkens on both sides; the open floor on
+	// the right (seen at a grazing angle) and the sky are unchanged, as is alpha everywhere; at 0 the frame is untouched;
+	// state is restored after.
+	{
+		const bool fxaaWas = gFxaa;
+		const float sharpenWas = gSharpen, bloomWas = gBloom;
+		gFxaa = false; gSharpen = 0.0f; gBloom = 0.0f;
+		if (glfn.glUseProgram) glfn.glUseProgram(0);
+		for (int u = 7; u >= 0; --u) { glfn.glActiveTexture(GL_TEXTURE0 + u); glDisable(GL_TEXTURE_2D); }
+		glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glDisable(GL_FOG); glDisable(GL_ALPHA_TEST); glDisable(GL_CULL_FACE);
+		glViewport(0, 0, 128, 128);
+		auto scene = [&]() {
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 100.0);
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			glClearColor(0.4f, 0.5f, 0.6f, 0.5f);
+			glClearDepth(1.0);
+			glDepthMask(GL_TRUE);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glEnable(GL_DEPTH_TEST);
+			glDepthFunc(GL_LEQUAL);
+			glColor4f(0.8f, 0.8f, 0.8f, 1.0f);
+			glBegin(GL_QUADS);
+			glVertex3f(-10.0f, -1.0f, -0.5f); glVertex3f(40.0f, -1.0f, -0.5f); glVertex3f(40.0f, -1.0f, -40.0f); glVertex3f(-10.0f, -1.0f, -40.0f);
+			glVertex3f(-10.0f, -1.0f, -2.0f); glVertex3f(0.0f, -1.0f, -2.0f); glVertex3f(0.0f, 3.0f, -2.0f); glVertex3f(-10.0f, 3.0f, -2.0f);
+			glEnd();
+			captureAoView();
+			glMatrixMode(GL_PROJECTION); glLoadIdentity();
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+		};
+		static uint8_t off[128 * 128 * 4], on[128 * 128 * 4], dbg[128 * 128 * 4];
+		gAo = 0.0f;
+		scene();
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, off);
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, on);
+		const bool zeroSame = memcmp(off, on, sizeof(off)) == 0;
+		gAo = 1.0f;
+		scene();
+		const GLuint sentinel = 0x5454FFF1u;
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, sentinel);
+		const uint8_t one[4] = { 1, 2, 3, 4 };
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
+		glfn.glActiveTexture(GL_TEXTURE3);
+		glfn.glUseProgram(gTerrainProg);
+		glEnable(GL_BLEND);
+		while (glGetError() != GL_NO_ERROR) {}
+		applyFxaa(0, 0, 128, 128);
+		const GLenum err = glGetError();
+		GLint prog = 0, act = 0, tex7 = 0, vp[4] = {}, drawFbo = -1;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+		glGetIntegerv(GL_VIEWPORT, vp);
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex7);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		const bool enables = glIsEnabled(GL_BLEND) && glIsEnabled(GL_DEPTH_TEST);
+		glfn.glUseProgram(0);
+		glDisable(GL_BLEND);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, on);
+		const bool usedOnce = !gAoProjValid; // a frame's projection is used once
+		gAoDebug = 1;
+		scene();
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, dbg);
+		gAoDebug = 0;
+		gAo = 0.0f;
+		glDisable(GL_DEPTH_TEST);
+		glDeleteTextures(1, &sentinel);
+		// The corner is at window row 32 (ndc -1/2). At column 32, row 24 is the floor 0.4 m from it and row 40 the wall
+		// 0.27 m above it. Column 120 rows 40 and 60 are open floor 2.5 m and more from the wall; row 100 there is sky.
+		auto r = [](const uint8_t* px, int x, int y) { return (int)px[(y * 128 + x) * 4]; };
+		bool alphaSame = true;
+		for (int i = 0; i < 128 * 128; ++i) alphaSame = alphaSame && on[i * 4 + 3] == off[i * 4 + 3];
+		const int floorNear = r(on, 32, 24), wallNear = r(on, 32, 40), floorFar = (std::min)(r(on, 120, 40), r(on, 120, 60));
+		const int sky = r(on, 120, 100), stock = r(off, 32, 24), stockFar = (std::max)(r(off, 120, 40), r(off, 120, 60));
+		printf("  ambient occlusion: floor by the wall %d, wall by the floor %d (stock %d); open floor %d (stock %d); sky %d "
+			"(stock %d); debug view corner %d, open floor %d\n", floorNear, wallNear, stock, floorFar, stockFar, sky,
+			r(off, 120, 100), r(dbg, 32, 30), (std::min)(r(dbg, 120, 40), r(dbg, 120, 60)));
+		check(gAoProg != 0 && err == GL_NO_ERROR && zeroSame, "AO: shader builds, no GL error; at 0 the frame is unchanged");
+		check(floorNear <= stock * 93 / 100 && wallNear <= stock * 93 / 100,
+			"AO: the corner where floor meets wall darkens on both sides");
+		check(floorFar >= stockFar - 3 && sky == r(off, 120, 100) && alphaSame,
+			"AO: the open floor (grazing angle), the sky and alpha are unchanged");
+		check(r(dbg, 32, 30) < 225 && (std::min)(r(dbg, 120, 40), r(dbg, 120, 60)) >= 252 && r(dbg, 120, 100) == 255,
+			"AO debug view: the occlusion alone, white away from the corner");
+		printf("  AO debug, column 32, rows 16..48: "); for (int y = 16; y <= 48; y += 2) printf("%d ", r(dbg, 32, y)); printf("\n");
+		check(prog == (GLint)gTerrainProg && act == GL_TEXTURE3 && tex7 == (GLint)sentinel && enables && drawFbo == 0 &&
+			vp[0] == 0 && vp[2] == 128 && vp[3] == 128 && usedOnce,
+			"AO: program, texture unit, binding, enables, framebuffer and viewport restored; the projection used once");
+		// Sun shadows: the same scene with the sun low behind the wall (toward it: up 0.5, away 1). The floor in front of
+		// the wall falls in its shadow; the open floor beside it stays lit. No map sun, no shadow.
+		static uint8_t sunOff[128 * 128 * 4], sunOn[128 * 128 * 4], noSun[128 * 128 * 4];
+		static const float awayFromSun[3] = { 0.0f, -0.4472136f, 0.8944272f };
+		static const char shadowsOn = 1;
+		const float* dirWas = gPlanetShadowDir;
+		const char* shadowsWas = gPlanetShadows;
+		for (int i = 0; i < 9; ++i) gViewRot[i] = i % 4 == 0 ? 1.0f : 0.0f;
+		gSunShadow = 0.5f;
+		scene(); applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, noSun);
+		gPlanetShadowDir = awayFromSun; gPlanetShadows = &shadowsOn;
+		scene(); applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, sunOn);
+		gSunShadow = 0.0f;
+		scene(); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, sunOff);
+		gPlanetShadowDir = dirWas; gPlanetShadows = shadowsWas;
+		glDisable(GL_DEPTH_TEST);
+		// Column 32 rows 8 and 16: floor 0.8 and 0.5 m in front of the wall; column 120 row 40: open floor.
+		printf("  sun shadows: floor before the wall %d %d (lit %d %d), open floor %d (lit %d), no map sun %d\n",
+			r(sunOn, 32, 8), r(sunOn, 32, 16), r(sunOff, 32, 8), r(sunOff, 32, 16), r(sunOn, 120, 40), r(sunOff, 120, 40),
+			r(noSun, 32, 16));
+		check(r(sunOn, 32, 8) <= r(sunOff, 32, 8) * 60 / 100 && r(sunOn, 32, 16) <= r(sunOff, 32, 16) * 60 / 100,
+			"Sun shadows: the floor in front of the wall, seen from the sun's far side, is shaded");
+		check(r(sunOn, 120, 40) >= r(sunOff, 120, 40) - 3 && r(noSun, 32, 16) >= r(sunOff, 32, 16) - 3,
+			"Sun shadows: the open floor stays lit; with no map sun nothing is shaded");
+		gFxaa = fxaaWas; gSharpen = sharpenWas; gBloom = bloomWas;
+	}
+
+	// Colour grade: a dark and a bright half. The tone curve darkens the dark one and brightens the bright one with their
+	// hue kept; an identity table changes nothing; an inverting table inverts, and at strength 0.5 lands half way. Alpha
+	// and the units 6 and 7 bindings are kept; with the curve at 0 and no table the frame is untouched.
+	{
+		const bool fxaaWas = gFxaa;
+		const float sharpenWas = gSharpen, bloomWas = gBloom;
+		gFxaa = false; gSharpen = 0.0f; gBloom = 0.0f; gAo = 0.0f; gAoDebug = 0;
+		if (glfn.glUseProgram) glfn.glUseProgram(0);
+		glViewport(0, 0, 128, 128);
+		glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
+		auto scene = [&]() {
+			glEnable(GL_SCISSOR_TEST);
+			glScissor(0, 0, 64, 128); glClearColor(0.2f, 0.1f, 0.05f, 0.5f); glClear(GL_COLOR_BUFFER_BIT);
+			glScissor(64, 0, 64, 128); glClearColor(0.8f, 0.6f, 0.5f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
+			glDisable(GL_SCISSOR_TEST);
+		};
+		auto lutOf = [&](bool invert) {
+			gLutN = 16;
+			gLutRgba.assign(256 * 16 * 4, 255);
+			for (int g = 0; g < 16; ++g)
+				for (int b = 0; b < 16; ++b)
+					for (int r = 0; r < 16; ++r) {
+						uint8_t* px = &gLutRgba[((size_t)g * 256 + b * 16 + r) * 4];
+						const int c[3] = { r * 17, g * 17, b * 17 };
+						for (int k = 0; k < 3; ++k) px[k] = (uint8_t)(invert ? 255 - c[k] : c[k]);
+					}
+			gLutDirty = true;
+		};
+		static uint8_t base[128 * 128 * 4], px[128 * 128 * 4];
+		auto run = [&](uint8_t* out) { scene(); applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, out); };
+		auto at = [](const uint8_t* p, int x, int c) { return (int)p[(64 * 128 + x) * 4 + c]; };
+		gToneCurve = 0.0f; gGrade = 0;
+		run(base);
+		run(px);
+		const bool offSame = memcmp(base, px, sizeof(px)) == 0;
+		gToneCurve = 1.0f;
+		run(px);
+		const int dk[3] = { at(px, 10, 0), at(px, 10, 1), at(px, 10, 2) }, br[3] = { at(px, 100, 0), at(px, 100, 1), at(px, 100, 2) };
+		const bool curve = dk[0] < at(base, 10, 0) - 5 && br[0] > at(base, 100, 0) + 5 &&
+			abs(dk[0] * at(base, 10, 1) - dk[1] * at(base, 10, 0)) <= 2 * (dk[0] + at(base, 10, 0)) &&
+			abs(br[0] * at(base, 100, 1) - br[1] * at(base, 100, 0)) <= 2 * (br[0] + at(base, 100, 0));
+		gToneCurve = 0.0f;
+		gGrade = 1; gGradeStrength = 1.0f;
+		lutOf(false);
+		// sentinels on units 6 and 7
+		const GLuint s6 = 0x5454FFF2u, s7 = 0x5454FFF3u;
+		const uint8_t one[4] = { 1, 2, 3, 4 };
+		glfn.glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, s6);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
+		glfn.glActiveTexture(GL_TEXTURE7); glBindTexture(GL_TEXTURE_2D, s7);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
+		glfn.glActiveTexture(GL_TEXTURE2);
+		while (glGetError() != GL_NO_ERROR) {}
+		run(px);
+		const GLenum err = glGetError();
+		GLint act = 0, t6 = 0, t7 = 0;
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+		glfn.glActiveTexture(GL_TEXTURE6); glGetIntegerv(GL_TEXTURE_BINDING_2D, &t6);
+		glfn.glActiveTexture(GL_TEXTURE7); glGetIntegerv(GL_TEXTURE_BINDING_2D, &t7);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		int idDiff = 0;
+		bool alphaSame = true;
+		for (int i = 0; i < 128 * 128 * 4; ++i)
+			if (i % 4 == 3) alphaSame = alphaSame && px[i] == base[i];
+			else idDiff = (std::max)(idDiff, abs((int)px[i] - (int)base[i]));
+		lutOf(true);
+		run(px);
+		const int inv[2] = { at(px, 10, 0), at(px, 100, 1) };
+		gGradeStrength = 0.5f;
+		run(px);
+		const int half[2] = { at(px, 10, 0), at(px, 100, 1) };
+		gGrade = 0; gGradeStrength = 1.0f; gLutN = 0; gLutRgba.clear();
+		glDeleteTextures(1, &s6); glDeleteTextures(1, &s7);
+		printf("  grade: curve dark %d,%d,%d (was %d,%d,%d) bright %d,%d,%d (was %d,%d,%d); identity max change %d; inverted %d %d "
+			"(was %d %d); half %d %d\n", dk[0], dk[1], dk[2], at(base, 10, 0), at(base, 10, 1), at(base, 10, 2), br[0], br[1], br[2],
+			at(base, 100, 0), at(base, 100, 1), at(base, 100, 2), idDiff, inv[0], inv[1], at(base, 10, 0), at(base, 100, 1), half[0], half[1]);
+		check(gGradeProg != 0 && err == GL_NO_ERROR && offSame, "Grade: shader builds, no GL error; with nothing on the frame is untouched");
+		check(curve, "Grade: the tone curve darkens dark and brightens bright, hue kept");
+		check(idDiff <= 2 && alphaSame, "Grade: an identity table changes nothing, alpha kept");
+		check(abs(inv[0] - (255 - at(base, 10, 0))) <= 3 && abs(inv[1] - (255 - at(base, 100, 1))) <= 3 &&
+			abs(half[0] - 128) <= 3 && abs(half[1] - 128) <= 3, "Grade: an inverting table inverts; strength 0.5 mixes half");
+		check(act == GL_TEXTURE2 && t6 == (GLint)s6 && t7 == (GLint)s7, "Grade: active unit and units 6 and 7 bindings restored");
+		gFxaa = fxaaWas; gSharpen = sharpenWas; gBloom = bloomWas;
 	}
 
 	// Terrain drop: ground rising through a building floor as at the Raindance bridge's south end (measured from the map:
