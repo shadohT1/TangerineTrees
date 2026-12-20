@@ -2339,7 +2339,7 @@ static const char* STRUCT_MAIN_SRC =
 "            0.5, 1.5);\n"
 "        lit *= shade;\n"
 "        int li = int(layer);\n"
-"        float code = li < 254 ? uMat[li >> 2][li & 3] : 0.0;\n"
+"        float code = li < 254 ? mod(uMat[li >> 2][li & 3], 256.0) : 0.0;\n"
 "        if (faced && code > 0.5 && uShine > 0.0) glint = shine(code, base.rgb, light.rgb, lmax, N, nb);\n"
 // Lamps: the lightmap holds no light direction, but it brightens towards its lamp. Its brightness one texel either
 // side, along the lightmap's u and v, gives the relative change per texel, turned into a direction along the wall;
@@ -2381,7 +2381,10 @@ static const char* STRUCT_MAIN_SRC =
 "    fragColor = vec4(mix(mix(uHazeColor, sky, w), col.rgb, vis), col.a);\n"
      // Bloom mark: a glow core leaves alpha below 0.7 (0 at full glow) for the post pass. Nothing else in the frame
      // writes alpha that low: blending over an opaque frame leaves at least 0.75.
-"    if (uBloomOut > 0.5 && r.a * vis > 0.004) fragColor.a = 0.7 * (1.0 - r.a * vis);\n"
+     // bloom.csv scales a texture's mark: uMat carries (1 - strength) * 100 above its material code (x256).
+"    int bli = int(layer);\n"
+"    float bloomK = swapped && bli < 254 ? 1.0 - floor(uMat[bli >> 2][bli & 3] / 256.0) / 100.0 : 1.0;\n"
+"    if (uBloomOut > 0.5 && r.a * vis * bloomK > 0.004) fragColor.a = 0.7 * (1.0 - r.a * vis * bloomK);\n"
 "    if (uBldDebug > 2.5)\n"
 "        fragColor.rgb = glint;\n"
 "    else if (uBldDebug > 1.5)\n"
@@ -2439,7 +2442,7 @@ static const char* SHAPE_MAIN_SRC =
 "            0.5, 1.5);\n"
 "        col.rgb *= shade;\n"
 "        int li = int(layer);\n"
-"        float code = li < 254 ? uMat[li >> 2][li & 3] : 0.0;\n"
+"        float code = li < 254 ? mod(uMat[li >> 2][li & 3], 256.0) : 0.0;\n"
 "        if (faced && code > 0.5 && uShine > 0.0) { glint = shine(code, base.rgb, gl_Color.rgb, lmax, N, nb); col.rgb += glint; }\n"
 "    }\n"
 "    float w = smoothstep(0.80, 0.99, haze.a) * uSkyWeight;\n"
@@ -5223,6 +5226,7 @@ struct BldMaster {
 	bool antiTile = false;                  // listed in antitile.csv: frame x, y, lock x, y, turns in at
 	float at[5] = {};
 	uint8_t mat = 0;                        // materials.csv: metal * 16 + roughness, each 0..15 (0 = not listed)
+	uint8_t bloomDim = 0;                   // bloom.csv: (1 - strength) * 100, so 0 = full bloom (not listed)
 	bool requested = false;                 // queued or being decoded
 	bool failed = false;                    // its master did not decode: never asked for again
 };
@@ -5505,6 +5509,16 @@ static void loadBuildingMasters(BldLoad* job) {
 			}
 		fclose(fp);
 	}
+	// bloom.csv: name,strength (0..1), how strongly a texture's glow mask blooms; unlisted textures bloom fully.
+	std::map<std::string, uint8_t> bloomDims;
+	if (FILE* fp = fopen((job->dir + "\\bloom.csv").c_str(), "r")) {
+		char line[256], name[96];
+		float k = 1.0f;
+		while (fgets(line, sizeof(line), fp))
+			if (sscanf(line, "%95[^,],%f", name, &k) == 2 && isfinite(k))
+				bloomDims[name] = (uint8_t)lroundf((1.0f - (std::max)(0.0f, (std::min)(1.0f, k))) * 100.0f);
+		fclose(fp);
+	}
 	WIN32_FIND_DATAA fd;
 	HANDLE f = FindFirstFileA((job->dir + "\\*.ref.png").c_str(), &fd);
 	if (f != INVALID_HANDLE_VALUE) {
@@ -5525,6 +5539,8 @@ static void loadBuildingMasters(BldLoad* job) {
 				if (at != antiTile.end()) { m.antiTile = true; std::copy(at->second.begin(), at->second.end(), m.at); }
 				auto mat = materials.find(name);
 				if (mat != materials.end()) m.mat = mat->second;
+				auto dim = bloomDims.find(name);
+				if (dim != bloomDims.end()) m.bloomDim = dim->second;
 				job->out.push_back(std::move(m));
 				InterlockedIncrement(&job->decoded);
 			}
@@ -5752,7 +5768,7 @@ static void tickBuildings() {
 	{ // each relief layer's material, uploaded to the shader only when it changes
 		float codes[256] = {};
 		for (const BldMaster& m : gBldMasters)
-			if (m.layer >= 0 && m.layer < 256) codes[m.layer] = (float)m.mat;
+			if (m.layer >= 0 && m.layer < 256) codes[m.layer] = (float)m.mat + 256.0f * m.bloomDim;
 		if (memcmp(codes, gMatCode, sizeof(codes))) { memcpy(gMatCode, codes, sizeof(codes)); ++gMatVersion; }
 	}
 	const GLuint* names = NULL;

@@ -952,6 +952,18 @@ static void testOpenGL() {
 		glDisable(GL_BLEND);
 		const int markBlend = px[(64 * 128 + 32) * 4 + 3];
 		const uint8_t blendedRgb[3] = { px[(64 * 128 + 32) * 4], px[(64 * 128 + 32) * 4 + 1], px[(64 * 128 + 32) * 4 + 2] };
+		// bloom.csv strength 0.3 (dim 70 above the material code): the mark falls to 0.3, alpha 0.7 * 0.7; the colour
+		// and a material code below it (metal 1, roughness 1) are unchanged.
+		const uint8_t fullRgb[3] = { px[(64 * 128 + 32) * 4], px[(64 * 128 + 32) * 4 + 1], px[(64 * 128 + 32) * 4 + 2] };
+		gMatCode[0] = 15.0f * 16.0f + 15.0f + 256.0f * 70.0f;
+		++gMatVersion;
+		drawRelief();
+		const int markDim = px[(64 * 128 + 32) * 4 + 3];
+		const bool dimRgb = memcmp(px + (64 * 128 + 32) * 4, fullRgb, 3) == 0;
+		gMatCode[0] = 0.0f;
+		++gMatVersion;
+		printf("  bloom mark alpha at strength 0.3: %d (full glow %d), colour unchanged %d\n", markDim, markOn, dimRgb);
+		check(abs(markDim - 125) <= 2 && dimRgb, "Bloom strength per texture: bloom.csv 0.3 marks 0.3 of the glow");
 		gBloom = bloomWas;
 		printf("  bloom mark alpha: glow %d, bloom off %d, blended %d\n", markOn, markOff, markBlend);
 		check(markOn <= 1 && markOff == 255 && markBlend == 255 && glGetError() == GL_NO_ERROR,
