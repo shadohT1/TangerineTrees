@@ -248,6 +248,8 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_BLEND_SRC_RGB                    0x80C9
 #define GL_BLEND_DST_ALPHA                  0x80CA
 #define GL_BLEND_SRC_ALPHA                  0x80CB
+#define GL_CONSTANT_ALPHA                   0x8003
+#define GL_BLEND_COLOR                      0x8005
 #define GL_FUNC_ADD                         0x8006
 #define GL_BLEND_EQUATION_RGB               0x8009
 #define GL_BLEND_EQUATION_ALPHA             0x883D
@@ -294,6 +296,7 @@ typedef void(APIENTRY* PFNGLACTIVETEXTUREPROC)(GLenum);
 typedef void(APIENTRY* PFNGLBINDSAMPLERPROC)(GLuint, GLuint);
 typedef void(APIENTRY* PFNGLBLENDFUNCSEPARATEPROC)(GLenum, GLenum, GLenum, GLenum);
 typedef void(APIENTRY* PFNGLBLENDEQUATIONSEPARATEPROC)(GLenum, GLenum);
+typedef void(APIENTRY* PFNGLBLENDCOLORPROC)(GLfloat, GLfloat, GLfloat, GLfloat);
 typedef void(APIENTRY* PFNGLGENBUFFERSPROC)(GLsizei, GLuint*);
 typedef void(APIENTRY* PFNGLBINDBUFFERPROC)(GLenum, GLuint);
 typedef void(APIENTRY* PFNGLBUFFERDATAPROC)(GLenum, GLsizeiptr, const void*, GLenum);
@@ -342,6 +345,7 @@ struct GLFuncs {
 	PFNGLBINDSAMPLERPROC glBindSampler;
 	PFNGLBLENDFUNCSEPARATEPROC glBlendFuncSeparate;
 	PFNGLBLENDEQUATIONSEPARATEPROC glBlendEquationSeparate;
+	PFNGLBLENDCOLORPROC glBlendColor; // optional: bloom on model screens
 	PFNGLGENBUFFERSPROC glGenBuffers;
 	PFNGLBINDBUFFERPROC glBindBuffer;
 	PFNGLBUFFERDATAPROC glBufferData;
@@ -420,6 +424,7 @@ static bool loadGLFuncs() {
 	LOAD_GL(glBindSampler, PFNGLBINDSAMPLERPROC);
 	LOAD_GL(glBlendFuncSeparate, PFNGLBLENDFUNCSEPARATEPROC);
 	LOAD_GL(glBlendEquationSeparate, PFNGLBLENDEQUATIONSEPARATEPROC);
+	LOAD_GL(glBlendColor, PFNGLBLENDCOLORPROC);
 	LOAD_GL(glGenBuffers, PFNGLGENBUFFERSPROC);
 	LOAD_GL(glBindBuffer, PFNGLBINDBUFFERPROC);
 	LOAD_GL(glBufferData, PFNGLBUFFERDATAPROC);
@@ -5223,6 +5228,7 @@ struct BldMaster {
 	std::vector<uint8_t> relief;            // BLD_RELIEF square, RGBA: RG = brightness slope, as height
 	int layer = -1;                         // its layer in TEX_ID_BLDRELIEF
 	bool glow = false;                      // relief BA hold a glow mask
+	bool glowWhole = false;                 // the mask covers the whole texture (a screen): models bloom it too
 	bool antiTile = false;                  // listed in antitile.csv: frame x, y, lock x, y, turns in at
 	float at[5] = {};
 	uint8_t mat = 0;                        // materials.csv: metal * 16 + roughness, each 0..15 (0 = not listed)
@@ -5402,6 +5408,9 @@ static void addBuildingGlow(const uint8_t* mask, int w, int h, BldMaster& m) {
 		m.relief[i * 4 + 3] = (uint8_t)lroundf((std::min)(255.0f, core[i]));
 	}
 	m.glow = true;
+	double sum = 0.0;
+	for (float v : core) sum += v;
+	m.glowWhole = sum >= 0.9 * 255.0 * core.size();
 }
 
 // One BLD_RELIEF layer per decoded master in TEX_ID_BLDRELIEF. Gives each newly decoded master a layer and uploads
@@ -5597,7 +5606,7 @@ static void evictBuildingMasters() {
 		std::vector<uint8_t>().swap(m.relief);
 		if (m.layer >= 0) gBldFreeLayers.push_back(m.layer);
 		m.layer = -1;
-		m.glow = false;
+		m.glow = m.glowWhole = false;
 	}
 }
 
@@ -5614,6 +5623,7 @@ static void pumpBuildingDecode() {
 			m.mips.swap(d.mips);
 			m.relief.swap(d.relief);
 			m.glow = d.glow;
+			m.glowWhole = d.glowWhole;
 		}
 		delete gBldDecode;
 		gBldDecode = NULL;
@@ -5863,6 +5873,40 @@ static void tickBuildings() {
 	glPopClientAttrib();
 }
 
+// Screens on models (display stands, pads) are drawn by the stock shape code, which the building shader's glow never
+// reaches. A batch whose texture is a swapped master with a whole-screen glow mask is marked for bloom at its bloom.csv
+// strength k: alpha factors (CONSTANT_ALPHA, ZERO), the blend colour's alpha set so the batch leaves 0.7 * (1 - k).
+// The swapped texture's own alpha is its relief layer code, 254 - layer, so the constant divides that out. Only
+// opaque batches are marked; endFieldMark and the saved blend colour put everything back.
+static unsigned gScreenDraws = 0; // model screen batches marked for bloom, since the last Info
+struct ScreenMarkState { FieldMarkState fm; GLfloat color[4]; };
+static bool beginScreenMark(ScreenMarkState& st, GLuint tex) {
+	if (gBloom <= 0.0f || !tex || !glfn.hasSeparateBlend || !glfn.glBlendColor) return false;
+	const BldMaster* m = NULL;
+	for (const BldSwap& s : gBldSwaps) // ponytail: linear scan of the swaps (dozens); a map if it ever shows in a profile
+		if (s.name == tex) { m = &gBldMasters[s.master]; break; }
+	if (!m || !m->glowWhole || m->layer < 0 || m->bloomDim >= 100) return false;
+	GLboolean mask[4] = {};
+	glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+	if (!mask[3] || glIsEnabled(GL_BLEND)) return false;
+	st.fm.blend = GL_FALSE;
+	glGetIntegerv(GL_BLEND_SRC_RGB, &st.fm.src);
+	glGetIntegerv(GL_BLEND_DST_RGB, &st.fm.dst);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st.fm.srcA);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &st.fm.dstA);
+	glGetFloatv(GL_BLEND_COLOR, st.color);
+	const float target = 0.7f * m->bloomDim / 100.0f;
+	glEnable(GL_BLEND);
+	glfn.glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_CONSTANT_ALPHA, GL_ZERO);
+	glfn.glBlendColor(0.0f, 0.0f, 0.0f, (std::min)(1.0f, target * 255.0f / (254 - m->layer)));
+	++gScreenDraws;
+	return true;
+}
+static void endScreenMark(const ScreenMarkState& st) {
+	endFieldMark(st.fm);
+	glfn.glBlendColor(st.color[0], st.color[1], st.color[2], st.color[3]);
+}
+
 #ifndef TANGERINE_TEST
 // InteriorShape::RenderImage::render vtable hook: recolours fog only. Scoping, culling, geometry and the
 // stock fog amount are untouched, and any failed check leaves the stock draw exactly as it was.
@@ -6008,18 +6052,24 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	int* uvs, int* colors, int* haze, int arrays) {
 	// Buildings: ITRRender::renderSurfacesOGLSP (0x004f8840) sets each material's state, then flushes here.
 	if (gInStructure) updateStructBloomMark();
-	FieldMarkState fm;
-	const bool marked = gInForceField ? beginFieldMark(fm) : gInGlowFx && beginFieldMark(fm, true);
-	if (!gInMoveable) {
-		((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
-		if (marked) endFieldMark(fm);
-		return;
-	}
 	const char* s = (const char*)self;
 	int layers = *(const int*)(s + 0x244) == *(const int*)(s + 0x180);
 	for (int i = 0; i < 4; ++i) layers += uvs[i * 5] != 0;
 	bool hazed = false;
 	for (int i = 0; i < haze[0] && !hazed; ++i) hazed = ((const float*)haze[4])[i] != 1.0f;
+	FieldMarkState fm;
+	const bool marked = gInForceField ? beginFieldMark(fm) : gInGlowFx && beginFieldMark(fm, true);
+	// Model screens: one texture layer, at +0x244 (drawSurfaceToBitmap binds it from there), and no haze pass, so
+	// the flush changes no blend state of its own while the mark is set.
+	ScreenMarkState sm;
+	const bool screen = !marked && !gInStructure && layers == 1 && !hazed &&
+		beginScreenMark(sm, *(const GLuint*)(s + 0x244));
+	if (!gInMoveable) {
+		((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
+		if (marked) endFieldMark(fm);
+		if (screen) endScreenMark(sm);
+		return;
+	}
 	StructFogState st;
 	const bool active = layers == 1 && *(const int*)(s + 0x264) == 1 /* MODULATE */ && *(const int*)(s + 0x154) == 0 &&
 		*(const int*)(s + 0x170) >= 2 && beginStructureFog(s, st, gShapeFogSync, gShapeRelief, true, hazed);
@@ -6027,6 +6077,7 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
 	if (active) endStructureFog(st);
 	if (marked) endFieldMark(fm);
+	if (screen) endScreenMark(sm);
 }
 
 // ITRInstance::setDetailByPixels (0x004f3890, "Box3F::contains" in the export) picks an interior's detail level from
@@ -7354,6 +7405,9 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		n += snprintf(line + n, sizeof(line) - n, " %s%s", gFxSeen[i][0] == '*' ? "*" : "", gFxSeen[i] + 1);
 	print("%s", line);
 	gFxDraws = 0;
+	snprintf(line, sizeof(line), "  Model screen batches marked for bloom: %u", gScreenDraws);
+	print("%s", line);
+	gScreenDraws = 0;
 	if (!gBldLoaded) {
 		if (gBldLoad)
 			snprintf(line, sizeof(line), "  Buildings loading: %ld decoded in %lu ms", gBldLoad->decoded,

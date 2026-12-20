@@ -1957,6 +1957,51 @@ static void testOpenGL() {
 			solidAfter[4] == GL_FALSE && glGetError() == GL_NO_ERROR,
 			"Effects: a beam marks bloom by its coverage with its colour as stock, darkening is unmarked, an unblended "
 			"model marks fully; blend state restored");
+		// Model screens: a swapped whole-screen master (layer 4, so its texels carry alpha 250) at bloom strength 0.5
+		// leaves alpha 0.35 and its colour; a texture that is not one, or a blended batch, is not marked.
+		{
+			BldMaster scr;
+			scr.layer = 4; scr.glowWhole = true; scr.bloomDim = 50;
+			gBldMasters.push_back(scr);
+			BldSwap sw;
+			sw.name = 0x4D534401u; sw.master = (int)gBldMasters.size() - 1;
+			gBldSwaps.push_back(sw);
+			auto screenQuad = [&](int x, GLuint tex, bool blend, uint8_t out[4], GLint after[2], GLfloat color[4]) {
+				if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+				glBlendFunc(GL_ONE, GL_ZERO);
+				glfn.glBlendColor(0.1f, 0.2f, 0.3f, 0.4f);
+				ScreenMarkState sm;
+				const bool marked = beginScreenMark(sm, tex);
+				glColor4f(0.9f, 0.6f, 0.2f, 250.0f / 255.0f);
+				glBegin(GL_QUADS);
+				glVertex2f(x / 64.0f - 1.0f, 0.0f); glVertex2f((x + 8) / 64.0f - 1.0f, 0.0f);
+				glVertex2f((x + 8) / 64.0f - 1.0f, 8.0f / 64.0f); glVertex2f(x / 64.0f - 1.0f, 8.0f / 64.0f);
+				glEnd();
+				if (marked) endScreenMark(sm);
+				glReadPixels(x + 4, 68, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+				after[0] = glIsEnabled(GL_BLEND);
+				glGetIntegerv(GL_BLEND_DST_ALPHA, &after[1]);
+				glGetFloatv(GL_BLEND_COLOR, color);
+				glDisable(GL_BLEND);
+				glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+			};
+			glClear(GL_COLOR_BUFFER_BIT);
+			uint8_t on[4], other[4], blended[4];
+			GLint onAfter[2], otherAfter[2], blendedAfter[2];
+			GLfloat onColor[4], c2[4], c3[4];
+			screenQuad(0, sw.name, false, on, onAfter, onColor);
+			screenQuad(16, sw.name + 1, false, other, otherAfter, c2);
+			screenQuad(32, sw.name, true, blended, blendedAfter, c3);
+			printf("  screens: marked %d,%d,%d alpha %d (blend on after %d, colour alpha %.2f); other texture alpha %d; "
+				"blended alpha %d\n", on[0], on[1], on[2], on[3], onAfter[0], onColor[3], other[3], blended[3]);
+			check(abs(on[3] - 89) <= 2 && abs(on[0] - 230) <= 1 && abs(on[1] - 153) <= 1 && onAfter[0] == GL_FALSE &&
+				onAfter[1] == GL_ZERO && fabsf(onColor[3] - 0.4f) < 0.01f && fabsf(onColor[0] - 0.1f) < 0.01f &&
+				other[3] == 250 && blended[3] == 250 && glGetError() == GL_NO_ERROR,
+				"Screens: a model screen marks bloom at its bloom.csv strength with its colour as stock; other textures "
+				"and blended batches are not marked; blend state and colour restored");
+			gBldSwaps.pop_back();
+			gBldMasters.pop_back();
+		}
 		check(glowShapeName("shapes\\lflame.dts") && glowShapeName("PlasmaEx.DTS") && glowShapeName("zap_5") &&
 			!glowShapeName("smoke.dts") && !glowShapeName("flash") && !glowShapeName("grenade.dts"),
 			"Effects: explosion, projectile and jet models glow by file name; smoke and shells do not");
