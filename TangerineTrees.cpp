@@ -5685,12 +5685,50 @@ static BldLoad* gBldLoad = NULL;
 static bool gBldLoaded = false;
 static std::string gBldDir;
 
-// Per-item bloom strengths, changed live (TangerineTrees::SetBloomItem, the menu's effect page) and saved back to
-// bloom.csv. gFxBloom holds every row and is replaced when the building list loads, so edits are also kept apart, to
-// be laid over it again then and merged into the file on save.
+// Per-item bloom strengths. buildings\bloom.csv holds the defaults (shipped, and written by the Skinner). The player's
+// own values live apart in plugins\TangerineTrees_bloom.csv, which no release contains, laid over the defaults and
+// saved on every change (SetBloomItem, the menu's Bloom per effect screen). gFxBloom holds the result, which effects
+// and lights read as they draw; the building list load replaces it, so the player's rows are laid over again then.
 typedef std::vector<std::pair<std::string, float>> BloomRows;
-static BloomRows gBloomEdits;
+static BloomRows gBloomDefaults;              // bloom.csv as loaded
+static BloomRows gBloomUser;                  // the player's file
+static bool gBloomUserRead = false;
+static std::string gBloomUserPath;            // set by the smoke test; else plugins\TangerineTrees_bloom.csv
+static std::vector<std::string> gFxSeenGlow;  // glowing effects drawn this game, the first seen last
 static const char* const FX_NAMES[] = { "beam", "lightning", "repair", "trail", "tracer" }; // FX_HOOKS[].name
+// Every effect that can glow: its weapon group (a key starting with '#') and its menu label. Models from the stock
+// data blocks (baseProjData.cs, baseExpData.cs, item.cs, turret.cs).
+struct BloomPart { const char* name; const char* group; const char* label; };
+static const BloomPart BLOOM_PARTS[] = {
+	{ "discb", "#disc", "Disc: disc" }, { "bluex", "#disc", "Disc: explosion" },
+	{ "plasmabolt", "#plasma", "Plasma: bolt" }, { "plasmaex", "#plasma", "Plasma: explosion" },
+	{ "fiery", "#grenade", "Grenade: explosion" }, { "mortarex", "#mortar", "Mortar: explosion" },
+	{ "shotgunbolt", "#blaster", "Blaster: bolt" }, { "shotgunex", "#blaster", "Blaster: explosion" },
+	{ "chainspk", "#chaingun", "Chaingun: sparks" }, { "tracer", "#chaingun", "Chaingun: tracers" },
+	{ "beam", "#laser", "Laser: beam" }, { "laserhit", "#laser", "Laser: hit" },
+	{ "lightning", "#elf", "ELF gun: lightning" }, { "repair", "#repair", "Repair gun: beam" },
+	{ "fusionbolt", "#turrets", "Turret: fusion bolt" }, { "fusionex", "#turrets", "Turret: fusion blast" },
+	{ "enbolt", "#turrets", "Turret: energy bolt" }, { "enex", "#turrets", "Turret: energy blast" },
+	{ "tumult_small", "#explosions", "Debris: small" }, { "tumult_medium", "#explosions", "Debris: medium" },
+	{ "tumult_large", "#explosions", "Debris: large" }, { "flash_small", "#explosions", "Flash: small" },
+	{ "flash_medium", "#explosions", "Flash: medium" }, { "flash_large", "#explosions", "Flash: large" },
+	{ "shockwave", "#explosions", "Mine shockwave" }, { "shockwave_large", "#explosions", "Big shockwave" },
+	{ "shield", "#shields", "Shield hit" }, { "shield_medium", "#shields", "Shield hit: medium" },
+	{ "shield_large", "#shields", "Shield hit: large" },
+	{ "lflame", "", "Jets: light armour" }, { "mflame", "", "Jets: medium armour" }, { "hflame", "", "Jets: heavy armour" },
+	{ "trail", "", "Swoosh trails" }, { "plasmatrail", "", "Plasma trail" }, { "plastrail", "", "Plasma trail 2" },
+	{ "pulse", "", "Pulse" }, { "zap", "", "Electric zap" }, { "zap_5", "", "Electric zap 5" },
+};
+struct BloomGroup { const char* key; const char* label; };
+static const BloomGroup BLOOM_GROUPS[] = {
+	{ "#disc", "Disc launcher" }, { "#plasma", "Plasma gun" }, { "#grenade", "Grenade launcher" }, { "#mortar", "Mortar" },
+	{ "#blaster", "Blaster" }, { "#chaingun", "Chaingun" }, { "#laser", "Laser rifle" }, { "#elf", "ELF gun" },
+	{ "#repair", "Repair gun" }, { "#turrets", "Turrets" }, { "#explosions", "Object explosions" },
+	{ "#shields", "Shield hits" },
+};
+static const char* const BLOOM_SECTIONS[] = { "Seen this game", "Weapons", "Jets", "Each effect part", "Building lights",
+	"Screens and textures" };
+static const int BLOOM_SECTION_COUNT = sizeof(BLOOM_SECTIONS) / sizeof(BLOOM_SECTIONS[0]);
 static void readBloomCsv(const std::string& path, BloomRows& rows) { // name,strength; the header line fails the scan
 	FILE* fp = fopen(path.c_str(), "r");
 	if (!fp) return;
@@ -5712,43 +5750,119 @@ static void applyBloomItem(const std::string& name, float k) {
 	for (BldMaster& m : gBldMasters)
 		if (_stricmp(m.name.c_str(), name.c_str()) == 0) m.bloomDim = (uint8_t)lroundf((1.0f - k) * 100.0f);
 }
-// What the menu lists: the effects (beams first, then the models), then by name the object lights, the textures with
-// a glow mask and any other bloom.csv row. kind: effect, light or texture.
-static void bloomItems(std::vector<std::pair<std::string, const char*>>& items) {
-	for (const char* n : FX_NAMES) items.emplace_back(n, "effect");
-	for (const char* n : GLOW_SHAPES) items.emplace_back(n, "effect");
-	const size_t effects = items.size();
-	auto add = [&](const std::string& n, const char* kind) {
-		for (const auto& it : items)
-			if (_stricmp(it.first.c_str(), n.c_str()) == 0) return;
-		items.emplace_back(n, kind);
-	};
-	for (const BldLight& l : gBldLights) add(l.name, "light");
-	for (const BldMaster& m : gBldMasters)
-		if (m.glow) add(m.name, "texture");
-	for (const auto& r : gFxBloom) add(r.first, "texture");
-	for (const auto& r : gBloomEdits) add(r.first, "texture");
-	std::sort(items.begin() + effects, items.end(), [](const std::pair<std::string, const char*>& a,
-		const std::pair<std::string, const char*>& b) { return strcmp(a.first.c_str(), b.first.c_str()) < 0; });
+static void eraseBloomRow(BloomRows& rows, const std::string& name) {
+	for (size_t i = 0; i < rows.size(); ++i)
+		if (_stricmp(rows[i].first.c_str(), name.c_str()) == 0) { rows.erase(rows.begin() + i); return; }
 }
-// Writes the edits into bloom.csv: the file as it is now, edited rows replaced or added, sorted by name as the
-// Skinner writes it, through a temporary file so a failed write leaves the old one.
-static bool saveBloomCsv(std::string& path) {
-	path = (gBldDir.empty() ? getPluginSubdir("TangerineTrees\\buildings") : gBldDir) + "\\bloom.csv";
-	BloomRows rows;
-	readBloomCsv(path, rows);
-	for (const auto& e : gBloomEdits) setBloomRow(rows, e.first, e.second);
+static const BloomPart* bloomPart(const std::string& name) {
+	for (const BloomPart& p : BLOOM_PARTS)
+		if (_stricmp(p.name, name.c_str()) == 0) return &p;
+	return NULL;
+}
+static float bloomDefault(const std::string& name) {
+	for (const auto& r : gBloomDefaults)
+		if (_stricmp(r.first.c_str(), name.c_str()) == 0) return r.second;
+	return 1.0f;
+}
+// The names a key sets: a weapon group's parts, else the name itself, spelt as the plugin knows it.
+static std::vector<std::string> bloomNames(const std::string& key) {
+	std::vector<std::string> out;
+	if (!key.empty() && key[0] == '#') {
+		for (const BloomPart& p : BLOOM_PARTS)
+			if (_stricmp(p.group, key.c_str()) == 0) out.emplace_back(p.name);
+		return out;
+	}
+	out.push_back(key);
+	if (const BloomPart* p = bloomPart(key)) out[0] = p->name;
+	for (const BldLight& l : gBldLights)
+		if (_stricmp(l.name.c_str(), key.c_str()) == 0) out[0] = l.name;
+	for (const BldMaster& m : gBldMasters)
+		if (_stricmp(m.name.c_str(), key.c_str()) == 0) out[0] = m.name;
+	return out;
+}
+static std::string bloomLabel(const std::string& key) {
+	for (const BloomGroup& g : BLOOM_GROUPS)
+		if (_stricmp(g.key, key.c_str()) == 0) return g.label;
+	const BloomPart* p = bloomPart(key);
+	return p ? p->label : key;
+}
+// A glowing effect drawn: listed first in Seen this game the first time.
+static void noteSeenEffect(const char* name, size_t n) {
+	for (const std::string& s : gFxSeenGlow)
+		if (s.size() == n && _strnicmp(s.c_str(), name, n) == 0) return;
+	gFxSeenGlow.insert(gFxSeenGlow.begin(), std::string(name, n));
+}
+// The keys menu section s lists (BLOOM_SECTIONS); building sections hold what this map's list has, by name.
+static void bloomSection(int s, std::vector<std::string>& keys) {
+	if (s == 0) keys = gFxSeenGlow;
+	else if (s == 1) for (const BloomGroup& g : BLOOM_GROUPS) keys.emplace_back(g.key);
+	else if (s == 2) keys = { "lflame", "mflame", "hflame" };
+	else if (s == 3) for (const BloomPart& p : BLOOM_PARTS) keys.emplace_back(p.name);
+	else if (s == 4 || s == 5) {
+		auto add = [&](const std::string& n) {
+			if (bloomPart(n)) return;
+			bool light = false;
+			for (const BldLight& l : gBldLights) light |= _stricmp(l.name.c_str(), n.c_str()) == 0;
+			if (light != (s == 4)) return;
+			for (const std::string& k : keys)
+				if (_stricmp(k.c_str(), n.c_str()) == 0) return;
+			keys.push_back(n);
+		};
+		for (const BldLight& l : gBldLights) add(l.name);
+		for (const BldMaster& m : gBldMasters)
+			if (m.glow) add(m.name);
+		for (const auto& r : gBloomDefaults) add(r.first);
+		for (const auto& r : gBloomUser) add(r.first);
+		std::sort(keys.begin(), keys.end());
+	}
+}
+static std::string bloomUserPath() {
+	return gBloomUserPath.empty() ? getPluginSubdir("TangerineTrees_bloom.csv") : gBloomUserPath;
+}
+// The player's file, read once: at startup, so effects use it even before the building list loads.
+static void ensureUserBloom() {
+	if (gBloomUserRead) return;
+	gBloomUserRead = true;
+	readBloomCsv(bloomUserPath(), gBloomUser);
+	for (const auto& r : gBloomUser) applyBloomItem(r.first, r.second);
+}
+// Writes the player's file whole, sorted, through a temporary file so a failed write leaves the old one.
+static bool saveUserBloom() {
+	BloomRows rows = gBloomUser;
 	std::sort(rows.begin(), rows.end(), [](const BloomRows::value_type& a, const BloomRows::value_type& b) {
 		return strcmp(a.first.c_str(), b.first.c_str()) < 0; });
-	const std::string tmp = path + ".tmp";
+	const std::string path = bloomUserPath(), tmp = path + ".tmp";
 	FILE* fp = fopen(tmp.c_str(), "w");
 	if (!fp) return false;
 	bool ok = fprintf(fp, "name,strength\n") > 0;
 	for (const auto& r : rows) ok = ok && fprintf(fp, "%s,%g\n", r.first.c_str(), r.second) > 0;
 	ok = fclose(fp) == 0 && ok && MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
 	if (!ok) DeleteFileA(tmp.c_str());
-	else gBloomEdits.clear();
 	return ok;
+}
+// Sets every name of key to k at once and saves; a value equal to the default drops the player's row, so a later
+// change of the default reaches it. reset: back to the default.
+static bool setBloomItem(const std::string& key, float k, bool reset) {
+	ensureUserBloom();
+	for (const std::string& n : bloomNames(key)) {
+		const float v = reset ? bloomDefault(n) : k;
+		applyBloomItem(n, v);
+		if (fabsf(v - bloomDefault(n)) < 0.005f) eraseBloomRow(gBloomUser, n);
+		else setBloomRow(gBloomUser, n, v);
+	}
+	return saveUserBloom();
+}
+// "60 percent", with "(default 30)" when it differs, or "(parts differ)" for a weapon whose parts were set apart.
+static std::string bloomText(const std::string& key) {
+	const std::vector<std::string> names = bloomNames(key);
+	if (names.empty()) return "";
+	const float v = fxBloomStrength(names[0].c_str(), names[0].size()), d = bloomDefault(names[0]);
+	bool mixed = false;
+	for (const std::string& n : names) mixed |= fabsf(fxBloomStrength(n.c_str(), n.size()) - v) > 0.005f;
+	std::string text = std::to_string(lroundf(v * 100.0f)) + " percent";
+	if (mixed) text += "  (parts differ)";
+	else if (fabsf(v - d) > 0.005f) text += "  (default " + std::to_string(lroundf(d * 100.0f)) + ")";
+	return text;
 }
 static BldDecode* gBldDecode = NULL;          // at most one decode in flight
 static std::vector<int> gBldQueue;            // masters waiting for the next decode
@@ -6278,7 +6392,9 @@ static void tickBuildings() {
 		gBldMasters = std::move(gBldLoad->out);
 		gBldLights = std::move(gBldLoad->lights);
 		gFxBloom = std::move(gBldLoad->fxBloom);
-		for (const auto& e : gBloomEdits) applyBloomItem(e.first, e.second); // set before the list was read
+		gBloomDefaults = gFxBloom;
+		ensureUserBloom();
+		for (const auto& r : gBloomUser) applyBloomItem(r.first, r.second); // the player's values over the defaults
 		const DWORD ms = GetTickCount() - gBldLoad->started;
 		const bool outOfMemory = gBldLoad->outOfMemory;
 		delete gBldLoad;
@@ -6580,6 +6696,7 @@ static float glowFxModel(const char* image, int shapeAt) {
 	const char* base;
 	size_t n;
 	shapeBaseName(name, base, n);
+	noteSeenEffect(base, n);
 	return fxBloomStrength(base, n);
 }
 
@@ -6589,6 +6706,8 @@ template <int I> static void __fastcall hookFxRender(void* self, void* /*edx*/, 
 	gFxBloomK = !(gMode > 0 && gBloom > 0.0f) ? 0.0f : FX_HOOKS[I].shapeAt < 0 ?
 		fxBloomStrength(FX_HOOKS[I].name, strlen(FX_HOOKS[I].name)) : glowFxModel((const char*)self, FX_HOOKS[I].shapeAt);
 	gInGlowFx = gFxBloomK > 0.0f;
+	if (FX_HOOKS[I].shapeAt < 0 && gMode > 0 && gBloom > 0.0f)
+		noteSeenEffect(FX_HOOKS[I].name, strlen(FX_HOOKS[I].name));
 	((TerrainRenderFn)gOrigFxRender[I])(self, rc);
 	gInGlowFx = was;
 	gFxBloomK = wasK;
@@ -7102,33 +7221,52 @@ static const char* __cdecl cmdSetBloom(void*, int, int argc, const char** argv) 
 	return "True";
 }
 
-// Per-item bloom (bloom.csv): BloomItem(i) gives the i-th item as "name kind" ("" past the end), for the menu.
-static const char* __cdecl cmdBloomItem(void*, int, int argc, const char** argv) {
+// Per-item bloom, for the menu's Bloom per effect screen and the console. A key is a name from bloom.csv (a model,
+// an effect, a light or a texture) or a weapon group ("#disc"), which sets all its parts.
+static const char* __cdecl cmdBloomSection(void*, int, int argc, const char** argv) { // its name, "" past the end
+	const int s = argc > 1 && argv[1] ? atoi(argv[1]) : -1;
+	return s >= 0 && s < BLOOM_SECTION_COUNT ? BLOOM_SECTIONS[s] : "";
+}
+static const char* __cdecl cmdBloomEntry(void*, int, int argc, const char** argv) { // section, index: a key or ""
 	static std::string result;
-	std::vector<std::pair<std::string, const char*>> items;
-	bloomItems(items);
-	const int i = argc > 1 && argv[1] ? atoi(argv[1]) : -1;
-	if (i < 0 || i >= (int)items.size()) return "";
-	result = items[i].first + " " + items[i].second;
+	std::vector<std::string> keys;
+	if (argc > 2 && argv[1] && argv[2]) bloomSection(atoi(argv[1]), keys);
+	const int i = argc > 2 && argv[2] ? atoi(argv[2]) : -1;
+	result = i >= 0 && i < (int)keys.size() ? keys[i] : "";
+	return result.c_str();
+}
+static const char* __cdecl cmdBloomEntryLabel(void*, int, int argc, const char** argv) {
+	static std::string result;
+	result = bloomLabel(argc > 1 && argv[1] ? argv[1] : "");
+	return result.c_str();
+}
+static const char* __cdecl cmdBloomItemText(void*, int, int argc, const char** argv) {
+	static std::string result;
+	ensureUserBloom();
+	result = bloomText(argc > 1 && argv[1] ? argv[1] : "");
 	return result.c_str();
 }
 static const char* __cdecl cmdListBloomItems(void*, int, int, const char**) {
-	std::vector<std::pair<std::string, const char*>> items;
-	bloomItems(items);
-	for (const auto& it : items) {
-		char line[160];
-		snprintf(line, sizeof(line), "  %-20s %-8s %3ld%%", it.first.c_str(), it.second,
-			lroundf(fxBloomStrength(it.first.c_str(), it.first.size()) * 100.0f));
-		print("%s", line);
+	ensureUserBloom();
+	for (int s = 0; s < BLOOM_SECTION_COUNT; ++s) {
+		std::vector<std::string> keys;
+		bloomSection(s, keys);
+		print("%s:", BLOOM_SECTIONS[s]);
+		for (const std::string& k : keys) {
+			char line[200];
+			snprintf(line, sizeof(line), "  %-22s %-18s %s", bloomLabel(k).c_str(), k.c_str(), bloomText(k).c_str());
+			print("%s", line);
+		}
 	}
-	print("TangerineTrees: %s bloom items; SetBloomItem(name, 0..1) changes one, SaveBloomItems() writes bloom.csv",
-		std::to_string(items.size()).c_str());
+	print("TangerineTrees: SetBloomItem(key, 0..1) changes one, ResetBloomItem(key) puts its default back; your values "
+		"are saved in %s", bloomUserPath().c_str());
 	return "True";
 }
-static const char* __cdecl cmdGetBloomItem(void*, int, int argc, const char** argv) {
+static const char* __cdecl cmdGetBloomItem(void*, int, int argc, const char** argv) { // a group: its first part
 	static char result[16];
-	const char* name = argc > 1 && argv[1] ? argv[1] : "";
-	snprintf(result, sizeof(result), "%g", fxBloomStrength(name, strlen(name)));
+	ensureUserBloom();
+	const std::vector<std::string> names = bloomNames(argc > 1 && argv[1] ? argv[1] : "");
+	snprintf(result, sizeof(result), "%g", names.empty() ? 1.0f : fxBloomStrength(names[0].c_str(), names[0].size()));
 	return result;
 }
 static const char* __cdecl cmdSetBloomItem(void*, int, int argc, const char** argv) {
@@ -7139,24 +7277,23 @@ static const char* __cdecl cmdSetBloomItem(void*, int, int argc, const char** ar
 		return "False";
 	}
 	k = roundf(k * 100.0f) / 100.0f;
-	std::string name = argv[1]; // spelt as the list has it
-	std::vector<std::pair<std::string, const char*>> items;
-	bloomItems(items);
-	for (const auto& it : items)
-		if (_stricmp(it.first.c_str(), name.c_str()) == 0) name = it.first;
-	applyBloomItem(name, k);
-	setBloomRow(gBloomEdits, name, k);
-	print("TangerineTrees: %s blooms at %s%%", name.c_str(), std::to_string(lroundf(k * 100.0f)).c_str());
-	return "True";
-}
-static const char* __cdecl cmdSaveBloomItems(void*, int, int, const char**) {
-	if (gBloomEdits.empty()) return "True"; // nothing changed: the file is left as it is
-	std::string path;
-	if (!saveBloomCsv(path)) {
-		print("TangerineTrees: failed to save %s", path.c_str());
+	if (bloomNames(argv[1]).empty()) {
+		print("TangerineTrees: no weapon %s; ListBloomItems() lists them", argv[1]);
 		return "False";
 	}
-	print("TangerineTrees: saved %s", path.c_str());
+	if (!setBloomItem(argv[1], k, false)) {
+		print("TangerineTrees: failed to save %s", bloomUserPath().c_str());
+		return "False";
+	}
+	print("TangerineTrees: %s blooms at %s%%", bloomLabel(argv[1]).c_str(), std::to_string(lroundf(k * 100.0f)).c_str());
+	return "True";
+}
+static const char* __cdecl cmdResetBloomItem(void*, int, int argc, const char** argv) {
+	if (argc < 2 || !argv[1] || !argv[1][0]) return "False";
+	if (!setBloomItem(argv[1], 1.0f, true)) {
+		print("TangerineTrees: failed to save %s", bloomUserPath().c_str());
+		return "False";
+	}
 	return "True";
 }
 
@@ -8269,11 +8406,14 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetSharpen", cmdSetSharpen, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloom", cmdSetBloom, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloomDebug", cmdSetBloomDebug, 0);
-	addCommand(console, 0, "TangerineTrees::BloomItem", cmdBloomItem, 0);
+	addCommand(console, 0, "TangerineTrees::BloomSection", cmdBloomSection, 0);
+	addCommand(console, 0, "TangerineTrees::BloomEntry", cmdBloomEntry, 0);
+	addCommand(console, 0, "TangerineTrees::BloomEntryLabel", cmdBloomEntryLabel, 0);
+	addCommand(console, 0, "TangerineTrees::BloomItemText", cmdBloomItemText, 0);
 	addCommand(console, 0, "TangerineTrees::ListBloomItems", cmdListBloomItems, 0);
 	addCommand(console, 0, "TangerineTrees::GetBloomItem", cmdGetBloomItem, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloomItem", cmdSetBloomItem, 0);
-	addCommand(console, 0, "TangerineTrees::SaveBloomItems", cmdSaveBloomItems, 0);
+	addCommand(console, 0, "TangerineTrees::ResetBloomItem", cmdResetBloomItem, 0);
 	addCommand(console, 0, "TangerineTrees::SetAo", cmdSetAo, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoRadius", cmdSetAoRadius, 0);
 	addCommand(console, 0, "TangerineTrees::SetSunShadow", cmdSetSunShadow, 0);
@@ -8412,6 +8552,7 @@ static void __stdcall onFrame() {
 			print("TangerineTrees: could not restore endFrame page protection.");
 		addCommands();
 		loadAllPrefs(false);
+		ensureUserBloom();
 		setup();
 	}
 	// Reap completed background decode workers even when disabled or outside a mission (H01).

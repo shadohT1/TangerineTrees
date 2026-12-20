@@ -87,20 +87,30 @@ TerrainPicker::Row(6, "Grade strength", "gradestrength", 0.05, 0, 1, "SetGradeSt
 TerrainPicker::Row(5, "Bloom debug", "bloomdebug", 1, 0, 2, "SetBloomDebug", "slider");
 TerrainPicker::Row(5, "Building debug", "buildingdebug", 1, 0, 3, "SetBuildingDebug", "slider");
 
-// The effect bloom screen, opened from the Screen tab (it has no tab of its own): a page of the plugin's list of
-// effects, lights and glowing textures (TangerineTrees::BloomItem), a slider each, saved to bloom.csv on close.
+// The effect bloom screen, opened from the Screen tab (it has no tab of its own): one section of the plugin's list
+// (TangerineTrees::BloomSection, BloomEntry) at a time, eight sliders a page. The plugin saves each change to the
+// player's own file, plugins\TangerineTrees_bloom.csv, so nothing waits for the menu to close.
 $TerrainPicker::FxTab = 7;
 $TerrainPicker::FxPerPage = 8;
 function TerrainPicker::FxRows() {
-	TerrainPicker::Row($TerrainPicker::FxTab, "Effect bloom", "fxpage", 1, 0, 0, "", "cycle");
+	TerrainPicker::Row($TerrainPicker::FxTab, "Show", "fxsection", 1, 0, 0, "", "cycle");
+	TerrainPicker::Row($TerrainPicker::FxTab, "Page", "fxpage", 1, 0, 0, "", "cycle");
 	for (%s = 1; %s <= $TerrainPicker::FxPerPage; %s++) {
 		TerrainPicker::Row($TerrainPicker::FxTab, "", "fx" @ %s, 0.05, 0, 1, "", "slider");
 		$TerrainPicker::Slot[$TerrainPicker::Rows - 1] = %s;
 		$TerrainPicker::Unit[$TerrainPicker::Rows - 1] = 100;
 	}
+	TerrainPicker::Row($TerrainPicker::FxTab, "Defaults", "fxreset", 1, 0, 0, "", "open");
 	TerrainPicker::Row($TerrainPicker::FxTab, "Back", "fxback", 1, 0, 0, "", "open");
 }
 TerrainPicker::FxRows();
+// What a slider does, by section (the order of TangerineTrees::BloomSection).
+$TerrainPicker::FxHelp[0] = "Glowing effects drawn this game, newest first. 0 no glow, 100 full; saved at once.";
+$TerrainPicker::FxHelp[1] = "Every glowing part of a weapon together. Each effect part sets them one by one.";
+$TerrainPicker::FxHelp[2] = "Jet flames, by armour. 0 no glow, 100 full; saved at once.";
+$TerrainPicker::FxHelp[3] = "One effect model or beam at a time. 0 no glow, 100 full; saved at once.";
+$TerrainPicker::FxHelp[4] = "Blinking lights on bases and vehicles. 0 no glow, 100 full; saved at once.";
+$TerrainPicker::FxHelp[5] = "Glowing building textures: screens, panels, painted lights. Saved at once.";
 
 // key, the unit a typed value is in (100: percent, so 100 means 1), and the line's explanation
 function TerrainPicker::About(%key, %unit, %help) {
@@ -138,8 +148,10 @@ TerrainPicker::About("buildingnormals", 1, "Lights the relief from the map's sun
 TerrainPicker::About("antitile", 1, "Breaks up the visible repeat of large building textures.");
 TerrainPicker::About("buildingdetail", 1, "Keeps building detail further out, so indoor light does not flip as you move.");
 TerrainPicker::About("bloom", 100, "Glow of lights, screens, fields and weapons, all together.");
-TerrainPicker::About("fxopen", 1, "How strongly each weapon effect, light and screen glows, one by one.");
-TerrainPicker::About("fxpage", 1, "Weapon effects first, then building lights and textures.");
+TerrainPicker::About("fxopen", 1, "How strongly each weapon, jet, light and screen glows, one by one.");
+TerrainPicker::About("fxsection", 1, "Fire a weapon, then Seen this game lists what it drew.");
+TerrainPicker::About("fxpage", 1, "More of this section.");
+TerrainPicker::About("fxreset", 1, "Puts every line of this section, on all its pages, back to its default.");
 TerrainPicker::About("fxback", 1, "Back to the Screen tab.");
 TerrainPicker::About("buildingglow", 100, "Glow of the lights painted into the building textures.");
 TerrainPicker::About("fxaa", 1, "Smooths jagged edges in the 3D view; the HUD stays sharp.");
@@ -156,10 +168,26 @@ TerrainPicker::About("buildingdebug", 1, "1 shows remastered textures green, 2 t
 
 // ---- the effect bloom screen's list ----
 
+// Counts the sections and the open section's lines. The first time, Seen this game opens if something has glowed.
 function TerrainPicker::CountItems() {
+	%s = 0;
+	while (TangerineTrees::BloomSection(%s) != "")
+		%s++;
+	$TerrainPicker::FxSections = %s;
+	if (!$TerrainPicker::FxChosen) {
+		$TerrainPicker::FxChosen = true;
+		$TerrainPicker::FxSection = 1;
+		if (TangerineTrees::BloomEntry(0, 0) != "")
+			$TerrainPicker::FxSection = 0;
+	}
+	// kept as read, so an effect first seen while the screen is open does not move the lines under the mouse
 	%n = 0;
-	while (TangerineTrees::BloomItem(%n) != "")
+	%key = TangerineTrees::BloomEntry($TerrainPicker::FxSection, 0);
+	while (%key != "") {
+		$TerrainPicker::FxKey[%n] = %key;
 		%n++;
+		%key = TangerineTrees::BloomEntry($TerrainPicker::FxSection, %n);
+	}
 	$TerrainPicker::FxCount = %n;
 	if ($TerrainPicker::FxPage >= TerrainPicker::FxPages())
 		$TerrainPicker::FxPage = 0;
@@ -172,22 +200,16 @@ function TerrainPicker::FxPages() {
 	return %pages;
 }
 
-// The list entry ("name kind") line %i shows on this page, or "" when it is not an effect line or the page ends first.
-function TerrainPicker::FxEntry(%i) {
+// The key of the item line %i shows on this page (a name, or "#disc" for a weapon), or "" when it is not an effect
+// line or the section ends first.
+function TerrainPicker::Item(%i) {
 	%slot = $TerrainPicker::Slot[%i];
 	if (!%slot)
 		return "";
 	%n = $TerrainPicker::FxPage * $TerrainPicker::FxPerPage + %slot - 1;
 	if (%n >= $TerrainPicker::FxCount)
 		return "";
-	return TangerineTrees::BloomItem(%n);
-}
-
-function TerrainPicker::Item(%i) {
-	%entry = TerrainPicker::FxEntry(%i);
-	if (%entry == "")
-		return "";
-	return getWord(%entry, 0);
+	return $TerrainPicker::FxKey[%n];
 }
 
 // Whether line %i belongs on the screen open now. The plain list (no t1-script-libs) has no effect screen.
@@ -197,12 +219,14 @@ function TerrainPicker::Shown(%i) {
 		return !%fx && $TerrainPicker::Kind[%i] != "open";
 	if (%fx != ($TerrainPicker::CurTab == $TerrainPicker::FxTab))
 		return false;
+	if ($TerrainPicker::Get[%i] == "fxpage")
+		return TerrainPicker::FxPages() > 1;
 	return !$TerrainPicker::Slot[%i] || TerrainPicker::Item(%i) != "";
 }
 
 function TerrainPicker::LabelOf(%i) {
 	if ($TerrainPicker::Slot[%i])
-		return TerrainPicker::Item(%i);
+		return TangerineTrees::BloomEntryLabel(TerrainPicker::Item(%i));
 	return $TerrainPicker::Label[%i];
 }
 
@@ -218,14 +242,25 @@ function TerrainPicker::Value(%i) {
 
 function TerrainPicker::Text(%i) {
 	%key = $TerrainPicker::Get[%i];
+	if (%key == "fxsection") {
+		%name = TangerineTrees::BloomSection($TerrainPicker::FxSection);
+		if ($TerrainPicker::FxCount == 0)
+			return %name @ "  (nothing yet: fire a weapon)";
+		%s = $TerrainPicker::FxSection + 1;
+		return %name @ "  (" @ %s @ " of " @ $TerrainPicker::FxSections @ ")";
+	}
 	if (%key == "fxpage") {
 		%page = $TerrainPicker::FxPage + 1;
-		return "page " @ %page @ " of " @ TerrainPicker::FxPages();
+		return %page @ " of " @ TerrainPicker::FxPages();
 	}
 	if (%key == "fxopen")
-		return "weapons, explosions, jets, lights, screens  >";
+		return "weapons, jets, lights, screens  >";
+	if (%key == "fxreset")
+		return "put this section back to its defaults";
 	if (%key == "fxback")
 		return "<  Screen tab";
+	if ($TerrainPicker::Slot[%i])
+		return TangerineTrees::BloomItemText(TerrainPicker::Item(%i));
 	%v = TerrainPicker::Value(%i);
 	if ($TerrainPicker::Kind[%i] == "toggle") {
 		if (%v == 1)
@@ -312,6 +347,17 @@ function TerrainPicker::Change(%by) {
 	TerrainPicker::ChangeRow($TerrainPicker::Line, %by);
 }
 
+// Opens section %s of the effect screen (wrapping round) at its first page.
+function TerrainPicker::ShowSection(%s) {
+	if (%s < 0)
+		%s = $TerrainPicker::FxSections - 1;
+	if (%s >= $TerrainPicker::FxSections)
+		%s = 0;
+	$TerrainPicker::FxSection = %s;
+	$TerrainPicker::FxPage = 0;
+	TerrainPicker::ShowTab($TerrainPicker::FxTab);
+}
+
 function TerrainPicker::ChangeRow(%i, %by) {
 	$TerrainPicker::Fresh = false;
 	$TerrainPicker::Line = %i;
@@ -324,6 +370,16 @@ function TerrainPicker::ChangeRow(%i, %by) {
 		TerrainPicker::ShowTab($TerrainPicker::RowTab[$TerrainPicker::FxOpenRow]);
 		$TerrainPicker::Line = $TerrainPicker::FxOpenRow;
 		TerrainPicker::Draw();
+		return;
+	}
+	if (%key == "fxsection") {
+		TerrainPicker::ShowSection($TerrainPicker::FxSection + %by);
+		return;
+	}
+	if (%key == "fxreset") {
+		for (%n = 0; %n < $TerrainPicker::FxCount; %n++)
+			TangerineTrees::ResetBloomItem($TerrainPicker::FxKey[%n]);
+		TerrainPicker::ShowTab($TerrainPicker::FxTab); // the sliders, at their defaults
 		return;
 	}
 	if (%key == "fxpage") {
@@ -392,7 +448,7 @@ function TerrainPicker::Set(%i, %v) {
 // ---- the window (t1-script-libs) ----
 
 $TerrainPicker::WinW = 784; // seven tabs
-$TerrainPicker::WinH = 468; // the longest tab (11 rows), the hint and a margin
+$TerrainPicker::WinH = 500; // the longest screen (the effect screen, 12 rows), the hint and a margin
 
 // One row of controls per line, made once; a tab shows its own lines.
 function TerrainPicker::MakeWindow() {
@@ -555,13 +611,8 @@ function TerrainPicker::DrawHint() {
 	if (!$TerrainPicker::Window)
 		return;
 	%text = "<f1>" @ $TerrainPicker::Help[$TerrainPicker::Line];
-	%entry = TerrainPicker::FxEntry($TerrainPicker::Line);
-	if (getWord(%entry, 1) == "effect")
-		%text = "<f1>A weapon effect: projectile, explosion, beam, trail or jet flame. 0 no glow, 100 full.";
-	if (getWord(%entry, 1) == "light")
-		%text = "<f1>A light on a building or vehicle, glowing by its blink. 0 no glow, 100 full.";
-	if (getWord(%entry, 1) == "texture")
-		%text = "<f1>A building texture's glow: screens, panels, painted lights. 0 no glow, 100 full.";
+	if ($TerrainPicker::Slot[$TerrainPicker::Line])
+		%text = "<f1>" @ $TerrainPicker::FxHelp[$TerrainPicker::FxSection];
 	if ($TerrainPicker::Fresh)
 		%text = "<f0>arrows or the mouse     type a number and Enter     alt t closes and saves";
 	if (String::len($TerrainPicker::Entry) > 0)
@@ -588,6 +639,9 @@ function TerrainPicker::Enter() {
 		TangerineTrees::SetGrade(floor(%v));
 	} else if (%key == "aniso") {
 		TangerineTrees::SetAniso(floor(%v));
+	} else if (%key == "fxsection") {
+		if (%v >= 1 && %v <= $TerrainPicker::FxSections)
+			TerrainPicker::ShowSection(floor(%v) - 1);
 	} else if (%key == "fxpage") {
 		if (%v >= 1 && %v <= TerrainPicker::FxPages()) {
 			$TerrainPicker::FxPage = floor(%v) - 1;
@@ -706,7 +760,6 @@ function TerrainPicker::Close() {
 	else
 		Control::setVisible("TerrainPicker::Hud", false);
 	TangerineTrees::Save();
-	TangerineTrees::SaveBloomItems(); // writes bloom.csv only when a line on the effect screen changed
 }
 
 function TerrainPicker::Toggle() {
