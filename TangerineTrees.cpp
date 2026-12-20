@@ -5258,6 +5258,8 @@ struct BldMaster {
 	uint8_t bloomDim = 0;                   // bloom.csv: (1 - strength) * 100, so 0 = full bloom (not listed)
 	bool requested = false;                 // queued or being decoded
 	bool failed = false;                    // its master did not decode: never asked for again
+	bool clear = false;                     // see-through (an effect): its reference has alpha below 255, so it is
+	                                        // matched by colour times alpha and drawn with its own alpha, no relief
 };
 static const int BLD_RELIEF = 512;
 struct BldSwap {
@@ -5302,11 +5304,14 @@ static void dropBuildingSwaps(bool contextLost) { // forget, without GL: the nam
 	}
 }
 
-static bool greyUnit(const uint8_t* rgba, size_t n, std::vector<float>& out) {
+// The image's brightness, zero mean and unit length. With clear, times alpha: the colour under clear pixels is
+// arbitrary (the engine's effect frames keep junk there), so it must not count.
+static bool greyUnit(const uint8_t* rgba, size_t n, std::vector<float>& out, bool clear = false) {
 	out.resize(n);
 	double mean = 0.0, ss = 0.0;
 	for (size_t i = 0; i < n; ++i) {
 		out[i] = 0.299f * rgba[i * 4] + 0.587f * rgba[i * 4 + 1] + 0.114f * rgba[i * 4 + 2];
+		if (clear) out[i] *= rgba[i * 4 + 3] / 255.0f;
 		mean += out[i];
 	}
 	mean /= (double)n;
@@ -5352,8 +5357,10 @@ static void resampleLuma(const uint8_t* img, int w, int h, std::vector<float>& o
 // The recognisable part of a master: its name and first reference.
 static bool makeBuildingRef(const std::string& name, const uint8_t* ref, int rw, int rh, BldMaster& m) {
 	if (rw <= 0 || rh <= 0) return false;
+	m.clear = false;
+	for (size_t i = 3; i < (size_t)rw * rh * 4 && !m.clear; i += 4) m.clear = ref[i] < 255;
 	m.refs.assign(1, {});
-	if (!greyUnit(ref, (size_t)rw * rh, m.refs[0])) return false;
+	if (!greyUnit(ref, (size_t)rw * rh, m.refs[0], m.clear)) return false;
 	m.name = name;
 	m.rw = rw; m.rh = rh;
 	return true;
@@ -5384,6 +5391,7 @@ static bool buildMasterPixels(const uint8_t* mas, int mw, int mh, BldMaster& m) 
 		m.mips.push_back(std::move(next));
 		w /= fx; h /= fy;
 	}
+	if (m.clear) return true; // effects are shapes: no relief (it would cost 1 MB a frame)
 	// Relief: brightness read as height, resampled (wrapping) to a BLD_RELIEF square. RG holds its slope per master
 	// pixel, 128 + 127 * slope / 32: a painted bevel (about 8 levels a pixel) gives a quarter of full scale.
 	const int n = BLD_RELIEF;
@@ -5442,7 +5450,7 @@ static void addBuildingGlow(const uint8_t* mask, int w, int h, BldMaster& m) {
 static bool syncBuildingRelief() {
 	std::vector<int> added;
 	for (int i = 0; i < (int)gBldMasters.size(); ++i)
-		if (!gBldMasters[i].mips.empty() && gBldMasters[i].layer < 0) added.push_back(i);
+		if (!gBldMasters[i].mips.empty() && gBldMasters[i].layer < 0 && !gBldMasters[i].clear) added.push_back(i);
 	if (added.empty() && (gBldReliefTex || gBldLayers == 0)) return true;
 	if (!glfn.glTexImage3D || !glfn.glTexSubImage3D || !glfn.glGenerateMipmap) return false;
 	for (int i : added) {
@@ -5496,7 +5504,7 @@ static bool syncBuildingRelief() {
 // Another in-game copy of the master's texture; it must have the first reference's size.
 static bool addBuildingRef(BldMaster& m, const uint8_t* ref, int w, int h) {
 	std::vector<float> g;
-	if (w != m.rw || h != m.rh || !greyUnit(ref, (size_t)w * h, g)) return false;
+	if (w != m.rw || h != m.rh || !greyUnit(ref, (size_t)w * h, g, m.clear)) return false;
 	m.refs.push_back(std::move(g));
 	return true;
 }
@@ -5597,7 +5605,7 @@ static DWORD WINAPI buildingDecodeWorker(LPVOID param) {
 				continue;
 			mas = CachedImage();
 			CachedImage glow;
-			if (decodeImageRgbaWic(wic, job->dir + "\\" + m.name + "_glow.png", glow) && glow.w > 0 && glow.h > 0)
+			if (!m.clear && decodeImageRgbaWic(wic, job->dir + "\\" + m.name + "_glow.png", glow) && glow.w > 0 && glow.h > 0)
 				addBuildingGlow(glow.rgba.data(), glow.w, glow.h, m);
 			job->ok[k] = 1;
 		} catch (...) {
@@ -5664,6 +5672,7 @@ static void pumpBuildingDecode() {
 		m.name = gBldMasters[i].name;
 		m.rw = gBldMasters[i].rw;
 		m.rh = gBldMasters[i].rh;
+		m.clear = gBldMasters[i].clear;
 		job->out.push_back(std::move(m));
 	}
 	job->ok.assign(job->idx.size(), 0);
@@ -5706,14 +5715,18 @@ static bool swapBuildingTexture(GLuint name, const BldMaster& m, const std::vect
 	if (glGetError() != GL_NO_ERROR || s.px.empty()) return false;
 
 	double sl[3] = {}, sm[3] = {};
-	for (size_t i = 0; i < m.avg.size(); i += 4)
-		for (int c = 0; c < 3; ++c) { sl[c] += live[i + c]; sm[c] += m.avg[i + c]; }
+	for (size_t i = 0; i < m.avg.size(); i += 4) {
+		// a clear texture's colour counts where it shows: weighted by alpha
+		const double wl = m.clear ? live[i + 3] : 1.0, wm = m.clear ? m.avg[i + 3] : 1.0;
+		for (int c = 0; c < 3; ++c) { sl[c] += wl * live[i + c]; sm[c] += wm * m.avg[i + c]; }
+	}
 	uint8_t lut[3][256];
 	for (int c = 0; c < 3; ++c) {
 		const double g = sm[c] > 0.0 ? (std::max)(0.25, (std::min)(4.0, sl[c] / sm[c])) : 1.0;
 		for (int v = 0; v < 256; ++v) lut[c][v] = (uint8_t)(std::min)(255.0, v * g + 0.5);
 	}
-	// The structure shader finds the relief layer from alpha; the stock draw is opaque either way.
+	// The structure shader finds the relief layer from alpha; the stock draw is opaque either way. A clear master
+	// keeps its own alpha: the engine blends effects with it.
 	const uint8_t alpha = gBldReliefTex && m.layer >= 0 && m.layer < 254 ? (uint8_t)(254 - m.layer) : 255;
 	std::vector<uint8_t> buf;
 	for (size_t level = 0; level < m.mips.size(); ++level) {
@@ -5723,7 +5736,7 @@ static bool swapBuildingTexture(GLuint name, const BldMaster& m, const std::vect
 			buf[i] = lut[0][src[i]];
 			buf[i + 1] = lut[1][src[i + 1]];
 			buf[i + 2] = lut[2][src[i + 2]];
-			buf[i + 3] = alpha;
+			buf[i + 3] = m.clear ? src[i + 3] : alpha;
 		}
 		glTexImage2D(GL_TEXTURE_2D, (GLint)level, GL_RGBA8, (std::max)(1, m.mw >> level), (std::max)(1, m.mh >> level),
 			0, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
@@ -5869,13 +5882,14 @@ static void tickBuildings() {
 		++readbacks;
 		bool opaque = true;
 		for (size_t i = 3; i < live.size() && opaque; i += 4) opaque = live[i] == 255;
-		if (glGetError() != GL_NO_ERROR || !opaque || !greyUnit(live.data(), (size_t)w * h, grey)) continue;
+		// a see-through texture is an effect frame: only clear masters are compared with it, and the other way round
+		if (glGetError() != GL_NO_ERROR || !greyUnit(live.data(), (size_t)w * h, grey, !opaque)) continue;
 		// A true match correlates 1.000 on every map measured; look-alike textures reach 0.96.
 		int best = -1;
 		float bestCorr = 0.99f;
 		for (int k = 0; k < (int)gBldMasters.size(); ++k) {
 			const BldMaster& m = gBldMasters[k];
-			if (m.rw != w || m.rh != h) continue;
+			if (m.rw != w || m.rh != h || m.clear == opaque) continue;
 			for (const std::vector<float>& ref : m.refs) {
 				float c = 0.0f;
 				for (size_t i = 0; i < grey.size(); ++i) c += grey[i] * ref[i];

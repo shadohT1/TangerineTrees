@@ -1644,6 +1644,69 @@ static void testOpenGL() {
 			glDeleteTextures(1, &copy);
 		}
 
+		// A see-through effect frame (alpha below 255, junk colour under its clear pixels) beside an opaque texture of the
+		// same colours: the clear master matches only the frame, is swapped with its own alpha and gets no relief layer.
+		{
+			std::vector<unsigned char> fx(8 * 8 * 4), solid(8 * 8 * 4), fxMas(32 * 32 * 4);
+			for (int y = 0; y < 8; ++y)
+				for (int x = 0; x < 8; ++x) {
+					unsigned char* p = &fx[((size_t)y * 8 + x) * 4];
+					const int a = (std::max)(0, 255 - 45 * (abs(x - 3) + abs(y - 4))); // a soft blob
+					for (int c = 0; c < 3; ++c) p[c] = a ? pattern(x, y, c, 3) : (unsigned char)(x * 37 + y * 11 + c * 91);
+					p[3] = (unsigned char)a;
+					unsigned char* q = &solid[((size_t)y * 8 + x) * 4];
+					for (int c = 0; c < 3; ++c) q[c] = p[c];
+					q[3] = 255;
+				}
+			for (int y = 0; y < 32; ++y)
+				for (int x = 0; x < 32; ++x)
+					for (int c = 0; c < 4; ++c) {
+						const unsigned char v = fx[((size_t)(y / 4) * 8 + x / 4) * 4 + c];
+						fxMas[((size_t)y * 32 + x) * 4 + c] = c == 3 ? v : (unsigned char)(2 * v / 2 + v / 2); // 1.5x
+					}
+			GLuint fxTex = 0, solidTex = 0;
+			glGenTextures(1, &fxTex);
+			glGenTextures(1, &solidTex);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, fxTex);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, fx.data());
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glBindTexture(GL_TEXTURE_2D, solidTex);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, solid.data());
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glBindTexture(GL_TEXTURE_2D, keep);
+			glfn.glActiveTexture(GL_TEXTURE2);
+			BldMaster mf;
+			const bool built = makeBuildingMaster("fx_test", fx.data(), 8, 8, fxMas.data(), 32, 32, mf) &&
+				mf.relief.empty();
+			names[0] = solidTex;
+			names[1] = fxTex;
+			*(int*)(cache + 0x08) = 2;
+			gBldMasters.assign(1, mf);
+			gMode = 5;
+			generation = 20;
+			tickBuildings();
+			int ws = 0;
+			levelOf(solidTex, 0, ws);
+			const std::vector<unsigned char> f2 = levelOf(fxTex, 2, w); // 8x8 level of the swapped 32x32
+			int alphaDiff = 255, colourDiff = 255;
+			if (w == 8) {
+				alphaDiff = colourDiff = 0;
+				for (int i = 0; i < 64; ++i) {
+					alphaDiff = (std::max)(alphaDiff, abs((int)f2[i * 4 + 3] - (int)fx[i * 4 + 3]));
+					if (fx[i * 4 + 3] >= 128) // the colour fit, weighted by alpha, scales the 1.5x master back
+						for (int c = 0; c < 3; ++c) colourDiff = (std::max)(colourDiff, abs((int)f2[i * 4 + c] - (int)fx[i * 4 + c]));
+				}
+			}
+			check(built && gBldSwaps.size() == 1 && gBldSwaps[0].name == fxTex && ws == 8 && alphaDiff <= 1 &&
+				colourDiff <= 2 && gBldMasters[0].layer < 0 && unitsKept() && glGetError() == GL_NO_ERROR,
+				"Buildings: a see-through effect frame is swapped with its own alpha; its opaque look-alike stays stock");
+			gMode = 0;
+			tickBuildings();
+			glDeleteTextures(1, &fxTex);
+			glDeleteTextures(1, &solidTex);
+		}
+
 		// Only the reference is loaded: the first match queues the master's decode, the swap follows when the worker
 		// has it, and the decoded master is freed once no swap uses it and the budget is passed.
 		{
