@@ -4,7 +4,7 @@
 //   up, down      choose a line
 //   left, right   change it; the terrain behind the menu changes as you go
 //
-// With t1-script-libs installed (https://github.com/tr1bes/t1-script-libs, std.hud) the menu is a
+// With t1-script-libs in config\libs (https://github.com/tr1bes/t1-script-libs, std.hud) the menu is a
 // window with tabs, and the mouse works too: click a tab, the arrows, a box or drag a slider.
 // Without it, it is a plain list worked by the keys above.
 //
@@ -257,8 +257,7 @@ function TerrainPicker::MakeWindow() {
 			Obj::named("TerrainPickerV" @ %i, "HudLabel", %p, 526, %y, %w - 546, 18);
 		}
 	}
-	%hint = Obj::named("TerrainPickerHint", "HudLabel", %p, 24, $TerrainPicker::WinH - 32, %w - 48, 16);
-	HudLabel::setText(%hint, "<f0>arrow keys work too     alt t closes and saves     bloom per texture or effect: bloom.csv");
+	Obj::named("TerrainPickerHint", "HudLabel", %p, 24, $TerrainPicker::WinH - 32, %w - 48, 16);
 	TerrainPicker::ShowTab(0);
 }
 
@@ -301,6 +300,10 @@ function TerrainPicker::ShowTab(%t) {
 			Control::setVisible(getWord(%names, %k), %on);
 	}
 	TerrainPicker::PlaceSliders();
+	%hint = "<f0>arrow keys work too       alt t closes and saves";
+	if (%t == 5) // one line fits about 80 letters
+		%hint = "<f0>arrows work too     alt t saves     bloom per texture or effect: bloom.csv";
+	Control::setValue("TerrainPickerHint", %hint);
 	if ($TerrainPicker::RowTab[$TerrainPicker::Line] != %t)
 		$TerrainPicker::Line = %first;
 	TerrainPicker::Draw();
@@ -402,6 +405,9 @@ function TerrainPicker::Open() {
 		HudPanel::show($TerrainPicker::Panel);
 		TerrainPicker::ShowTab($TerrainPicker::RowTab[$TerrainPicker::Line]);
 		cursorOn(MainWindow);
+	// A new slider's track length is only known once it has been drawn (FGSlider::onPreRender sets it; onAdd
+	// runs before the size is applied), so a value set before that sits at the left end: set them again.
+		schedule("TerrainPicker::PlaceSliders();", 0.1);
 	}
 	else {
 		Control::setVisible("TerrainPicker::Hud", true);
@@ -465,8 +471,11 @@ function TerrainPicker::Init() {
 		return;
 	$TerrainPicker::Ready = true;
 	$TerrainPicker::Line = 0;
-	// The window needs t1-script-libs (exec("libs\\lib.cs") in autoexec.cs); it is made on first open.
+	// The window needs t1-script-libs (the release zip has the parts it uses in config\libs); it is made
+	// on first open. The library loads itself here unless autoexec.cs already ran libs\lib.cs.
 	$TerrainPicker::Window = false;
+	if (!isFunction("import") && isFile("config\\libs\\lib.cs"))
+		exec("libs\\lib.cs");
 	if (isFunction("import"))
 		$TerrainPicker::Window = import("std.hud");
 	if (!$TerrainPicker::Window) {

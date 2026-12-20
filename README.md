@@ -10,13 +10,13 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 
 ### In-game menu
 
-Copy `config\Modules\TerrainPicker.acs.cs` into your Tribes `config\Modules\` folder. It needs a config with LastHope's `Core\Hud.cs`.
+Copy `config\Modules\TerrainPicker.acs.cs` into your Tribes `config\Modules\` folder, and the `config\libs\` folder into `config\libs\`. It needs a config with LastHope's `Core\Hud.cs`.
 
 - `Alt+T` opens or closes the menu. Closing it saves your settings.
 - Up and down choose a line; left and right change it while you watch the terrain behind it.
 - Under the binds in Options you can set your own keys for **Terrain menu**, **Terrain remaster on/off** and **Next terrain preset**.
 
-With [t1-script-libs](https://github.com/tr1bes/t1-script-libs) installed (copy its `config\` folder into your Tribes `config\` folder and add `exec("libs\\lib.cs");` as the first line of `config\autoexec.cs`), the menu is a window with tabs that also works with the mouse: click a tab, the `<` `>` arrows or a `[x]` box, or drag a slider. Without it, the menu is a plain list worked by the arrow keys.
+With the zip's `config\libs\` folder copied to your Tribes `config\libs\`, the menu is a window with tabs that also works with the mouse: click a tab, the `<` `>` arrows or a `[x]` box, or drag a slider. That folder holds the parts of [t1-script-libs](https://github.com/tr1bes/t1-script-libs) the window uses (MIT licence, in the folder); a full t1-script-libs install works too. Without it, the menu is a plain list worked by the arrow keys.
 
 | Tab | Settings |
 |---|---|
@@ -103,6 +103,7 @@ build.cmd         :: builds TangerineTrees.dll
       detail_ice.png
 <Tribes>\config\Modules\
   TerrainPicker.acs.cs  :: optional in-game menu (Alt+T)
+<Tribes>\config\libs\  :: optional: makes the menu a window with tabs (t1-script-libs parts, MIT)
 ```
 
 Reload textures live in-game at any time with `TangerineTrees::Reload();`.
