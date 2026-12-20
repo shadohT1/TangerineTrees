@@ -1,21 +1,39 @@
 // TerrainPicker: in-game menu for TangerineTrees. Needs a config with Core\Hud.cs (LastHope).
 //
-//   alt t         open or close (closing saves your settings)
-//   up, down      choose a line
-//   left, right   change it; the terrain behind the menu changes as you go
+//   alt t           open or close (closing saves your settings); a key set in Options > binds replaces it
+//   up, down        choose a line; past a tab's last line the next tab opens
+//   left, right     change it; the terrain behind the menu changes as you go
+//   0-9 . -, Enter  type a value for the selected line and set it; Backspace takes a character back
 //
 // With t1-script-libs in config\libs (https://github.com/tr1bes/t1-script-libs, std.hud) the menu is a
 // window with tabs, and the mouse works too: click a tab, the arrows, a box or drag a slider.
 // Without it, it is a plain list worked by the keys above.
 //
-// The arrow keys only belong to the menu while it is open. The keys to open the menu, switch
+// The menu's keys are one key map, made again and pushed on top each time the menu opens, and popped
+// when it closes. Every key has a make line and an empty break line. The keys to open the menu, switch
 // the remaster on or off and step through presets can also be set in Options, under the binds.
 
 $TerrainPicker::KeyMod = "alt";
 $TerrainPicker::Key = "t";
 
-$TerrainPicker::W = 392;
+$TerrainPicker::W = 392; // the plain list
 $TerrainPicker::H = 574;
+$TerrainPicker::WinW = 784; // the window: seven tabs
+$TerrainPicker::WinH = 500; // the effect screen's 12 lines, the hint and a margin
+// the flat style's colours (the sky menu uses the same)
+$TerrainPicker::Header = "0.118 0.141 0.118";
+$TerrainPicker::Edge = "0.227 0.259 0.22";
+$TerrainPicker::Body = "0.063 0.075 0.063";
+$TerrainPicker::Stripe = "0.086 0.102 0.086";
+$TerrainPicker::Selected = "0.204 0.141 0.078";
+$TerrainPicker::Foot = "0.102 0.118 0.102";
+$TerrainPicker::TabOn = "0.588 0.29 0.055";
+$TerrainPicker::TabOff = "0.125 0.149 0.125";
+$TerrainPicker::Button = "0.157 0.18 0.157";
+$TerrainPicker::BoxEdge = "0.376 0.408 0.369";
+$TerrainPicker::Accent = "0.941 0.502 0.125";
+
+// ---- what the menu holds ----
 
 $TerrainPicker::Tabs = 0;
 function TerrainPicker::Tab(%label) {
@@ -30,7 +48,7 @@ TerrainPicker::Tab("Buildings");
 TerrainPicker::Tab("Screen");
 TerrainPicker::Tab("Colour");
 
-// tab, label, TangerineTrees::Get key, step, lowest, highest, setter, kind (toggle, cycle or slider)
+// tab, label, TangerineTrees::Get key, step, lowest, highest, setter, kind (toggle, cycle, slider or open)
 $TerrainPicker::Rows = 0;
 function TerrainPicker::Row(%tab, %label, %key, %step, %min, %max, %set, %kind) {
 	%i = $TerrainPicker::Rows;
@@ -42,6 +60,7 @@ function TerrainPicker::Row(%tab, %label, %key, %step, %min, %max, %set, %kind) 
 	$TerrainPicker::Max[%i] = %max;
 	$TerrainPicker::Set[%i] = %set;
 	$TerrainPicker::Kind[%i] = %kind;
+	$TerrainPicker::Unit[%i] = 1;
 	$TerrainPicker::Rows++;
 }
 TerrainPicker::Row(0, "Terrain remaster", "enabled", 1, 0, 1, "", "toggle");
@@ -104,7 +123,8 @@ function TerrainPicker::FxRows() {
 	TerrainPicker::Row($TerrainPicker::FxTab, "Back", "fxback", 1, 0, 0, "", "open");
 }
 TerrainPicker::FxRows();
-// What a slider does, by section (the order of TangerineTrees::BloomSection).
+
+// What an effect slider does, by section (the order of TangerineTrees::BloomSection).
 $TerrainPicker::FxHelp[0] = "Glowing effects drawn this game, newest first. 0 no glow, 100 full; saved at once.";
 $TerrainPicker::FxHelp[1] = "Every glowing part of a weapon together. Each effect part sets them one by one.";
 $TerrainPicker::FxHelp[2] = "Jet flames, by armour. 0 no glow, 100 full; saved at once.";
@@ -166,9 +186,10 @@ TerrainPicker::About("aodebug", 1, "1 shows the occlusion alone (white is none),
 TerrainPicker::About("bloomdebug", 1, "1 shows what blooms, 2 the bloom alone, to tune it.");
 TerrainPicker::About("buildingdebug", 1, "1 shows remastered textures green, 2 the relief's light, 3 the shine.");
 
-// ---- the effect bloom screen's list ----
+// ---- the effect screen's list ----
 
-// Counts the sections and the open section's lines. The first time, Seen this game opens if something has glowed.
+// Reads the section count and the open section's effects. The first time, Seen this game opens if anything has glowed.
+// The list is kept as read, so an effect first seen while the screen is open does not move the lines under the mouse.
 function TerrainPicker::CountItems() {
 	%s = 0;
 	while (TangerineTrees::BloomSection(%s) != "")
@@ -180,7 +201,6 @@ function TerrainPicker::CountItems() {
 		if (TangerineTrees::BloomEntry(0, 0) != "")
 			$TerrainPicker::FxSection = 0;
 	}
-	// kept as read, so an effect first seen while the screen is open does not move the lines under the mouse
 	%n = 0;
 	%key = TangerineTrees::BloomEntry($TerrainPicker::FxSection, 0);
 	while (%key != "") {
@@ -200,8 +220,7 @@ function TerrainPicker::FxPages() {
 	return %pages;
 }
 
-// The key of the item line %i shows on this page (a name, or "#disc" for a weapon), or "" when it is not an effect
-// line or the section ends first.
+// The effect line %i shows on this page (a name, or "#disc" for a weapon); "" for other lines or past the end.
 function TerrainPicker::Item(%i) {
 	%slot = $TerrainPicker::Slot[%i];
 	if (!%slot)
@@ -212,7 +231,9 @@ function TerrainPicker::Item(%i) {
 	return $TerrainPicker::FxKey[%n];
 }
 
-// Whether line %i belongs on the screen open now. The plain list (no t1-script-libs) has no effect screen.
+// ---- lines ----
+
+// Whether line %i is on the screen open now. The plain list has no effect screen.
 function TerrainPicker::Shown(%i) {
 	%fx = $TerrainPicker::RowTab[%i] == $TerrainPicker::FxTab;
 	if (!$TerrainPicker::Window)
@@ -230,7 +251,7 @@ function TerrainPicker::LabelOf(%i) {
 	return $TerrainPicker::Label[%i];
 }
 
-// Line %i's value: a plugin setting, or an effect line's bloom strength.
+// A plugin setting, or an effect line's bloom strength.
 function TerrainPicker::Value(%i) {
 	if (!$TerrainPicker::Slot[%i])
 		return TangerineTrees::Get($TerrainPicker::Get[%i]);
@@ -238,6 +259,10 @@ function TerrainPicker::Value(%i) {
 	if (%item == "")
 		return 0;
 	return TangerineTrees::GetBloomItem(%item);
+}
+
+function TerrainPicker::Percent(%v) {
+	return floor(%v * 100 + 0.5) @ " percent";
 }
 
 function TerrainPicker::Text(%i) {
@@ -303,135 +328,105 @@ function TerrainPicker::Text(%i) {
 			return "shine alone";
 		return "off";
 	}
-	return floor(%v * 100 + 0.5) @ " percent";
+	return TerrainPicker::Percent(%v);
 }
 
-function TerrainPicker::Draw() {
-	if ($TerrainPicker::Window) {
-		TerrainPicker::DrawWindow();
-		return;
-	}
-	%labels = "";
-	%values = "";
-	for (%i = 0; %i < $TerrainPicker::Rows; %i++) {
-		if (TerrainPicker::Shown(%i)) {
-			%font = "<f1>";
-			if (%i == $TerrainPicker::Line)
-				%font = "<f2>";
-			%labels = %labels @ %font @ $TerrainPicker::Label[%i] @ "\n";
-			%values = %values @ %font @ TerrainPicker::Text(%i) @ "\n";
-		}
-	}
-	Control::setValue("TerrainPicker::Labels", %labels);
-	Control::setValue("TerrainPicker::Values", %values);
-}
+// ---- changing things ----
 
-// To the next line shown: the effect screen's lines while it is open, every other line otherwise.
+// To the next line shown, wrapping round. In the window, a line on another tab opens that tab.
 function TerrainPicker::Move(%by) {
+	if (!$TerrainPicker::KeysPushed)
+		return;
 	%i = $TerrainPicker::Line;
 	for (%n = 0; %n < $TerrainPicker::Rows; %n++) {
-		%i += %by;
-		if (%i < 0)
-			%i = $TerrainPicker::Rows - 1;
-		if (%i >= $TerrainPicker::Rows)
-			%i = 0;
+		%i = TerrainPicker::Wrap(%i + %by, 0, $TerrainPicker::Rows - 1);
 		if (TerrainPicker::Shown(%i))
-			%n = $TerrainPicker::Rows;
+			%n = $TerrainPicker::Rows; // found: stop
 	}
 	$TerrainPicker::Line = %i;
-	if ($TerrainPicker::Window)
-		TerrainPicker::ShowTab($TerrainPicker::RowTab[$TerrainPicker::Line]); // moving past a tab's last line opens the next
 	$TerrainPicker::Fresh = false;
-	TerrainPicker::Draw();
+	if ($TerrainPicker::Window && $TerrainPicker::RowTab[%i] != $TerrainPicker::CurTab)
+		TerrainPicker::ShowTab($TerrainPicker::RowTab[%i]);
+	else
+		TerrainPicker::Draw();
 }
 
 function TerrainPicker::Change(%by) {
-	TerrainPicker::ChangeRow($TerrainPicker::Line, %by);
+	if ($TerrainPicker::KeysPushed)
+		TerrainPicker::ChangeRow($TerrainPicker::Line, %by);
+}
+
+// The window's < and > buttons, boxes and the Options bind call these.
+function TerrainPicker::Prev(%i) {
+	TerrainPicker::ChangeRow(%i, -1);
+}
+function TerrainPicker::Next(%i) {
+	TerrainPicker::ChangeRow(%i, 1);
+}
+
+// Steps line %i by %by: a cycle to its next choice, a toggle over, a slider by its step, an "open" line to its screen.
+function TerrainPicker::ChangeRow(%i, %by) {
+	$TerrainPicker::Fresh = false;
+	$TerrainPicker::Line = %i;
+	%key = $TerrainPicker::Get[%i];
+	if (%key == "fxopen")
+		return TerrainPicker::ShowTab($TerrainPicker::FxTab);
+	if (%key == "fxback") {
+		$TerrainPicker::Line = $TerrainPicker::FxOpenRow;
+		return TerrainPicker::ShowTab($TerrainPicker::RowTab[$TerrainPicker::FxOpenRow]);
+	}
+	if (%key == "fxsection")
+		return TerrainPicker::ShowSection($TerrainPicker::FxSection + %by);
+	if (%key == "fxreset") {
+		for (%n = 0; %n < $TerrainPicker::FxCount; %n++)
+			TangerineTrees::ResetBloomItem($TerrainPicker::FxKey[%n]);
+		return TerrainPicker::ShowTab($TerrainPicker::FxTab);
+	}
+	if (%key == "fxpage") {
+		$TerrainPicker::FxPage = TerrainPicker::Wrap($TerrainPicker::FxPage + %by, 0, TerrainPicker::FxPages() - 1);
+		return TerrainPicker::ShowTab($TerrainPicker::FxTab);
+	}
+	%v = TerrainPicker::Value(%i);
+	if (%key == "enabled")
+		TangerineTrees::Toggle();
+	else if (%key == "preset") {
+		TangerineTrees::Preset(TerrainPicker::Wrap(%v + %by, 1, TangerineTrees::Get("presetcount")));
+		TerrainPicker::PlaceSliders(); // a preset sets most of the lines
+	}
+	else if (%key == "grade")
+		TangerineTrees::SetGrade(TerrainPicker::Wrap(%v + %by, 0, TangerineTrees::Get("gradecount")));
+	else if (%key == "aniso") {
+		// 1, 2, 4, 8, 16
+		if (%by > 0 && %v < 16)
+			TangerineTrees::SetAniso(%v * 2);
+		if (%by < 0 && %v > 1)
+			TangerineTrees::SetAniso(floor(%v / 2));
+	}
+	else if ($TerrainPicker::Kind[%i] == "toggle")
+		return TerrainPicker::Set(%i, 1 - %v);
+	else {
+		TerrainPicker::Set(%i, %v + %by * $TerrainPicker::Step[%i]);
+		return TerrainPicker::PlaceSlider(%i);
+	}
+	TerrainPicker::Draw();
+}
+
+function TerrainPicker::Wrap(%v, %lo, %hi) {
+	if (%v < %lo)
+		return %hi;
+	if (%v > %hi)
+		return %lo;
+	return %v;
 }
 
 // Opens section %s of the effect screen (wrapping round) at its first page.
 function TerrainPicker::ShowSection(%s) {
 	if (!$TerrainPicker::FxSections)
 		TerrainPicker::CountItems();
-	if (%s < 0)
-		%s = $TerrainPicker::FxSections - 1;
-	if (%s >= $TerrainPicker::FxSections)
-		%s = 0;
 	$TerrainPicker::FxChosen = true;
-	$TerrainPicker::FxSection = %s;
+	$TerrainPicker::FxSection = TerrainPicker::Wrap(%s, 0, $TerrainPicker::FxSections - 1);
 	$TerrainPicker::FxPage = 0;
 	TerrainPicker::ShowTab($TerrainPicker::FxTab);
-}
-
-function TerrainPicker::ChangeRow(%i, %by) {
-	$TerrainPicker::Fresh = false;
-	$TerrainPicker::Line = %i;
-	%key = $TerrainPicker::Get[%i];
-	if (%key == "fxopen") {
-		TerrainPicker::ShowTab($TerrainPicker::FxTab);
-		return;
-	}
-	if (%key == "fxback") {
-		TerrainPicker::ShowTab($TerrainPicker::RowTab[$TerrainPicker::FxOpenRow]);
-		$TerrainPicker::Line = $TerrainPicker::FxOpenRow;
-		TerrainPicker::Draw();
-		return;
-	}
-	if (%key == "fxsection") {
-		TerrainPicker::ShowSection($TerrainPicker::FxSection + %by);
-		return;
-	}
-	if (%key == "fxreset") {
-		for (%n = 0; %n < $TerrainPicker::FxCount; %n++)
-			TangerineTrees::ResetBloomItem($TerrainPicker::FxKey[%n]);
-		TerrainPicker::ShowTab($TerrainPicker::FxTab); // the sliders, at their defaults
-		return;
-	}
-	if (%key == "fxpage") {
-		$TerrainPicker::FxPage += %by;
-		if ($TerrainPicker::FxPage < 0)
-			$TerrainPicker::FxPage = TerrainPicker::FxPages() - 1;
-		if ($TerrainPicker::FxPage >= TerrainPicker::FxPages())
-			$TerrainPicker::FxPage = 0;
-		TerrainPicker::ShowTab($TerrainPicker::FxTab); // the lines of the new page
-		return;
-	}
-	%v = TerrainPicker::Value(%i);
-	if (%key == "enabled") {
-		TangerineTrees::Toggle();
-	} else if (%key == "preset") {
-		%count = TangerineTrees::Get("presetcount");
-		%v += %by;
-		if (%v < 1)
-			%v = %count;
-		if (%v > %count)
-			%v = 1;
-		TangerineTrees::Preset(%v);
-		if ($TerrainPicker::Window)
-			TerrainPicker::PlaceSliders(); // a preset sets most of the lines
-	} else if (%key == "grade") {
-		%count = TangerineTrees::Get("gradecount");
-		%v += %by;
-		if (%v < 0)
-			%v = %count;
-		if (%v > %count)
-			%v = 0;
-		TangerineTrees::SetGrade(%v);
-	} else if (%key == "aniso") {
-		// 1, 2, 4, 8, 16
-		if (%by > 0 && %v < 16)
-			TangerineTrees::SetAniso(%v * 2);
-		if (%by < 0 && %v > 1)
-			TangerineTrees::SetAniso(floor(%v / 2));
-	} else if ($TerrainPicker::Kind[%i] == "toggle") {
-		TerrainPicker::Set(%i, 1 - %v);
-	} else {
-		TerrainPicker::Set(%i, %v + %by * $TerrainPicker::Step[%i]);
-		if ($TerrainPicker::Window)
-			TerrainPicker::PlaceSlider(%i);
-		return;
-	}
-	TerrainPicker::Draw();
 }
 
 // Puts line %i at %v, kept within its range, and tells the plugin.
@@ -450,17 +445,165 @@ function TerrainPicker::Set(%i, %v) {
 	TerrainPicker::Draw();
 }
 
-// ---- the window (t1-script-libs) ----
+// ---- typed values ----
+// Digits come through the menu's key map, not a text box: a focused text box keeps every key, the game's too.
 
-$TerrainPicker::WinW = 784; // seven tabs
-$TerrainPicker::WinH = 500; // the longest screen (the effect screen, 12 rows), the hint and a margin
+function TerrainPicker::Key(%c) {
+	if (!$TerrainPicker::KeysPushed)
+		return;
+	$TerrainPicker::Fresh = false;
+	if (String::len($TerrainPicker::Entry) < 8)
+		$TerrainPicker::Entry = $TerrainPicker::Entry @ %c;
+	TerrainPicker::DrawHint();
+}
+
+function TerrainPicker::Back() {
+	%n = String::len($TerrainPicker::Entry);
+	if (%n > 0)
+		$TerrainPicker::Entry = String::getSubStr($TerrainPicker::Entry, 0, %n - 1);
+	TerrainPicker::DrawHint();
+}
+
+// Enter: the typed value, in the units the selected line shows, to that line.
+function TerrainPicker::Enter() {
+	%text = $TerrainPicker::Entry;
+	$TerrainPicker::Entry = "";
+	TerrainPicker::DrawHint();
+	if (String::len(%text) == 0 || !$TerrainPicker::KeysPushed)
+		return;
+	%i = $TerrainPicker::Line;
+	%key = $TerrainPicker::Get[%i];
+	%v = %text / $TerrainPicker::Unit[%i];
+	if (%key == "enabled") {
+		if ((%v != 0) != (TangerineTrees::Get("enabled") == 1))
+			TangerineTrees::Toggle();
+	}
+	else if (%key == "preset") {
+		if (%v >= 1 && %v <= TangerineTrees::Get("presetcount"))
+			TangerineTrees::Preset(floor(%v));
+		TerrainPicker::PlaceSliders();
+	}
+	else if (%key == "grade")
+		TangerineTrees::SetGrade(floor(%v));
+	else if (%key == "aniso")
+		TangerineTrees::SetAniso(floor(%v));
+	else if (%key == "fxsection") {
+		if (%v >= 1 && %v <= $TerrainPicker::FxSections)
+			return TerrainPicker::ShowSection(floor(%v) - 1);
+	}
+	else if (%key == "fxpage") {
+		if (%v >= 1 && %v <= TerrainPicker::FxPages()) {
+			$TerrainPicker::FxPage = floor(%v) - 1;
+			return TerrainPicker::ShowTab($TerrainPicker::FxTab);
+		}
+	}
+	else if ($TerrainPicker::Kind[%i] == "open")
+		return;
+	else if ($TerrainPicker::Kind[%i] == "toggle") {
+		if (%v != 0)
+			%v = 1;
+		return TerrainPicker::Set(%i, %v);
+	}
+	else {
+		TerrainPicker::Set(%i, %v);
+		return TerrainPicker::PlaceSlider(%i);
+	}
+	TerrainPicker::Draw();
+}
+
+// ---- drawing ----
+
+function TerrainPicker::Draw() {
+	if ($TerrainPicker::Window)
+		return TerrainPicker::DrawWindow();
+	%labels = "";
+	%values = "";
+	for (%i = 0; %i < $TerrainPicker::Rows; %i++)
+		if (TerrainPicker::Shown(%i)) {
+			%font = "<f1>";
+			if (%i == $TerrainPicker::Line)
+				%font = "<f2>";
+			%labels = %labels @ %font @ $TerrainPicker::Label[%i] @ "\n";
+			%values = %values @ %font @ TerrainPicker::Text(%i) @ "\n";
+		}
+	Control::setValue("TerrainPicker::Labels", %labels);
+	Control::setValue("TerrainPicker::Values", %values);
+}
+
+function TerrainPicker::DrawWindow() {
+	for (%t = 0; %t < $TerrainPicker::Tabs; %t++) {
+		%font = "<f1>";
+		%box = Control::getId("TerrainPickerTabBox" @ %t);
+		%box.fillColor = $TerrainPicker::TabOff;
+		if (%t == $TerrainPicker::CurTab) {
+			%font = "<f2>";
+			%box.fillColor = $TerrainPicker::TabOn;
+		}
+		// centred by spaces: a label's own centring uses the width it grows to, not the tab's
+		%label = $TerrainPicker::TabLabel[%t];
+		Control::setValue("TerrainPickerTab" @ %t @ "T", %font @ TerrainPicker::Space((96 - Text::width(%label)) / 2) @ %label);
+	}
+	// the bar behind the selected line
+	%on = $TerrainPicker::Line != -1;
+	Control::setVisible("TerrainPickerBar", %on);
+	Control::setVisible("TerrainPickerBarEdge", %on);
+	if (%on) {
+		%y = 71 + TerrainPicker::RowInTab($TerrainPicker::Line) * 32;
+		Control::setPosition("TerrainPickerBar", 12, %y);
+		Control::setPosition("TerrainPickerBarEdge", 12, %y);
+	}
+	for (%i = 0; %i < $TerrainPicker::Rows; %i++)
+		if ($TerrainPicker::RowTab[%i] == $TerrainPicker::CurTab && TerrainPicker::Shown(%i))
+			TerrainPicker::DrawRow(%i);
+	TerrainPicker::DrawHint();
+}
+
+function TerrainPicker::DrawRow(%i) {
+	%font = "<f1>";
+	if (%i == $TerrainPicker::Line)
+		%font = "<f2>";
+	Control::setValue("TerrainPickerL" @ %i, %font @ TerrainPicker::LabelOf(%i));
+	%kind = $TerrainPicker::Kind[%i];
+	if (%kind == "toggle") {
+		// the drawn box is left of the text; its accent square shows the value
+		Control::setVisible("TerrainPickerCI" @ %i, TerrainPicker::Value(%i) == 1);
+		Control::setValue("TerrainPickerBox" @ %i @ "T", %font @ TerrainPicker::Space(22) @ TerrainPicker::Text(%i));
+	}
+	else if (%kind == "open")
+		Control::setValue("TerrainPickerBox" @ %i @ "T", %font @ TerrainPicker::Text(%i));
+	else {
+		Control::setValue("TerrainPickerV" @ %i, %font @ TerrainPicker::Text(%i));
+		if (%kind == "cycle") {
+			Control::setValue("TerrainPickerPrev" @ %i @ "T", %font @ HudText::escape("<"));
+			Control::setValue("TerrainPickerNext" @ %i @ "T", %font @ HudText::escape(">"));
+		}
+	}
+}
+
+// The bottom line: the keys when the window opens or a tab is clicked, then what the selected line does,
+// and a number while one is typed.
+function TerrainPicker::DrawHint() {
+	if (!$TerrainPicker::Window)
+		return;
+	%text = "<f1>" @ $TerrainPicker::Help[$TerrainPicker::Line];
+	if ($TerrainPicker::Slot[$TerrainPicker::Line])
+		%text = "<f1>" @ $TerrainPicker::FxHelp[$TerrainPicker::FxSection];
+	if ($TerrainPicker::Fresh)
+		%text = "<f0>arrows or the mouse     type a number and Enter     " @ TerrainPicker::CloseKey() @ " closes and saves";
+	if (String::len($TerrainPicker::Entry) > 0)
+		%text = "<f2>" @ $TerrainPicker::Entry @ "_     <f0>Enter sets it";
+	Control::setValue("TerrainPickerHint", %text);
+}
+
+// ---- the window (t1-script-libs) ----
 
 // One row of controls per line, made once; a tab shows its own lines.
 function TerrainPicker::MakeWindow() {
 	if ($TerrainPicker::Made)
 		return;
 	$TerrainPicker::Made = true;
-	%p = Obj::named("TerrainPickerWin", "HudPanel", 0, 0, $TerrainPicker::WinW, $TerrainPicker::WinH, 2);
+	%w = $TerrainPicker::WinW;
+	%p = Obj::named("TerrainPickerWin", "HudPanel", 0, 0, %w, $TerrainPicker::WinH, 2);
 	$TerrainPicker::Panel = %p;
 	HudPanel::setTitle(%p, "TangerineTrees");
 	HudPanel::onClose(%p, "TerrainPicker::Close", "");
@@ -471,33 +614,63 @@ function TerrainPicker::MakeWindow() {
 	for (%h = 0; %h < $Hud::Count; %h++)
 		if ($Hud::Huds[%h, name] == "TerrainPickerWin")
 			$Hud::Huds[%h, sleep] = "TerrainPicker::Close";
-	// a row of tabs, each a box with a click layer over it (the box first, so it does not take the click)
-	for (%t = 0; %t < $TerrainPicker::Tabs; %t++) {
-		%box = newObject("TerrainPickerTabBox" @ %t, FearGui::FGControl, 20 + %t * 106, 32, 100, 24);
-		HudKit::addChild("TerrainPickerWin", "TerrainPickerTabBox" @ %t);
-		%box.border = "True";
-		%box.borderColor = "0.172549 0.6 0.070588";
-		%box.fillColor = "0.06 0.24 0.03";
-		%b = Obj::named("TerrainPickerTab" @ %t, "HudButton", %p, 20 + %t * 106, 32, 100, 24);
-		HudButton::onClick(%b, "TerrainPicker::ShowTab", %t);
+	%h = $TerrainPicker::WinH;
+	// The flat style (the same as the sky menu's): the panel's own frame pieces are refilled, not replaced.
+	// The outline becomes the whole window in the header colour; the title box and the - and x boxes lose their
+	// borders and take the header colour; a body fill (made next) leaves the header row showing.
+	Control::setPosition("TerrainPickerWinOutline", 0, 0);
+	%o = Control::getId("TerrainPickerWinOutline");
+	%o.extent = %w @ " " @ %h;
+	%o.opaque = "True";
+	%o.fillColor = $TerrainPicker::Header;
+	%o.borderColor = $TerrainPicker::Edge;
+	%names = "TerrainPickerWinTab TerrainPickerWinCloseBox TerrainPickerWinMinBox";
+	for (%k = 0; getWord(%names, %k) != -1; %k++) {
+		%c = Control::getId(getWord(%names, %k));
+		%c.border = "False";
+		%c.fillColor = $TerrainPicker::Header;
 	}
-	%w = $TerrainPicker::WinW;
+	// Decoration goes first: a control made later lies over it and takes its clicks, wherever they overlap.
+	TerrainPicker::Fill("TerrainPickerAccent", 1, 23, %w - 2, 1, $TerrainPicker::Accent);
+	TerrainPicker::Fill("TerrainPickerBody", 1, 24, %w - 2, %h - 25, $TerrainPicker::Body);
+	TerrainPicker::Fill("TerrainPickerFoot", 1, %h - 38, %w - 2, 37, $TerrainPicker::Foot);
+	// tabs: flat boxes (DrawWindow colours them), then the click layers
+	for (%t = 0; %t < $TerrainPicker::Tabs; %t++)
+		TerrainPicker::Fill("TerrainPickerTabBox" @ %t, 20 + %t * 106, 32, 100, 24, $TerrainPicker::TabOff);
+	for (%t = 0; %t < $TerrainPicker::Tabs; %t++)
+		HudButton::onClick(Obj::named("TerrainPickerTab" @ %t, "HudButton", %p, 20 + %t * 106, 32, 100, 24), "TerrainPicker::ClickTab", %t);
+	// a light stripe behind every other line of a tab, then the selected line's bar and its accent edge
+	for (%i = 0; %i < $TerrainPicker::Rows; %i++)
+		if (TerrainPicker::RowInTab(%i) % 2 == 0)
+			TerrainPicker::Fill("TerrainPickerZ" @ %i, 12, 71 + TerrainPicker::RowInTab(%i) * 32, %w - 24, 26, $TerrainPicker::Stripe);
+	TerrainPicker::Fill("TerrainPickerBar", 12, 71, %w - 24, 26, $TerrainPicker::Selected);
+	TerrainPicker::Fill("TerrainPickerBarEdge", 12, 71, 3, 26, $TerrainPicker::Accent);
 	for (%i = 0; %i < $TerrainPicker::Rows; %i++) {
 		%y = 76 + TerrainPicker::RowInTab(%i) * 32;
 		Obj::named("TerrainPickerL" @ %i, "HudLabel", %p, 24, %y, 180, 18);
 		%kind = $TerrainPicker::Kind[%i];
 		if (%kind == "cycle") {
-			%b = Obj::named("TerrainPickerPrev" @ %i, "HudButton", %p, 210, %y - 3, 24, 22);
-			HudButton::setLabel(%b, "<");
-			HudButton::onClick(%b, "TerrainPicker::Prev", %i);
-			%b = Obj::named("TerrainPickerNext" @ %i, "HudButton", %p, %w - 48, %y - 3, 24, 22);
-			HudButton::setLabel(%b, ">");
-			HudButton::onClick(%b, "TerrainPicker::Next", %i);
+			// flat squares under the < and > buttons
+			TerrainPicker::Fill("TerrainPickerPA" @ %i, 212, %y - 2, 20, 19, $TerrainPicker::Button);
+			TerrainPicker::Fill("TerrainPickerNA" @ %i, %w - 46, %y - 2, 20, 19, $TerrainPicker::Button);
+			// Before the buttons: setting a label's text widens it to the window, and a label made later lies
+			// over the > button and takes its clicks.
 			Obj::named("TerrainPickerV" @ %i, "HudLabel", %p, 242, %y, %w - 296, 18);
+			HudButton::onClick(Obj::named("TerrainPickerPrev" @ %i, "HudButton", %p, 210, %y - 3, 24, 22), "TerrainPicker::Prev", %i);
+			HudButton::onClick(Obj::named("TerrainPickerNext" @ %i, "HudButton", %p, %w - 48, %y - 3, 24, 22), "TerrainPicker::Next", %i);
+			// the arrow text is moved to the square's middle: a space before an escaped < shows it twice
+			Control::setPosition("TerrainPickerPrev" @ %i @ "T", 219, %y - 1);
+			Control::setPosition("TerrainPickerNext" @ %i @ "T", %w - 39, %y - 1);
 		}
 		else if (%kind == "toggle" || %kind == "open") {
-			%b = Obj::named("TerrainPickerBox" @ %i, "HudButton", %p, 210, %y - 3, %w - 234, 22);
-			HudButton::onClick(%b, "TerrainPicker::Next", %i);
+			if (%kind == "toggle") {
+				// the check box: a square, and an accent square in it when on (DrawRow shows it)
+				%c = TerrainPicker::Fill("TerrainPickerCB" @ %i, 212, %y + 1, 13, 13, $TerrainPicker::Button);
+				%c.border = "True";
+				%c.borderColor = $TerrainPicker::BoxEdge;
+				TerrainPicker::Fill("TerrainPickerCI" @ %i, 215, %y + 4, 7, 7, $TerrainPicker::Accent);
+			}
+			HudButton::onClick(Obj::named("TerrainPickerBox" @ %i, "HudButton", %p, 210, %y - 3, %w - 234, 22), "TerrainPicker::Next", %i);
 		}
 		else {
 			// the stock slider art draws its + end on black and its - end clear: a black track under it matches them
@@ -505,30 +678,46 @@ function TerrainPicker::MakeWindow() {
 			HudKit::addChild("TerrainPickerWin", "TerrainPickerSB" @ %i);
 			%back.opaque = "True";
 			%back.fillColor = "0 0 0";
+			// Inactive sliders draw no knob, and nothing can lie on the track (a control made later takes the
+			// clicks on the part it covers), so an accent line under the track shows the value (PlaceMark).
+			TerrainPicker::Fill("TerrainPickerM" @ %i, 226, %y + 18, 2, 3, $TerrainPicker::Accent);
 			%s = newObject("TerrainPickerS" @ %i, FearGui::FGSlider, 210, %y, 300, 17);
 			HudKit::addChild("TerrainPickerWin", "TerrainPickerS" @ %i);
 			%s.minVal = "0";
 			%s.maxVal = "1";
 			%s.numDiscreteValues = "0";
 			%s.consoleCommand = "TerrainPicker::Slide(" @ %i @ ");";
-			%s.active = "True";
+			// Inactive: the game lets the arrow keys move keyboard focus between the active controls on screen,
+			// like Tab, and a control with the focus takes every key, so no key map, the menu's included, sees one.
+			// An inactive slider still clicks and drags.
+			%s.active = "False";
 			FGSlider::setDiscretePositions("TerrainPickerS" @ %i, 0);
 			Obj::named("TerrainPickerV" @ %i, "HudLabel", %p, 526, %y, %w - 546, 18);
 		}
 	}
-	// One line at the bottom: the keys when the window opens or a tab is clicked, then what the selected
-	// line does, and a number while one is typed. Typed digits come through the menu's key map, not a text
-	// box: a focused text box keeps every key, the game's too, and only Esc gives them back.
 	Obj::named("TerrainPickerHint", "HudLabel", %p, 24, $TerrainPicker::WinH - 32, %w - 48, 18);
 	TerrainPicker::ShowTab(0);
 }
 
-function TerrainPicker::Prev(%i) {
-	TerrainPicker::ChangeRow(%i, -1);
+// A flat filled box in the window, under everything made after it.
+function TerrainPicker::Fill(%name, %x, %y, %w, %h, %color) {
+	%c = newObject(%name, FearGui::FGControl, %x, %y, %w, %h);
+	HudKit::addChild("TerrainPickerWin", %name);
+	%c.opaque = "True";
+	%c.border = "False";
+	%c.fillColor = %color;
+	return %c;
 }
 
-function TerrainPicker::Next(%i) {
-	TerrainPicker::ChangeRow(%i, 1);
+// Spaces about %px pixels wide, to place text in a label.
+function TerrainPicker::Space(%px) {
+	%sp = Text::width("a a") - Text::width("aa");
+	if (%sp < 1)
+		%sp = 6;
+	%s = "";
+	for (%n = floor(%px / %sp + 0.5); %n > 0; %n--)
+		%s = %s @ " ";
+	return %s;
 }
 
 // Which line of its tab line %i is.
@@ -543,13 +732,23 @@ function TerrainPicker::RowInTab(%i) {
 // The controls of line %i, for showing and hiding.
 function TerrainPicker::RowControls(%i) {
 	%kind = $TerrainPicker::Kind[%i];
+	%z = "";
+	if (TerrainPicker::RowInTab(%i) % 2 == 0)
+		%z = " TerrainPickerZ" @ %i;
 	if (%kind == "cycle")
-		return "TerrainPickerL" @ %i @ " TerrainPickerV" @ %i @ " TerrainPickerPrev" @ %i @ " TerrainPickerPrev" @ %i @ "T TerrainPickerNext" @ %i @ " TerrainPickerNext" @ %i @ "T";
-	if (%kind == "toggle" || %kind == "open")
-		return "TerrainPickerL" @ %i @ " TerrainPickerBox" @ %i @ " TerrainPickerBox" @ %i @ "T";
-	return "TerrainPickerL" @ %i @ " TerrainPickerSB" @ %i @ " TerrainPickerS" @ %i @ " TerrainPickerV" @ %i;
+		return "TerrainPickerL" @ %i @ %z @ " TerrainPickerPA" @ %i @ " TerrainPickerNA" @ %i @ " TerrainPickerV" @ %i @ " TerrainPickerPrev" @ %i @ " TerrainPickerPrev" @ %i @ "T TerrainPickerNext" @ %i @ " TerrainPickerNext" @ %i @ "T";
+	if (%kind == "toggle")
+		return "TerrainPickerL" @ %i @ %z @ " TerrainPickerCB" @ %i @ " TerrainPickerCI" @ %i @ " TerrainPickerBox" @ %i @ " TerrainPickerBox" @ %i @ "T";
+	if (%kind == "open")
+		return "TerrainPickerL" @ %i @ %z @ " TerrainPickerBox" @ %i @ " TerrainPickerBox" @ %i @ "T";
+	return "TerrainPickerL" @ %i @ %z @ " TerrainPickerSB" @ %i @ " TerrainPickerS" @ %i @ " TerrainPickerM" @ %i @ " TerrainPickerV" @ %i;
 }
 
+function TerrainPicker::ClickTab(%t) {
+	TerrainPicker::ShowTab(%t);
+}
+
+// Shows tab %t's lines and hides the rest. The selected line moves to the tab's first if it is not on it.
 function TerrainPicker::ShowTab(%t) {
 	if (%t != $TerrainPicker::CurTab)
 		$TerrainPicker::Fresh = true;
@@ -569,9 +768,9 @@ function TerrainPicker::ShowTab(%t) {
 		for (%k = 0; getWord(%names, %k) != -1; %k++)
 			Control::setVisible(getWord(%names, %k), %on);
 	}
-	TerrainPicker::PlaceSliders();
 	if ($TerrainPicker::RowTab[$TerrainPicker::Line] != %t || !TerrainPicker::Shown($TerrainPicker::Line))
 		$TerrainPicker::Line = %first;
+	TerrainPicker::PlaceSliders();
 	TerrainPicker::Draw();
 }
 
@@ -581,130 +780,112 @@ function TerrainPicker::Minimize() {
 		TerrainPicker::ShowTab($TerrainPicker::CurTab);
 }
 
-function TerrainPicker::DrawWindow() {
-	for (%t = 0; %t < $TerrainPicker::Tabs; %t++) {
-		%font = "<f1>";
-		if (%t == $TerrainPicker::CurTab)
-			%font = "<f2>";
-		%box = Control::getId("TerrainPickerTabBox" @ %t);
-		%box.opaque = "False";
-		if (%t == $TerrainPicker::CurTab)
-			%box.opaque = "True"; // the open tab is filled
-		Control::setValue("TerrainPickerTab" @ %t @ "T", %font @ "  " @ $TerrainPicker::TabLabel[%t]);
-	}
-	for (%i = 0; %i < $TerrainPicker::Rows; %i++) {
-		if ($TerrainPicker::RowTab[%i] == $TerrainPicker::CurTab && TerrainPicker::Shown(%i))
-			TerrainPicker::DrawRow(%i);
-	}
-	TerrainPicker::DrawHint();
-}
-
-// Typed numbers (the menu's key map): Enter sends one, in the units the selected line shows, to that line.
-function TerrainPicker::Key(%c) {
-	$TerrainPicker::Fresh = false;
-	if (String::len($TerrainPicker::Entry) < 8)
-		$TerrainPicker::Entry = $TerrainPicker::Entry @ %c;
-	TerrainPicker::DrawHint();
-}
-function TerrainPicker::Back() {
-	%n = String::len($TerrainPicker::Entry);
-	if (%n > 0)
-		$TerrainPicker::Entry = String::getSubStr($TerrainPicker::Entry, 0, %n - 1);
-	TerrainPicker::DrawHint();
-}
-function TerrainPicker::DrawHint() {
-	if (!$TerrainPicker::Window)
-		return;
-	%text = "<f1>" @ $TerrainPicker::Help[$TerrainPicker::Line];
-	if ($TerrainPicker::Slot[$TerrainPicker::Line])
-		%text = "<f1>" @ $TerrainPicker::FxHelp[$TerrainPicker::FxSection];
-	if ($TerrainPicker::Fresh)
-		%text = "<f0>arrows or the mouse     type a number and Enter     alt t closes and saves";
-	if (String::len($TerrainPicker::Entry) > 0)
-		%text = "<f2>" @ $TerrainPicker::Entry @ "_     <f0>Enter sets it";
-	Control::setValue("TerrainPickerHint", %text);
-}
-function TerrainPicker::Enter() {
-	%text = $TerrainPicker::Entry;
-	$TerrainPicker::Entry = "";
-	TerrainPicker::DrawHint();
-	if (String::len(%text) == 0 || !$TerrainPicker::KeysPushed)
-		return;
-	%i = $TerrainPicker::Line;
-	%key = $TerrainPicker::Get[%i];
-	%v = %text / $TerrainPicker::Unit[%i];
-	if (%key == "enabled") {
-		if ((%v != 0) != (TangerineTrees::Get("enabled") == 1))
-			TangerineTrees::Toggle();
-	} else if (%key == "preset") {
-		if (%v >= 1 && %v <= TangerineTrees::Get("presetcount"))
-			TangerineTrees::Preset(floor(%v));
-		TerrainPicker::PlaceSliders();
-	} else if (%key == "grade") {
-		TangerineTrees::SetGrade(floor(%v));
-	} else if (%key == "aniso") {
-		TangerineTrees::SetAniso(floor(%v));
-	} else if (%key == "fxsection") {
-		if (%v >= 1 && %v <= $TerrainPicker::FxSections)
-			TerrainPicker::ShowSection(floor(%v) - 1);
-	} else if (%key == "fxpage") {
-		if (%v >= 1 && %v <= TerrainPicker::FxPages()) {
-			$TerrainPicker::FxPage = floor(%v) - 1;
-			TerrainPicker::ShowTab($TerrainPicker::FxTab);
-		}
-	} else if ($TerrainPicker::Kind[%i] == "open") {
-		return;
-	} else if ($TerrainPicker::Kind[%i] == "toggle") {
-		if (%v != 0)
-			%v = 1;
-		TerrainPicker::Set(%i, %v);
-	} else {
-		TerrainPicker::Set(%i, %v);
-		TerrainPicker::PlaceSlider(%i);
-	}
-	TerrainPicker::Draw();
-}
-
-function TerrainPicker::DrawRow(%i) {
-	%font = "<f1>";
-	if (%i == $TerrainPicker::Line)
-		%font = "<f2>";
-	Control::setValue("TerrainPickerL" @ %i, %font @ TerrainPicker::LabelOf(%i));
-	if ($TerrainPicker::Kind[%i] == "toggle") {
-		%box = "[  ]  ";
-		if (TangerineTrees::Get($TerrainPicker::Get[%i]) == 1)
-			%box = "[x]  ";
-		Control::setValue("TerrainPickerBox" @ %i @ "T", %font @ %box @ TerrainPicker::Text(%i));
-	}
-	else if ($TerrainPicker::Kind[%i] == "open")
-		Control::setValue("TerrainPickerBox" @ %i @ "T", %font @ TerrainPicker::Text(%i));
-	else
-		Control::setValue("TerrainPickerV" @ %i, %font @ TerrainPicker::Text(%i));
-}
-
 // Sliders are only placed here (opening, a tab, the keys, a preset), never by a redraw, so a drag is not fought.
 function TerrainPicker::PlaceSlider(%i) {
+	if (!$TerrainPicker::Window || $TerrainPicker::Kind[%i] != "slider")
+		return;
 	%v = TerrainPicker::Value(%i);
 	Control::setValue("TerrainPickerS" @ %i, (%v - $TerrainPicker::Min[%i]) / ($TerrainPicker::Max[%i] - $TerrainPicker::Min[%i]));
+	TerrainPicker::PlaceMark(%i);
+}
+// The mark behind slider %i at its value: where the stock knob's centre sits, 240 to 476 px along the 300 px slider.
+function TerrainPicker::PlaceMark(%i) {
+	if (!$TerrainPicker::Window || $TerrainPicker::Kind[%i] != "slider")
+		return;
+	%f = (TerrainPicker::Value(%i) - $TerrainPicker::Min[%i]) / ($TerrainPicker::Max[%i] - $TerrainPicker::Min[%i]);
+	if (%f < 0)
+		%f = 0;
+	if (%f > 1)
+		%f = 1;
+	%m = Control::getId("TerrainPickerM" @ %i);
+	%m.extent = (floor(%f * 268) + 2) @ " 3";
 }
 
 function TerrainPicker::PlaceSliders() {
 	for (%i = 0; %i < $TerrainPicker::Rows; %i++)
-		if ($TerrainPicker::Kind[%i] == "slider")
-			TerrainPicker::PlaceSlider(%i);
+		TerrainPicker::PlaceSlider(%i);
 }
 
-// A slider moved: its 0 to 1 position, to the line's steps.
+// A slider moved: its 0 to 1 position, rounded to the line's steps.
 function TerrainPicker::Slide(%i) {
 	$TerrainPicker::Fresh = false;
+	$TerrainPicker::Line = %i;
 	%min = $TerrainPicker::Min[%i];
 	%step = $TerrainPicker::Step[%i];
 	%v = %min + floor(Control::getValue("TerrainPickerS" @ %i) * ($TerrainPicker::Max[%i] - %min) / %step + 0.5) * %step;
-	$TerrainPicker::Line = %i;
 	if (%v != TerrainPicker::Value(%i))
 		TerrainPicker::Set(%i, %v);
 	else
 		TerrainPicker::Draw();
+	TerrainPicker::PlaceMark(%i);
+}
+
+// ---- keys ----
+
+function TerrainPicker::Nothing() {}
+
+// One key: a make line that runs %cmd and a break line that does nothing.
+function TerrainPicker::Bind(%mod, %key, %cmd) {
+	if (%mod == "") {
+		bindCommand(keyboard0, make, %key, TO, %cmd);
+		bindCommand(keyboard0, break, %key, TO, "TerrainPicker::Nothing();");
+	}
+	else {
+		bindCommand(keyboard0, make, %mod, %key, TO, %cmd);
+		bindCommand(keyboard0, break, %mod, %key, TO, "TerrainPicker::Nothing();");
+	}
+}
+
+// The menu's map, made again each time it opens (newActionMap empties it first), then pushed on top of the others.
+function TerrainPicker::PushKeys() {
+	newActionMap("terrainpicker.sae");
+	// No open key here: the player's own (Options) or the default key falls through to the maps below and closes it.
+	TerrainPicker::Bind("", "up", "TerrainPicker::Move(-1);");
+	TerrainPicker::Bind("", "down", "TerrainPicker::Move(1);");
+	TerrainPicker::Bind("", "left", "TerrainPicker::Change(-1);");
+	TerrainPicker::Bind("", "right", "TerrainPicker::Change(1);");
+	for (%d = 0; %d < 10; %d++) {
+		TerrainPicker::Bind("", %d, "TerrainPicker::Key(" @ %d @ ");");
+		TerrainPicker::Bind("", "numpad" @ %d, "TerrainPicker::Key(" @ %d @ ");");
+	}
+	TerrainPicker::Bind("", "period", "TerrainPicker::Key(\".\");");
+	TerrainPicker::Bind("", "decimal", "TerrainPicker::Key(\".\");");
+	TerrainPicker::Bind("", "-", "TerrainPicker::Key(\"-\");");
+	TerrainPicker::Bind("", "numpad-", "TerrainPicker::Key(\"-\");");
+	TerrainPicker::Bind("", "backspace", "TerrainPicker::Back();");
+	TerrainPicker::Bind("", "enter", "TerrainPicker::Enter();");
+	TerrainPicker::Bind("", "numpadenter", "TerrainPicker::Enter();");
+	pushActionMap("terrainpicker.sae");
+}
+
+// The default key (alt t), for players who have not set one in Options: its own map, made again and pushed on top
+// whenever a game is joined. The Options bind runs TerrainPicker::Toggle and the default key TerrainPicker::DefaultKey,
+// so the first press of an Options key shows the player has their own, and the default key is retired for good.
+function TerrainPicker::PushToggle() {
+	if ($pref::TerrainPicker::OwnKey || $TerrainPicker::TogglePushed)
+		return;
+	newActionMap("terrainpickerToggle.sae");
+	TerrainPicker::Bind($TerrainPicker::KeyMod, $TerrainPicker::Key, "TerrainPicker::DefaultKey();");
+	pushActionMap("terrainpickerToggle.sae");
+	$TerrainPicker::TogglePushed = true;
+}
+
+function TerrainPicker::PopToggle() {
+	if ($TerrainPicker::TogglePushed)
+		popActionMap("terrainpickerToggle.sae");
+	$TerrainPicker::TogglePushed = false;
+}
+
+function TerrainPicker::DefaultKey() {
+	if (!$pref::TerrainPicker::OwnKey)
+		TerrainPicker::OpenOrClose();
+}
+
+// What the hint says closes the menu.
+function TerrainPicker::CloseKey() {
+	if ($pref::TerrainPicker::OwnKey)
+		return "your menu key";
+	return $TerrainPicker::KeyMod @ " " @ $TerrainPicker::Key;
 }
 
 // ---- opening and closing ----
@@ -712,10 +893,15 @@ function TerrainPicker::Slide(%i) {
 function TerrainPicker::Open() {
 	if ($TerrainPicker::KeysPushed)
 		return;
+	if ($TangerineTrees::Loaded != "True") {
+		echo("TerrainPicker: TangerineTrees.dll is not loaded.");
+		return;
+	}
 	// Both menus use the arrow keys, so only one is open at a time.
 	if ($SkyPicker::KeysPushed)
 		SkyPicker::Close();
 	$TerrainPicker::KeysPushed = true;
+	$TerrainPicker::Entry = "";
 	%name = "TerrainPicker::Hud";
 	%w = $TerrainPicker::W;
 	%h = $TerrainPicker::H;
@@ -725,31 +911,30 @@ function TerrainPicker::Open() {
 		%w = $TerrainPicker::WinW;
 		%h = $TerrainPicker::WinH;
 	}
-	// Until the HUD has been moved, place it in the middle of the screen. Hud.cs saves every HUD's
-	// position whenever the play screen closes, so an unmoved one is saved at the top left corner.
+	// Until the menu has been moved, it opens in the middle of the screen. Hud.cs saves every HUD's position
+	// whenever the play screen closes, so an unmoved one is saved at the top left corner.
 	%saved = $pref::hudPositions[%name];
 	if (%saved == "" || String::findSubStr(%saved, "0 0||") == 0) {
-		// The HUD places itself from fracPos, a fraction of the space left around it.
 		%size = Control::getExtent("playGui");
 		%handle = $Hud::Huds[%name];
 		%handle.position = floor((getWord(%size, 0) - %w) / 2) @ " " @ floor((getWord(%size, 1) - %h) / 2);
-		%handle.fracPos = "0.5 0.5 0";
+		%handle.fracPos = "0.5 0.5 0"; // the HUD places itself from this, a fraction of the space around it
 	}
-	pushActionMap("terrainpicker.sae");
 	if ($TerrainPicker::Window) {
 		HudPanel::expand($TerrainPicker::Panel);
 		HudPanel::show($TerrainPicker::Panel);
-		$TerrainPicker::Fresh = true; // the keys first
+		$TerrainPicker::Fresh = true;
 		TerrainPicker::ShowTab($TerrainPicker::RowTab[$TerrainPicker::Line]);
 		cursorOn(MainWindow);
-	// A new slider's track length is only known once it has been drawn (FGSlider::onPreRender sets it; onAdd
-	// runs before the size is applied), so a value set before that sits at the left end: set them again.
+		// A new slider's track length is only known once it has been drawn, so a value placed before that
+		// sits at the left end: place them again.
 		schedule("TerrainPicker::PlaceSliders();", 0.1);
 	}
 	else {
 		Control::setVisible("TerrainPicker::Hud", true);
 		TerrainPicker::Draw();
 	}
+	TerrainPicker::PushKeys(); // last, after everything the window made
 }
 
 function TerrainPicker::Close() {
@@ -767,11 +952,16 @@ function TerrainPicker::Close() {
 	TangerineTrees::Save();
 }
 
+// The Options bind ("Terrain menu").
 function TerrainPicker::Toggle() {
+	$pref::TerrainPicker::OwnKey = true;
+	TerrainPicker::PopToggle();
+	TerrainPicker::OpenOrClose();
+}
+
+function TerrainPicker::OpenOrClose() {
 	if ($TerrainPicker::KeysPushed)
 		TerrainPicker::Close();
-	else if ($TangerineTrees::Loaded != "True")
-		echo("TerrainPicker: TangerineTrees.dll is not loaded.");
 	else
 		TerrainPicker::Open();
 }
@@ -781,25 +971,18 @@ function TerrainPicker::NextPreset() {
 		return;
 	TangerineTrees::NextPreset();
 	if ($TerrainPicker::KeysPushed) {
-		if ($TerrainPicker::Window)
-			TerrainPicker::PlaceSliders();
+		TerrainPicker::PlaceSliders();
 		TerrainPicker::Draw();
 	}
 }
 
 function TerrainPicker::onConnected() {
-	if (!$TerrainPicker::TogglePushed) {
-		pushActionMap("terrainpickerToggle.sae");
-		$TerrainPicker::TogglePushed = true;
-	}
+	TerrainPicker::PushToggle();
 }
 
 function TerrainPicker::onLeaveServer() {
 	TerrainPicker::Close();
-	if ($TerrainPicker::TogglePushed) {
-		popActionMap("terrainpickerToggle.sae");
-		$TerrainPicker::TogglePushed = false;
-	}
+	TerrainPicker::PopToggle();
 }
 
 function TerrainPicker::Wake() {}
@@ -809,8 +992,9 @@ function TerrainPicker::Init() {
 		return;
 	$TerrainPicker::Ready = true;
 	$TerrainPicker::Line = 0;
-	// The window needs t1-script-libs (the release zip has the parts it uses in config\libs); it is made
-	// on first open. The library loads itself here unless autoexec.cs already ran libs\lib.cs.
+	$TerrainPicker::CurTab = 0;
+	// The window needs t1-script-libs (the release zip has the parts it uses in config\libs); it is made on first
+	// open. The library loads itself here unless autoexec.cs already ran libs\lib.cs.
 	$TerrainPicker::Window = false;
 	if (!isFunction("import") && isFile("config\\libs\\lib.cs"))
 		exec("libs\\lib.cs");
@@ -824,26 +1008,6 @@ function TerrainPicker::Init() {
 		Hud::Add("TerrainPicker::Hud", "TerrainPicker::Labels");
 		Hud::Add("TerrainPicker::Hud", "TerrainPicker::Values");
 	}
-
-	// Own maps: newActionMap clears an existing map, so never reuse playMap.sae.
-	newActionMap("terrainpickerToggle.sae");
-	bindCommand(keyboard0, make, $TerrainPicker::KeyMod, $TerrainPicker::Key, TO, "TerrainPicker::Toggle();");
-	newActionMap("terrainpicker.sae");
-	bindCommand(keyboard0, make, "up", TO, "TerrainPicker::Move(-1);");
-	bindCommand(keyboard0, make, "down", TO, "TerrainPicker::Move(1);");
-	bindCommand(keyboard0, make, "left", TO, "TerrainPicker::Change(-1);");
-	bindCommand(keyboard0, make, "right", TO, "TerrainPicker::Change(1);");
-	for (%d = 0; %d < 10; %d++) {
-		bindCommand(keyboard0, make, %d, TO, "TerrainPicker::Key(" @ %d @ ");");
-		bindCommand(keyboard0, make, "numpad" @ %d, TO, "TerrainPicker::Key(" @ %d @ ");");
-	}
-	bindCommand(keyboard0, make, "period", TO, "TerrainPicker::Key(\".\");");
-	bindCommand(keyboard0, make, "decimal", TO, "TerrainPicker::Key(\".\");");
-	bindCommand(keyboard0, make, "-", TO, "TerrainPicker::Key(\"-\");");
-	bindCommand(keyboard0, make, "numpad-", TO, "TerrainPicker::Key(\"-\");");
-	bindCommand(keyboard0, make, "backspace", TO, "TerrainPicker::Back();");
-	bindCommand(keyboard0, make, "enter", TO, "TerrainPicker::Enter();");
-	bindCommand(keyboard0, make, "numpadenter", TO, "TerrainPicker::Enter();");
 	Event::Attach(eventConnected, TerrainPicker::onConnected);
 	Event::Attach(eventLeaveServer, TerrainPicker::onLeaveServer);
 }
