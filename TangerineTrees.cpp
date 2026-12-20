@@ -5271,12 +5271,39 @@ struct BldSwap {
 	std::vector<int> lw, lh;
 	std::vector<std::vector<uint8_t>> px; // the engine's own levels, for the restore
 };
-struct BldLoad { std::string dir; std::vector<BldMaster> out; std::vector<std::pair<std::string, float>> fxBloom; volatile LONG done; volatile LONG decoded; DWORD started; bool outOfMemory; };
+// Object lights (name.light.png, the stock frame): blinkers and dot lights whose whole texture is the light. The engine
+// binds each frame of a blink as its own texture, so a light found by the scan blooms by its bound frame: the "off"
+// frame (all clear) not at all, a dim one less. Its strength is the frame's brightness where it covers, times bloom.csv.
+struct BldLight { std::string name; int w = 0, h = 0; std::vector<uint8_t> rgba; float bright = 0.0f; };
+struct BldLoad { std::string dir; std::vector<BldMaster> out; std::vector<BldLight> lights; std::vector<std::pair<std::string, float>> fxBloom; volatile LONG done; volatile LONG decoded; DWORD started; bool outOfMemory; };
 // Masters to decode; out[k] carries name and reference size in, the decoded pixels out.
 struct BldDecode { std::string dir; std::vector<int> idx; std::vector<BldMaster> out; std::vector<uint8_t> ok; volatile LONG done; };
 struct BldPending { GLuint name; int master; std::vector<uint8_t> live; }; // matched, waiting for its master's decode
 static std::vector<BldMaster> gBldMasters;
 static std::vector<BldSwap> gBldSwaps;
+static std::vector<BldLight> gBldLights;
+static std::vector<std::pair<GLuint, float>> gLightTex; // engine textures found to be lights, with their strength
+static unsigned gLightDraws = 0;                         // light batches marked for bloom, since the last Info
+// The bloom strength of the light texture tex, 0 when it is not one (or Mode 5 is off: the list is emptied).
+static float lightBloom(GLuint tex) {
+	for (const auto& l : gLightTex) // ponytail: linear scan (a few dozen at most); a map if it shows in a profile
+		if (l.first == tex) return l.second;
+	return 0.0f;
+}
+// The light whose stock frame the w x h readback is (each channel within 8; colour ignored where both are clear).
+static int matchLight(const uint8_t* live, int w, int h) {
+	for (int k = 0; k < (int)gBldLights.size(); ++k) {
+		const BldLight& l = gBldLights[k];
+		if (l.w != w || l.h != h) continue;
+		bool same = true;
+		for (size_t i = 0; i < (size_t)w * h * 4 && same; i += 4) {
+			if (live[i + 3] < 8 && l.rgba[i + 3] < 8) continue;
+			for (int c = 0; c < 4 && same; ++c) same = abs((int)live[i + c] - (int)l.rgba[i + c]) <= 8;
+		}
+		if (same) return k;
+	}
+	return -1;
+}
 static BldLoad* gBldLoad = NULL;
 static bool gBldLoaded = false;
 static std::string gBldDir;
@@ -5294,6 +5321,7 @@ static int gBldLayers = 0;              // layers handed out
 static void dropBuildingSwaps(bool contextLost) { // forget, without GL: the names are dead or about to be reused
 	gBldSwaps.clear();
 	gBldPending.clear();
+	gLightTex.clear();
 	gBldScanned = 0;
 	gBldGeneration = INT_MIN;
 	if (contextLost) {
@@ -5590,6 +5618,28 @@ static void loadBuildingMasters(BldLoad* job) {
 		} while (FindNextFileA(f, &fd));
 		FindClose(f);
 	}
+	f = FindFirstFileA((job->dir + "\\*.light.png").c_str(), &fd);
+	if (f != INVALID_HANDLE_VALUE) {
+		do {
+			const std::string file(fd.cFileName);
+			CachedImage img;
+			if (!decodeImageRgbaWic(wic, job->dir + "\\" + file, img) || img.w <= 0 || img.h <= 0) continue;
+			BldLight l;
+			l.name = file.substr(0, file.size() - 10);
+			l.w = img.w;
+			l.h = img.h;
+			l.rgba = std::move(img.rgba);
+			double lit = 0.0, cover = 0.0;
+			for (size_t i = 0; i < l.rgba.size(); i += 4) {
+				const double a = l.rgba[i + 3];
+				lit += a * (std::max)({ l.rgba[i], l.rgba[i + 1], l.rgba[i + 2] });
+				cover += a;
+			}
+			l.bright = cover > 0.0 ? (float)(lit / cover / 255.0) : 0.0f;
+			job->lights.push_back(std::move(l));
+		} while (FindNextFileA(f, &fd));
+		FindClose(f);
+	}
 }
 
 // Decodes the requested masters and their glow masks. Each fails alone: out of memory, it stays stock.
@@ -5794,6 +5844,7 @@ static void tickBuildings() {
 		}
 		if (InterlockedCompareExchange(&gBldLoad->done, 0, 0) == 0) return;
 		gBldMasters = std::move(gBldLoad->out);
+		gBldLights = std::move(gBldLoad->lights);
 		gFxBloom = std::move(gBldLoad->fxBloom);
 		const DWORD ms = GetTickCount() - gBldLoad->started;
 		const bool outOfMemory = gBldLoad->outOfMemory;
@@ -5823,7 +5874,7 @@ static void tickBuildings() {
 	}
 	const GLuint* names = NULL;
 	int count = 0;
-	if (gBldMasters.empty() || !readTexCache(gBldSurface, names, count)) return;
+	if ((gBldMasters.empty() && gBldLights.empty()) || !readTexCache(gBldSurface, names, count)) return;
 	if (*gTexGeneration != gBldGeneration || count < gBldScanned) {
 		dropBuildingSwaps(false); // flushed: the engine deleted every name
 		gBldGeneration = *gTexGeneration;
@@ -5876,10 +5927,19 @@ static void tickBuildings() {
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &fmt);
 		bool sized = false;
 		for (const BldMaster& m : gBldMasters) sized |= m.rw == w && m.rh == h;
+		for (const BldLight& l : gBldLights) sized |= l.w == w && l.h == h;
 		if (!sized || fmt != GL_RGBA8 || glGetError() != GL_NO_ERROR) continue;
 		live.resize((size_t)w * h * 4);
 		glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, live.data());
 		++readbacks;
+		if (glGetError() != GL_NO_ERROR) continue;
+		const int light = matchLight(live.data(), w, h);
+		if (light >= 0) { // a light is never swapped: it keeps its stock frame and only blooms
+			const BldLight& l = gBldLights[light];
+			const float k = l.bright * fxBloomStrength(l.name.c_str(), l.name.size());
+			if (k > 0.0f) gLightTex.emplace_back(name, k);
+			continue;
+		}
 		bool opaque = true;
 		for (size_t i = 3; i < live.size() && opaque; i += 4) opaque = live[i] == 255;
 		// a see-through texture is an effect frame: only clear masters are compared with it, and the other way round
@@ -6120,7 +6180,13 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	bool hazed = false;
 	for (int i = 0; i < haze[0] && !hazed; ++i) hazed = ((const float*)haze[4])[i] != 1.0f;
 	FieldMarkState fm;
-	const bool marked = gInForceField ? beginFieldMark(fm) : gInGlowFx && beginFieldMark(fm, true, gFxBloomK);
+	// Object lights: one texture layer, no haze pass, outside buildings; marked by coverage like an effect, at the
+	// bound frame's strength, so the bloom blinks with the light.
+	const float lightK = gInForceField || gInGlowFx || gInStructure || layers != 1 || hazed ? 0.0f :
+		lightBloom(*(const GLuint*)(s + 0x244));
+	const bool marked = gInForceField ? beginFieldMark(fm) : gInGlowFx ? beginFieldMark(fm, true, gFxBloomK) :
+		lightK > 0.0f && beginFieldMark(fm, true, lightK);
+	if (marked && lightK > 0.0f) { --gFxDraws; ++gLightDraws; }
 	// Model screens: one texture layer, at +0x244 (drawSurfaceToBitmap binds it from there), and no haze pass, so
 	// the flush changes no blend state of its own while the mark is set.
 	ScreenMarkState sm;
@@ -7514,6 +7580,10 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gScreenSeen[SCREEN_DARKENS], gScreenSeen[SCREEN_LAYERS], gScreenSeen[SCREEN_HAZED], gScreenSeen[SCREEN_IN_BUILDING]);
 	print("%s", line);
 	memset(gScreenSeen, 0, sizeof(gScreenSeen));
+	snprintf(line, sizeof(line), "  Object lights: %u frames loaded, %u found, %u batches marked", (unsigned)gBldLights.size(),
+		(unsigned)gLightTex.size(), gLightDraws);
+	print("%s", line);
+	gLightDraws = 0;
 	if (!gBldLoaded) {
 		if (gBldLoad)
 			snprintf(line, sizeof(line), "  Buildings loading: %ld decoded in %lu ms", gBldLoad->decoded,

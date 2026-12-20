@@ -1539,7 +1539,7 @@ static void testOpenGL() {
 			"Buildings: master built with a 32x32..1x1 mip chain");
 
 		char cache[0x20] = {};
-		GLuint names[2] = { other, tex };
+		GLuint names[4] = { other, tex, 0, 0 };
 		*(int*)(cache + 0x08) = 2;
 		*(int*)(cache + 0x0c) = 2;
 		*(GLuint**)(cache + 0x18) = names;
@@ -1705,6 +1705,69 @@ static void testOpenGL() {
 			tickBuildings();
 			glDeleteTextures(1, &fxTex);
 			glDeleteTextures(1, &solidTex);
+		}
+
+		// Object lights: blink frames are separate textures. The scan finds each stock frame, swaps nothing, and gives it
+		// a strength from its brightness where it covers: the bright frame near 1, the dim one less, the clear "off"
+		// frame and a texture of another colour none.
+		{
+			auto frame = [](int r, int g, int bl, bool on) {
+				std::vector<unsigned char> px(4 * 4 * 4, 0);
+				for (int i = 0; i < 16; ++i) {
+					const bool in = on && (i % 4) > 0 && (i % 4) < 3; // a cutout bar, clear around it
+					px[i * 4] = (unsigned char)r; px[i * 4 + 1] = (unsigned char)g; px[i * 4 + 2] = (unsigned char)bl;
+					px[i * 4 + 3] = in ? 255 : 0;
+				}
+				return px;
+			};
+			const std::vector<unsigned char> bright = frame(10, 240, 250, true), dim = frame(5, 90, 95, true),
+				off = frame(10, 240, 250, false), other = frame(250, 40, 10, true);
+			GLuint tex[4] = {};
+			glGenTextures(4, tex);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			const std::vector<unsigned char>* px[4] = { &bright, &dim, &off, &other };
+			for (int i = 0; i < 4; ++i) {
+				glBindTexture(GL_TEXTURE_2D, tex[i]);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px[i]->data());
+				names[i] = tex[i];
+			}
+			glBindTexture(GL_TEXTURE_2D, keep);
+			glfn.glActiveTexture(GL_TEXTURE2);
+			gBldLights.clear();
+			const char* lightNames[3] = { "blink1", "blink4", "blink0" };
+			for (int i = 0; i < 3; ++i) {
+				BldLight l;
+				l.name = lightNames[i]; l.w = l.h = 4; l.rgba = *px[i];
+				double lit = 0.0, cover = 0.0;
+				for (int k = 0; k < 16; ++k) {
+					lit += l.rgba[k * 4 + 3] * (std::max)({ l.rgba[k * 4], l.rgba[k * 4 + 1], l.rgba[k * 4 + 2] });
+					cover += l.rgba[k * 4 + 3];
+				}
+				l.bright = cover > 0.0 ? (float)(lit / cover / 255.0) : 0.0f;
+				gBldLights.push_back(l);
+			}
+			*(int*)(cache + 0x08) = 4;
+			*(int*)(cache + 0x0c) = 4;
+			gBldMasters.clear();
+			gMode = 5;
+			generation = 21;
+			for (int t = 0; t < 2; ++t) tickBuildings();
+			const float kb = lightBloom(tex[0]), kd = lightBloom(tex[1]), ko = lightBloom(tex[2]), kx = lightBloom(tex[3]);
+			int wb = 0;
+			levelOf(tex[0], 0, wb);
+			printf("  lights: bright %.2f dim %.2f off %.2f other %.2f\n", kb, kd, ko, kx);
+			check(fabsf(kb - 250.0f / 255.0f) < 0.01f && fabsf(kd - 95.0f / 255.0f) < 0.01f && ko == 0.0f && kx == 0.0f &&
+				gBldSwaps.empty() && wb == 4 && unitsKept() && glGetError() == GL_NO_ERROR,
+				"Lights: each blink frame is found unswapped with its own bloom strength; the off frame and another "
+				"colour get none");
+			gMode = 0;
+			tickBuildings();
+			const bool cleared = lightBloom(tex[0]) == 0.0f;
+			check(cleared, "Lights: leaving Mode 5 forgets them, so nothing blooms in stock");
+			gBldLights.clear();
+			glDeleteTextures(4, tex);
+			*(int*)(cache + 0x08) = 2;
+			*(int*)(cache + 0x0c) = 2;
 		}
 
 		// Only the reference is loaded: the first match queues the master's decode, the swap follows when the worker
