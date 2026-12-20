@@ -5934,11 +5934,10 @@ static void tickBuildings() {
 		++readbacks;
 		if (glGetError() != GL_NO_ERROR) continue;
 		const int light = matchLight(live.data(), w, h);
-		if (light >= 0) { // a light is never swapped: it keeps its stock frame and only blooms
+		if (light >= 0) { // it blooms by the stock frame's brightness, and is still swapped if it has a master
 			const BldLight& l = gBldLights[light];
 			const float k = l.bright * fxBloomStrength(l.name.c_str(), l.name.size());
 			if (k > 0.0f) gLightTex.emplace_back(name, k);
-			continue;
 		}
 		bool opaque = true;
 		for (size_t i = 3; i < live.size() && opaque; i += 4) opaque = live[i] == 255;
