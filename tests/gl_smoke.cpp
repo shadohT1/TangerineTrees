@@ -1099,6 +1099,70 @@ static void testOpenGL() {
 				"Elevator shine: a listed metal catches the map's sun; unlisted, unchanged");
 			testShadows = 0;
 			drawFront(fallbackRed);
+			// Lamps: no map sun (indoors), the same metal wall under a lightmap that brightens across it (4 texels,
+			// 60..180 along u) catches a highlight from the lamp it points to; under an even lightmap of the same
+			// mean brightness, or with SetBuildingLamps(0), none. Read in debug view 3 (the shine alone).
+			typedef void(APIENTRY * MultiTexCoord2f)(GLenum, GLfloat, GLfloat);
+			const MultiTexCoord2f multiTexCoord2f = (MultiTexCoord2f)wglGetProcAddress("glMultiTexCoord2f");
+			GLuint lampTex = 0;
+			GLint keepLight = 0;
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &keepLight); // unit 1 is active here
+			glGenTextures(1, &lampTex);
+			auto lampGlint = [&](const unsigned char* lightmap) {
+				glBindTexture(GL_TEXTURE_2D, lampTex);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, lightmap);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				gBldDebug = 3;
+				int best = -1;
+				QueryPerformanceCounter(&gViewTick);
+				fog[0] = 1000.0f; fog[1] = 2000.0f;
+				if (multiTexCoord2f && beginStructureFog(surf, st, true, true)) {
+					glDisableClientState(GL_VERTEX_ARRAY);
+					glBegin(GL_QUADS);
+					for (int i = 0; i < 4; ++i) {
+						glTexCoord2f(verts[i][0] / 64.0f, verts[i][1] / 64.0f);
+						multiTexCoord2f(GL_TEXTURE1, verts[i][0] / 64.0f, 0.5f);
+						glVertex3f(verts[i][0], verts[i][1], verts[i][2]);
+					}
+					glEnd();
+					glEnableClientState(GL_VERTEX_ARRAY);
+					endStructureFog(st);
+					glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+					for (int x = 0; x < 128; ++x) best = (std::max)(best, (int)px[(64 * 128 + x) * 4]);
+				}
+				gBldDebug = 0;
+				return best;
+			};
+			// A lamp straight in front of the wall: the lightmap peaks mid-wall (lightmap u 0.5, screen column 64), where
+			// its slope is zero but the light is plainly along the normal. The highlight must not drop out there.
+			const unsigned char peak[16] = { 60, 60, 60, 255, 180, 180, 180, 255, 180, 180, 180, 255, 60, 60, 60, 255 };
+			lampGlint(peak);
+			int peakProfile[9], peakMax = 0;
+			for (int i = 0; i < 9; ++i) {
+				peakProfile[i] = px[(64 * 128 + 32 + i * 8) * 4];
+				peakMax = (std::max)(peakMax, peakProfile[i]);
+			}
+			const int peakMid = peakProfile[4];
+			printf("  lamp shine under a peaked lightmap, columns 32..96: %d %d %d %d [%d] %d %d %d %d\n", peakProfile[0],
+				peakProfile[1], peakProfile[2], peakProfile[3], peakProfile[4], peakProfile[5], peakProfile[6], peakProfile[7],
+				peakProfile[8]);
+			check(peakMax >= 20 && peakMid * 10 >= peakMax * 6,
+				"Building lamps: no gap in the highlight where the lightmap peaks (a lamp straight in front)");
+			const unsigned char ramp[16] = { 60, 60, 60, 255, 100, 100, 100, 255, 140, 140, 140, 255, 180, 180, 180, 255 };
+			const unsigned char even[16] = { 120, 120, 120, 255, 120, 120, 120, 255, 120, 120, 120, 255, 120, 120, 120, 255 };
+			const int lampRamp = lampGlint(ramp), lampEven = lampGlint(even);
+			gBldLamps = false;
+			const int lampOff = lampGlint(ramp);
+			gBldLamps = true;
+			glBindTexture(GL_TEXTURE_2D, (GLuint)keepLight);
+			glDeleteTextures(1, &lampTex);
+			printf("  lamp shine (debug view, brightest red in a row): sloped lightmap %d, even %d, lamps off %d\n", lampRamp,
+				lampEven, lampOff);
+			check(lampRamp >= 20 && lampEven <= 1 && lampOff <= 1 && glGetError() == GL_NO_ERROR,
+				"Building lamps: indoors a listed metal catches a highlight from the lamp its lightmap brightens towards");
 			testShadows = 1;
 			gBldShine = shineWas;
 			gMatCode[0] = 0.0f;

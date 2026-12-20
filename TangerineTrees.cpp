@@ -2134,6 +2134,7 @@ static const char* STRUCT_FRAG_SRC =
 "uniform float uSunReal;\n"        // 1: uSunEye is the map's own sun (highlights allowed)
 "uniform float uShine;\n"          // 0 = no shine
 "uniform float uBloomOut;\n"       // 1: mark glow cores in alpha for the bloom pass
+"uniform float uLamps;\n"          // 1: highlights from the lamp the lightmap brightens towards, where the sun does not reach
 "uniform vec4 uMat[64];\n"         // per relief layer (4 a vec4): metal * 16 + roughness, 0..15 each; 0 = none
 "uniform vec3 uHazeColor;\n"
 "uniform float uSkyWeight;\n"
@@ -2281,16 +2282,23 @@ static const char* BLD_LIGHT_SRC =
 // - for metal, the sky's blurred colour reflected, stronger at grazing angles and when smooth, only for reflections
 //   pointing up, also at the lightmap's colour.
 // Metal tints both by the texture's colour; other surfaces reflect 4% (more at grazing angles), untinted.
-"vec3 shine(float code, vec3 base, vec3 light, float lmax, vec3 N, vec3 nb) {\n"
+// The highlight of one light from direction Ld (eye space) on the leaned normal nb, per unit of light.
+"vec3 highlight(float code, vec3 base, vec3 nb, vec3 Ld) {\n"
 "    float metal = floor(code / 16.0) / 15.0, rough = mod(code, 16.0) / 15.0;\n"
 "    vec3 V = normalize(-vEye);\n"
 "    vec3 F0 = mix(vec3(0.04), base, metal);\n"
 "    float a = rough * rough;\n"
 "    float p = max(2.0 / max(a * a, 1e-4) - 2.0, 1.0);\n"
-"    vec3 H = normalize(uSunEye + V);\n"
+"    vec3 H = normalize(Ld + V);\n"
 "    float nh = max(dot(nb, H), 0.0);\n"
 "    vec3 Fs = F0 + (1.0 - F0) * pow(1.0 - max(dot(V, H), 0.0), 5.0);\n"
-"    vec3 s = uSunReal * sunReach(N, lmax) * (p + 2.0) / 8.0 * pow(nh, p) * Fs * light;\n"
+"    return (p + 2.0) / 8.0 * pow(nh, p) * Fs;\n"
+"}\n"
+"vec3 shine(float code, vec3 base, vec3 light, float lmax, vec3 N, vec3 nb) {\n"
+"    float metal = floor(code / 16.0) / 15.0, rough = mod(code, 16.0) / 15.0;\n"
+"    vec3 V = normalize(-vEye);\n"
+"    vec3 F0 = mix(vec3(0.04), base, metal);\n"
+"    vec3 s = uSunReal * sunReach(N, lmax) * highlight(code, base, nb, uSunEye) * light;\n"
 "    vec3 R = reflect(-V, nb);\n"
 "    vec3 Fv = F0 + (1.0 - F0) * pow(1.0 - max(dot(nb, V), 0.0), 5.0);\n"
 "    vec3 sky = textureLod(uSkyTex, vec2(0.5, 0.84), 6.0).rgb;\n"
@@ -2303,6 +2311,7 @@ static const char* STRUCT_MAIN_SRC =
 "    vec4 base = texture(uBase, vBaseUv);\n"
 "    vec2 dx = dFdx(vBaseUv), dy = dFdy(vBaseUv);\n"
 "    vec3 wx = dFdx(vEye), wy = dFdy(vEye);\n"
+"    vec2 lx = dFdx(vLightUv), ly = dFdy(vLightUv);\n"
 "    float shade = 1.0;\n"
 "    vec3 glint = vec3(0.0);\n"
 "    vec4 light = texture(uLight, vLightUv);\n"
@@ -2324,13 +2333,40 @@ static const char* STRUCT_MAIN_SRC =
 "        vec3 lit = base.rgb * mix(light.rgb, tint, r.a * min(uGlowStrength, 1.0) * vis);\n"
 "        // Zero-mean relief, lit by the map's sun and sky, or else from the texture's top left like its painted bevels.\n"
 "        vec3 N, nb;\n"
-"        bool faced = uSunOn > 0.5 && reliefNormal(g, wx, wy, dx, dy, N, nb);\n"
+"        bool geo = reliefNormal(g, wx, wy, dx, dy, N, nb);\n"
+"        bool faced = uSunOn > 0.5 && geo;\n"
 "        shade = clamp(faced ? sunShade(N, nb, lmax) : uSunOn > 0.5 ? 1.0 : 1.0 + uReliefStrength * 0.7071 * (g.x + g.y),\n"
 "            0.5, 1.5);\n"
 "        lit *= shade;\n"
 "        int li = int(layer);\n"
 "        float code = li < 254 ? uMat[li >> 2][li & 3] : 0.0;\n"
-"        if (faced && code > 0.5 && uShine > 0.0) { glint = shine(code, base.rgb, light.rgb, lmax, N, nb); lit += glint; }\n"
+"        if (faced && code > 0.5 && uShine > 0.0) glint = shine(code, base.rgb, light.rgb, lmax, N, nb);\n"
+// Lamps: the lightmap holds no light direction, but it brightens towards its lamp. Its brightness one texel either
+// side, along the lightmap's u and v, gives the relative change per texel, turned into a direction along the wall;
+// the lamp's light leans from the wall's normal that way. Where the lightmap is even there is no direction (no
+// highlight), and where the map's sun reaches, the sun's highlight is used instead. Where the lightmap peaks (falls off
+// both ways) the slope is zero too, but there the lamp is straight in front: the light is along the normal.
+"        if (geo && code > 0.5 && uShine > 0.0 && uLamps > 0.5) {\n"
+"            vec2 lt = 1.0 / vec2(textureSize(uLight, 0));\n"
+"            const vec3 Y = vec3(0.299, 0.587, 0.114);\n"
+"            float l0 = max(dot(textureLod(uLight, vLightUv, 0.0).rgb, Y), 0.01);\n"
+"            float up = dot(textureLod(uLight, vLightUv + vec2(lt.x, 0.0), 0.0).rgb, Y);\n"
+"            float um = dot(textureLod(uLight, vLightUv - vec2(lt.x, 0.0), 0.0).rgb, Y);\n"
+"            float vp = dot(textureLod(uLight, vLightUv + vec2(0.0, lt.y), 0.0).rgb, Y);\n"
+"            float vm = dot(textureLod(uLight, vLightUv - vec2(0.0, lt.y), 0.0).rgb, Y);\n"
+"            vec2 s = vec2(up - um, vp - vm) / (2.0 * l0);\n"
+"            float peak = max(2.0 - (up + um + vp + vm) / (2.0 * l0), 0.0);\n"
+"            vec3 c0 = cross(wx, wy);\n"
+"            float n0 = max(dot(c0, c0), 1e-24);\n"
+"            vec3 au = (lx.x * cross(wy, c0) + ly.x * cross(c0, wx)) / n0;\n"
+"            vec3 av = (lx.y * cross(wy, c0) + ly.y * cross(c0, wx)) / n0;\n"
+"            vec3 along = s.x * au * inversesqrt(max(dot(au, au), 1e-24)) + s.y * av * inversesqrt(max(dot(av, av), 1e-24));\n"
+"            float sure = smoothstep(0.02, 0.1, length(s) + peak) * (1.0 - uSunReal * sunReach(N, lmax));\n"
+"            vec3 Ld = normalize(N + 6.0 * along);\n"
+"            glint += sure * highlight(code, base.rgb, nb, Ld) * light.rgb * uShine;\n"
+"            glint = min(glint, vec3(1.0));\n"
+"        }\n"
+"        lit += glint;\n"
 "        // Halo: the light's colour (its blurred texture, at full brightness) spills onto the texels around it,\n"
 "        // not onto the light itself, which is already at full brightness and would clip to white.\n"
 "        vec3 hue = textureLod(uBase, vBaseUv, 3.0).rgb * tint;\n"
@@ -2442,9 +2478,11 @@ static bool gBldNormals = true;    // TangerineTrees::SetBuildingNormals: relief
 static GLint gLocStructSunEye = -1, gLocStructUpEye = -1, gLocStructSunOn = -1;
 static float gBldShine = 0.2f;     // TangerineTrees::SetBuildingShine: highlights and sky reflection from materials.csv
                                    // (0.2: the user's choice in game; 1 was a bit too strong)
+static bool gBldLamps = true;      // TangerineTrees::SetBuildingLamps: indoor highlights from the lightmap's slope
 static float gMatCode[256];        // per relief layer: metal * 16 + roughness (0 = no material)
 static unsigned gMatVersion = 1, gMatUploaded = 0; // gMatCode is in the structure program when they match
-static GLint gLocStructMat = -1, gLocStructSunReal = -1, gLocStructShine = -1, gLocStructBloomOut = -1;
+static GLint gLocStructMat = -1, gLocStructSunReal = -1, gLocStructShine = -1, gLocStructBloomOut = -1,
+	gLocStructLamps = -1;
 // Camera rotation (world to eye, GL column-major 3x3), read where the terrain is drawn: there the modelview is the
 // camera's own matrix, while a building's draw adds the building's rotation. Older than 250 ms, it is not used.
 static float gViewRot[9];
@@ -2925,6 +2963,7 @@ static bool ensureGLReady() {
 		gLocStructSunReal = glfn.glGetUniformLocation(gStructProg, "uSunReal");
 		gLocStructShine = glfn.glGetUniformLocation(gStructProg, "uShine");
 		gLocStructBloomOut = glfn.glGetUniformLocation(gStructProg, "uBloomOut");
+		gLocStructLamps = glfn.glGetUniformLocation(gStructProg, "uLamps");
 		gMatUploaded = 0; // a new program holds no materials yet
 		gLocStructAtSeed = glfn.glGetUniformLocation(gStructProg, "uAtSeed");
 		gLocStructAtCount = glfn.glGetUniformLocation(gStructProg, "uAtCount");
@@ -5056,6 +5095,7 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	gStructMarkable = relief && gBloom > 0.0f;
 	gStructBloomOut = gStructMarkable && bloomMarkAllowed();
 	glfn.glUniform1f(gLocStructBloomOut, gStructBloomOut ? 1.0f : 0.0f);
+	glfn.glUniform1f(gLocStructLamps, gBldLamps ? 1.0f : 0.0f);
 	if (gMatUploaded != gMatVersion) {
 		glfn.glUniform4fv(gLocStructMat, 64, gMatCode);
 		gMatUploaded = gMatVersion;
@@ -6582,6 +6622,13 @@ static const char* __cdecl cmdSetBuildingShine(void*, int, int argc, const char*
 	return "True";
 }
 
+static const char* __cdecl cmdSetBuildingLamps(void*, int, int argc, const char** argv) {
+	if (argc < 2 || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return "False";
+	gBldLamps = argv[1][0] == '1';
+	print("TangerineTrees: building lamp highlights %s", gBldLamps ? "on" : "off");
+	return "True";
+}
+
 static const char* __cdecl cmdSetBuildingNormals(void*, int, int argc, const char** argv) {
 	if (argc < 2 || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return "False";
 	gBldNormals = argv[1][0] == '1';
@@ -7256,6 +7303,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetBuildingDebug", cmdSetBuildingDebug, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingNormals", cmdSetBuildingNormals, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingShine", cmdSetBuildingShine, 0);
+	addCommand(console, 0, "TangerineTrees::SetBuildingLamps", cmdSetBuildingLamps, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingDetail", cmdSetBuildingDetail, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
