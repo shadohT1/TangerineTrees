@@ -1,6 +1,6 @@
 name,strength
 light,0.3
-light_metal,0.3
-light_dark,0.3
 light2,0.5
 light4,0.6
+light_dark,0.3
+light_metal,0.3
