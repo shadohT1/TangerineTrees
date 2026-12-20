@@ -1,6 +1,6 @@
 // TerrainPicker: in-game menu for TangerineTrees. Needs a config with Core\Hud.cs (LastHope).
 //
-//   alt t           open or close (closing saves your settings)
+//   alt t           open or close (closing saves your settings); a key set in Options > binds replaces it
 //   up, down        choose a line; past a tab's last line the next tab opens
 //   left, right     change it; the terrain behind the menu changes as you go
 //   0-9 . -, Enter  type a value for the selected line and set it; Backspace takes a character back
@@ -549,8 +549,16 @@ function TerrainPicker::DrawRow(%i) {
 	}
 	else if (%kind == "open")
 		Control::setValue("TerrainPickerBox" @ %i @ "T", %font @ TerrainPicker::Text(%i));
-	else
+	else {
 		Control::setValue("TerrainPickerV" @ %i, %font @ TerrainPicker::Text(%i));
+		if (%kind == "slider" && $TerrainPicker::Window) {
+			// the slider's mark: white on the selected line, the frame's green on the others
+			%m = Control::getId("TerrainPickerM" @ %i);
+			%m.fillColor = "0.172549 0.6 0.070588";
+			if (%i == $TerrainPicker::Line)
+				%m.fillColor = "1 1 1";
+		}
+	}
 }
 
 // The bottom line: the keys when the window opens or a tab is clicked, then what the selected line does,
@@ -562,7 +570,7 @@ function TerrainPicker::DrawHint() {
 	if ($TerrainPicker::Slot[$TerrainPicker::Line])
 		%text = "<f1>" @ $TerrainPicker::FxHelp[$TerrainPicker::FxSection];
 	if ($TerrainPicker::Fresh)
-		%text = "<f0>arrows or the mouse     type a number and Enter     alt t closes and saves";
+		%text = "<f0>arrows or the mouse     type a number and Enter     " @ TerrainPicker::CloseKey() @ " closes and saves";
 	if (String::len($TerrainPicker::Entry) > 0)
 		%text = "<f2>" @ $TerrainPicker::Entry @ "_     <f0>Enter sets it";
 	Control::setValue("TerrainPickerHint", %text);
@@ -628,8 +636,13 @@ function TerrainPicker::MakeWindow() {
 			%s.consoleCommand = "TerrainPicker::Slide(" @ %i @ ");";
 			// Inactive: the game lets the arrow keys move keyboard focus between the active controls on screen,
 			// like Tab, and a control with the focus takes every key, so no key map, the menu's included, sees one.
+			// An inactive slider still clicks and drags but draws no knob, so a mark under the track shows the value
+			// (under it, not on it: a control made later takes the clicks on the part it covers).
 			%s.active = "False";
 			FGSlider::setDiscretePositions("TerrainPickerS" @ %i, 0);
+			%m = newObject("TerrainPickerM" @ %i, FearGui::FGControl, 236, %y + 19, 8, 4);
+			HudKit::addChild("TerrainPickerWin", "TerrainPickerM" @ %i);
+			%m.opaque = "True";
 			Obj::named("TerrainPickerV" @ %i, "HudLabel", %p, 526, %y, %w - 546, 18);
 		}
 	}
@@ -653,7 +666,7 @@ function TerrainPicker::RowControls(%i) {
 		return "TerrainPickerL" @ %i @ " TerrainPickerV" @ %i @ " TerrainPickerPrev" @ %i @ " TerrainPickerPrev" @ %i @ "T TerrainPickerNext" @ %i @ " TerrainPickerNext" @ %i @ "T";
 	if (%kind == "toggle" || %kind == "open")
 		return "TerrainPickerL" @ %i @ " TerrainPickerBox" @ %i @ " TerrainPickerBox" @ %i @ "T";
-	return "TerrainPickerL" @ %i @ " TerrainPickerSB" @ %i @ " TerrainPickerS" @ %i @ " TerrainPickerV" @ %i;
+	return "TerrainPickerL" @ %i @ " TerrainPickerSB" @ %i @ " TerrainPickerS" @ %i @ " TerrainPickerM" @ %i @ " TerrainPickerV" @ %i;
 }
 
 function TerrainPicker::ClickTab(%t) {
@@ -698,6 +711,18 @@ function TerrainPicker::PlaceSlider(%i) {
 		return;
 	%v = TerrainPicker::Value(%i);
 	Control::setValue("TerrainPickerS" @ %i, (%v - $TerrainPicker::Min[%i]) / ($TerrainPicker::Max[%i] - $TerrainPicker::Min[%i]));
+	TerrainPicker::PlaceMark(%i);
+}
+// The mark under slider %i at its value: where the stock knob's centre sits, 240 to 476 px along the 300 px slider.
+function TerrainPicker::PlaceMark(%i) {
+	if (!$TerrainPicker::Window || $TerrainPicker::Kind[%i] != "slider")
+		return;
+	%f = (TerrainPicker::Value(%i) - $TerrainPicker::Min[%i]) / ($TerrainPicker::Max[%i] - $TerrainPicker::Min[%i]);
+	if (%f < 0)
+		%f = 0;
+	if (%f > 1)
+		%f = 1;
+	Control::setPosition("TerrainPickerM" @ %i, floor(236 + %f * 236), 76 + TerrainPicker::RowInTab(%i) * 32 + 19);
 }
 
 function TerrainPicker::PlaceSliders() {
@@ -716,6 +741,7 @@ function TerrainPicker::Slide(%i) {
 		TerrainPicker::Set(%i, %v);
 	else
 		TerrainPicker::Draw();
+	TerrainPicker::PlaceMark(%i);
 }
 
 // ---- keys ----
@@ -737,7 +763,7 @@ function TerrainPicker::Bind(%mod, %key, %cmd) {
 // The menu's map, made again each time it opens (newActionMap empties it first), then pushed on top of the others.
 function TerrainPicker::PushKeys() {
 	newActionMap("terrainpicker.sae");
-	TerrainPicker::Bind($TerrainPicker::KeyMod, $TerrainPicker::Key, "TerrainPicker::Toggle();");
+	// No open key here: the player's own (Options) or the default key falls through to the maps below and closes it.
 	TerrainPicker::Bind("", "up", "TerrainPicker::Move(-1);");
 	TerrainPicker::Bind("", "down", "TerrainPicker::Move(1);");
 	TerrainPicker::Bind("", "left", "TerrainPicker::Change(-1);");
@@ -756,11 +782,34 @@ function TerrainPicker::PushKeys() {
 	pushActionMap("terrainpicker.sae");
 }
 
-// The open key while the menu is closed: its own map, made again and pushed on top whenever a game is joined.
+// The default key (alt t), for players who have not set one in Options: its own map, made again and pushed on top
+// whenever a game is joined. The Options bind runs TerrainPicker::Toggle and the default key TerrainPicker::DefaultKey,
+// so the first press of an Options key shows the player has their own, and the default key is retired for good.
 function TerrainPicker::PushToggle() {
+	if ($pref::TerrainPicker::OwnKey || $TerrainPicker::TogglePushed)
+		return;
 	newActionMap("terrainpickerToggle.sae");
-	TerrainPicker::Bind($TerrainPicker::KeyMod, $TerrainPicker::Key, "TerrainPicker::Toggle();");
+	TerrainPicker::Bind($TerrainPicker::KeyMod, $TerrainPicker::Key, "TerrainPicker::DefaultKey();");
 	pushActionMap("terrainpickerToggle.sae");
+	$TerrainPicker::TogglePushed = true;
+}
+
+function TerrainPicker::PopToggle() {
+	if ($TerrainPicker::TogglePushed)
+		popActionMap("terrainpickerToggle.sae");
+	$TerrainPicker::TogglePushed = false;
+}
+
+function TerrainPicker::DefaultKey() {
+	if (!$pref::TerrainPicker::OwnKey)
+		TerrainPicker::OpenOrClose();
+}
+
+// What the hint says closes the menu.
+function TerrainPicker::CloseKey() {
+	if ($pref::TerrainPicker::OwnKey)
+		return "your menu key";
+	return $TerrainPicker::KeyMod @ " " @ $TerrainPicker::Key;
 }
 
 // ---- opening and closing ----
@@ -827,7 +876,14 @@ function TerrainPicker::Close() {
 	TangerineTrees::Save();
 }
 
+// The Options bind ("Terrain menu").
 function TerrainPicker::Toggle() {
+	$pref::TerrainPicker::OwnKey = true;
+	TerrainPicker::PopToggle();
+	TerrainPicker::OpenOrClose();
+}
+
+function TerrainPicker::OpenOrClose() {
 	if ($TerrainPicker::KeysPushed)
 		TerrainPicker::Close();
 	else
@@ -850,7 +906,7 @@ function TerrainPicker::onConnected() {
 
 function TerrainPicker::onLeaveServer() {
 	TerrainPicker::Close();
-	popActionMap("terrainpickerToggle.sae");
+	TerrainPicker::PopToggle();
 }
 
 function TerrainPicker::Wake() {}
