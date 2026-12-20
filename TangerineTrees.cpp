@@ -4865,6 +4865,10 @@ static const float kTerrainDropDefault = 0.15f;
 static float gTerrainDrop = kTerrainDropDefault;
 static const float kTerrainDropUnits = 8.0f;
 static float gTerrainUnitsNow = 0.0f; // depth steps the engine's terrain was pushed back this frame
+static bool gEngineTerrainGate = false;    // the engine's terrain draw can be skipped on this Tribes.exe
+static bool gEngineTerrainWanted = false;  // TangerineTrees::SetEngineTerrain(1): draw it under the remaster anyway
+static bool gEngineTerrainSkipped = false; // the engine's terrain draw returns at once (setEngineTerrainSkipped)
+static bool gTerrainPassDrew = false;      // the last terrain pass drew (Mode 5 only skips after one that did)
 
 struct TerrainDrop {
 	bool on = false;
@@ -5046,6 +5050,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	gStats.emittedTris = useIndexed ? (int)(gIndices.size() / 3) : (int)(gVerts.size() / 3);
 
 	if (useIndexed ? gIndices.empty() : gVerts.empty()) return;
+	gTerrainPassDrew = true;
 
 	// Save OpenGL state explicitly (hardened against M05/M06/M09/L04 state leaks).
 	GLboolean prevDepthTest = glIsEnabled(GL_DEPTH_TEST);
@@ -5139,11 +5144,13 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 
 	glEnable(GL_DEPTH_TEST);
 	glDepthFunc(GL_LEQUAL);
-	glDepthMask(GL_FALSE);
+	// With the engine's terrain draw skipped this pass writes the terrain's depth, at the engine's own drop and offset, so
+	// buildings meet the ground as before. Otherwise it colours the engine's terrain without changing its depth.
+	glDepthMask(gEngineTerrainSkipped ? GL_TRUE : GL_FALSE);
 	glEnable(GL_POLYGON_OFFSET_FILL);
 	// Constant bias only: a slope factor pulls steep far slopes forward over the near crest's outline. One step in
 	// front of the engine's terrain depth, wherever the terrain drop pushed it.
-	glPolygonOffset(0.0f, gTerrainUnitsNow - 1.0f);
+	glPolygonOffset(0.0f, gTerrainUnitsNow - (gEngineTerrainSkipped ? 0.0f : 1.0f));
 	glDisable(GL_CULL_FACE);
 	glDisable(GL_STENCIL_TEST);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -6827,6 +6834,51 @@ static bool patchTsHudCall() {
 	FlushInstructionCache(GetCurrentProcess(), call, 5);
 	return true;
 }
+
+// The engine's terrain draw: the four calls that end SimTerrain's render (0x00578700), after it has built the square
+// lists the terrain pass reads. Far squares, the mid list's sort, mid squares (which also build the engine's own
+// cached square textures, unused by the pass) and near plus dynamic squares. The export shows no other caller. In
+// Mode 5 the pass draws the same triangles and writes their depth itself, so each one's first byte becomes a return
+// (all four take no stack arguments or are cdecl); the bytes go back whenever the pass will not draw, so Mode 0, the
+// commander map and texture loading get the engine's terrain as before.
+static BYTE* const ENGINE_TERRAIN_DRAW[4] = { (BYTE*)0x005782f0, (BYTE*)0x005785e0, (BYTE*)0x00578350,
+	(BYTE*)0x00577ce0 };
+static BYTE gEngineTerrainFirst[4] = {};
+
+static bool initEngineTerrainGate() {
+	for (int i = 0; i < 4; ++i) {
+		const BYTE* f = ENGINE_TERRAIN_DRAW[i];
+		if (!isReadableMemoryRange(f, 1) || f[0] == 0xc3 || f[0] == 0xcc || f[0] == 0x00) return false;
+		gEngineTerrainFirst[i] = f[0];
+	}
+	return true;
+}
+
+static void setEngineTerrainSkipped(bool skip) {
+	if (!gEngineTerrainGate || skip == gEngineTerrainSkipped) return;
+	for (int i = 0; i < 4; ++i) {
+		BYTE* f = ENGINE_TERRAIN_DRAW[i];
+		DWORD previous, ignored;
+		if (!VirtualProtect(f, 1, PAGE_EXECUTE_READWRITE, &previous)) {
+			// Put back any already changed and stop using the gate.
+			for (int j = 0; j < i; ++j) {
+				BYTE* g = ENGINE_TERRAIN_DRAW[j];
+				if (VirtualProtect(g, 1, PAGE_EXECUTE_READWRITE, &previous)) {
+					g[0] = gEngineTerrainFirst[j];
+					VirtualProtect(g, 1, previous, &ignored);
+					FlushInstructionCache(GetCurrentProcess(), g, 1);
+				}
+			}
+			gEngineTerrainGate = false;
+			gEngineTerrainSkipped = false;
+			return;
+		}
+		f[0] = skip ? 0xc3 : gEngineTerrainFirst[i];
+		VirtualProtect(f, 1, previous, &ignored);
+		FlushInstructionCache(GetCurrentProcess(), f, 1);
+	}
+	gEngineTerrainSkipped = skip;
+}
 #endif
 
 // ---------------------------------------------------------------------------------------
@@ -6916,6 +6968,21 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 		QueryPerformanceCounter(&gViewTick);
 	}
 	TerrainDrop drop(gMode == 5 && rc && self); // until return: the engine's terrain and the terrain pass
+#ifndef TANGERINE_TEST
+	{
+		// Skip the engine's terrain draw when the pass will draw: Mode 5, a perspective view through the usual surface,
+		// and the last pass drew (textures ready, same map). A pass that then does not draw leaves one frame without
+		// terrain (the first of a new map, while its textures load); the next frame draws the engine's again.
+		bool skip = gMode == 5 && !gEngineTerrainWanted && gTerrainPassDrew && rc && self && gGlReady;
+		if (skip) {
+			char* cam = *((char**)rc + 1);
+			char* surf = *(char**)rc;
+			skip = cam && *(int*)(cam + 0x04) == 0 && surf && (*(void***)surf)[0x144 / 4] == SET_DEPTH_MODE;
+		}
+		setEngineTerrainSkipped(skip);
+	}
+#endif
+	gTerrainPassDrew = false;
 	((TerrainRenderFn)gOrigTerrainRender)(self, rc);
 
 	if ((gMode == 0 && !gDumpRequested) || !rc || !self) return;
@@ -7424,6 +7491,16 @@ static const char* __cdecl cmdSetTerrainDrop(void*, int, int argc, const char** 
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 0.5f) return "False";
 	gTerrainDrop = v;
 	print("TangerineTrees: terrain drop = %s cm", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+// TangerineTrees::SetEngineTerrain(1|0): also draw the engine's terrain under the remaster (1, as before) or not (0, the
+// default). Not saved; for comparing and as a way back if something looks wrong. Applies from the next frame.
+static const char* __cdecl cmdSetEngineTerrain(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
+	gEngineTerrainWanted = v != 0;
+	print("TangerineTrees: engine terrain under the remaster = %s", gEngineTerrainWanted ? "on" : "off");
 	return "True";
 }
 
@@ -8325,10 +8402,11 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gImageCache.size(), (double)gImageCacheBytes / (1024.0 * 1024.0));
 	print("%s", line);
 	snprintf(line, sizeof(line),
-		"  Frame: sqSize=%dm verts=%d tris=%d (L0=%d L0dyn=%d Mid=%d Far=%d) | fogRange=%.0f..%.0fm | pass=%.3fms",
+		"  Frame: sqSize=%dm verts=%d tris=%d (L0=%d L0dyn=%d Mid=%d Far=%d) | fogRange=%.0f..%.0fm | pass=%.3fms | engine terrain draw %s",
 		gStats.squareSize, gStats.trsVertCount, gStats.emittedTris,
 		gStats.level0Squares, gStats.level0DynSquares, gStats.midSquares, gStats.farSquares,
-		gLastTrsHazeDist, gLastTrsVisDist, gStats.lastRenderMs);
+		gLastTrsHazeDist, gLastTrsVisDist, gStats.lastRenderMs,
+		gEngineTerrainSkipped ? "skipped" : gEngineTerrainGate ? "on" : "on (unavailable)");
 	print("%s", line);
 	int decoded = 0;
 	size_t decodedMb = 0;
@@ -8405,6 +8483,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetFxaa", cmdSetFxaa, 0);
 	addCommand(console, 0, "TangerineTrees::SetAntiTile", cmdSetAntiTile, 0);
 	addCommand(console, 0, "TangerineTrees::SetTerrainDrop", cmdSetTerrainDrop, 0);
+	addCommand(console, 0, "TangerineTrees::SetEngineTerrain", cmdSetEngineTerrain, 0);
 	addCommand(console, 0, "TangerineTrees::SetSharpen", cmdSetSharpen, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloom", cmdSetBloom, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloomDebug", cmdSetBloomDebug, 0);
@@ -8527,7 +8606,11 @@ static void setup() {
 	}
 	gBldDetailPatched = patchDetailCall();
 	if (!gBldDetailPatched) print("TangerineTrees: building detail range unavailable on this Tribes.exe.");
-	if (!patchTsHudCall()) print("TangerineTrees: FXAA unavailable on this Tribes.exe.");
+	const bool tsHudPatched = patchTsHudCall();
+	if (!tsHudPatched) print("TangerineTrees: FXAA unavailable on this Tribes.exe.");
+	// Only on the Tribes.exe the other patches recognised.
+	gEngineTerrainGate = gBldDetailPatched && tsHudPatched && initEngineTerrainGate();
+	if (!gEngineTerrainGate) print("TangerineTrees: the engine's terrain is drawn under the remaster on this Tribes.exe.");
 	// Building remaster: the texture cache's flush (generation counter, name count) and bind (Surface+0x2e4).
 	static const BYTE flushFn[13] = { 0x83, 0x05, 0x54, 0x73, 0x6c, 0x00, 0x01, 0x56, 0x8b, 0xf1, 0x8b, 0x46, 0x08 };
 	static const BYTE bindFn[13] = { 0x53, 0x55, 0x8b, 0x6c, 0x24, 0x0c, 0x56, 0x8b, 0xb5, 0xe4, 0x02, 0x00, 0x00 };
