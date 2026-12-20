@@ -349,10 +349,13 @@ function TerrainPicker::Change(%by) {
 
 // Opens section %s of the effect screen (wrapping round) at its first page.
 function TerrainPicker::ShowSection(%s) {
+	if (!$TerrainPicker::FxSections)
+		TerrainPicker::CountItems();
 	if (%s < 0)
 		%s = $TerrainPicker::FxSections - 1;
 	if (%s >= $TerrainPicker::FxSections)
 		%s = 0;
+	$TerrainPicker::FxChosen = true;
 	$TerrainPicker::FxSection = %s;
 	$TerrainPicker::FxPage = 0;
 	TerrainPicker::ShowTab($TerrainPicker::FxTab);
