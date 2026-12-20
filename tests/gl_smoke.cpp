@@ -1760,6 +1760,59 @@ static void testOpenGL() {
 				gBldSwaps.empty() && wb == 4 && unitsKept() && glGetError() == GL_NO_ERROR,
 				"Lights: each blink frame is found unswapped with its own bloom strength; the off frame and another "
 				"colour get none");
+			{ // SetBloomItem: a light, a texture's glow and an effect change at once; a save merges into bloom.csv
+				gBldMasters.resize(1);
+				gBldMasters[0].name = "dsply_x";
+				gBldMasters[0].glow = true;
+				const char* setLight[3] = { "", "blink1", "0.5" };
+				const char* setTex[3] = { "", "DSPLY_X", "0.25" };
+				const char* setFx[3] = { "", "plasmabolt", "0.4" };
+				const char* badK[3] = { "", "plasmabolt", "2" };
+				const bool set = strcmp(cmdSetBloomItem(0, 0, 3, setLight), "True") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, setTex), "True") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, setFx), "True") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, badK), "False") == 0;
+				const float kl = lightBloom(tex[0]);
+				const char* get[2] = { "", "plasmabolt" };
+				const char* first[2] = { "", "0" };
+				const char* past[2] = { "", "999" };
+				const bool listed = strcmp(cmdBloomItem(0, 0, 2, first), "beam effect") == 0 &&
+					strcmp(cmdBloomItem(0, 0, 2, past), "") == 0;
+				std::vector<std::pair<std::string, const char*>> items;
+				bloomItems(items);
+				bool hasLight = false, hasTex = false;
+				for (const auto& it : items) {
+					hasLight |= it.first == "blink4" && strcmp(it.second, "light") == 0;
+					hasTex |= it.first == "dsply_x" && strcmp(it.second, "texture") == 0;
+				}
+				// save: an existing row kept, an edited row replaced, new rows added, sorted, the header first
+				char tmpDir[MAX_PATH];
+				GetTempPathA(MAX_PATH, tmpDir);
+				gBldDir = std::string(tmpDir) + "tt_bloom_items";
+				CreateDirectoryA(gBldDir.c_str(), NULL);
+				const std::string csv = gBldDir + "\\bloom.csv";
+				if (FILE* fp = fopen(csv.c_str(), "w")) { fputs("name,strength\nlight,0.3\nplasmabolt,0.9\n", fp); fclose(fp); }
+				std::string path;
+				const bool saved = saveBloomCsv(path) && path == csv && gBloomEdits.empty();
+				std::string text;
+				if (FILE* fp = fopen(csv.c_str(), "r")) {
+					char buf[512] = {};
+					text.assign(buf, fread(buf, 1, sizeof(buf) - 1, fp));
+					fclose(fp);
+				}
+				DeleteFileA(csv.c_str());
+				RemoveDirectoryA(gBldDir.c_str());
+				gBldDir.clear();
+				printf("  bloom items: light %.3f (was %.3f), texture dim %d, plasmabolt %s, %d items\n  %s", kl, kb,
+					gBldMasters[0].bloomDim, cmdGetBloomItem(0, 0, 2, get), (int)items.size(), text.c_str());
+				check(set && fabsf(kl - kb * 0.5f) < 0.01f && gBldMasters[0].bloomDim == 75 &&
+					strcmp(cmdGetBloomItem(0, 0, 2, get), "0.4") == 0 && listed && hasLight && hasTex && saved &&
+					text == "name,strength\nblink1,0.5\ndsply_x,0.25\nlight,0.3\nplasmabolt,0.4\n",
+					"Bloom items: SetBloomItem changes a light, a texture and an effect live; the list has all three "
+					"kinds; a save merges the edits into bloom.csv, sorted");
+				gFxBloom.clear();
+				gBldMasters.clear();
+			}
 			gMode = 0;
 			tickBuildings();
 			const bool cleared = lightBloom(tex[0]) == 0.0f;

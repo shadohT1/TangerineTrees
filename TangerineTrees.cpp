@@ -5655,12 +5655,16 @@ struct BldPending { GLuint name; int master; std::vector<uint8_t> live; }; // ma
 static std::vector<BldMaster> gBldMasters;
 static std::vector<BldSwap> gBldSwaps;
 static std::vector<BldLight> gBldLights;
-static std::vector<std::pair<GLuint, float>> gLightTex; // engine textures found to be lights, with their strength
+static std::vector<std::pair<GLuint, int>> gLightTex; // engine textures found to be lights, with their gBldLights index
 static unsigned gLightDraws = 0;                         // light batches marked for bloom, since the last Info
-// The bloom strength of the light texture tex, 0 when it is not one (or Mode 5 is off: the list is emptied).
+// The bloom strength of the light texture tex, 0 when it is not one (or Mode 5 is off: the list is emptied). Its
+// bloom.csv strength is read here, not at the scan, so SetBloomItem changes it live.
 static float lightBloom(GLuint tex) {
 	for (const auto& l : gLightTex) // ponytail: linear scan (a few dozen at most); a map if it shows in a profile
-		if (l.first == tex) return l.second;
+		if (l.first == tex && l.second < (int)gBldLights.size()) {
+			const BldLight& b = gBldLights[l.second];
+			return b.bright * fxBloomStrength(b.name.c_str(), b.name.size());
+		}
 	return 0.0f;
 }
 // The light whose stock frame the w x h readback is (each channel within 8; colour ignored where both are clear).
@@ -5680,6 +5684,72 @@ static int matchLight(const uint8_t* live, int w, int h) {
 static BldLoad* gBldLoad = NULL;
 static bool gBldLoaded = false;
 static std::string gBldDir;
+
+// Per-item bloom strengths, changed live (TangerineTrees::SetBloomItem, the menu's effect page) and saved back to
+// bloom.csv. gFxBloom holds every row and is replaced when the building list loads, so edits are also kept apart, to
+// be laid over it again then and merged into the file on save.
+typedef std::vector<std::pair<std::string, float>> BloomRows;
+static BloomRows gBloomEdits;
+static const char* const FX_NAMES[] = { "beam", "lightning", "repair", "trail", "tracer" }; // FX_HOOKS[].name
+static void readBloomCsv(const std::string& path, BloomRows& rows) { // name,strength; the header line fails the scan
+	FILE* fp = fopen(path.c_str(), "r");
+	if (!fp) return;
+	char line[256], name[96];
+	float k = 1.0f;
+	while (fgets(line, sizeof(line), fp))
+		if (sscanf(line, "%95[^,],%f", name, &k) == 2 && isfinite(k))
+			rows.emplace_back(name, (std::max)(0.0f, (std::min)(1.0f, k)));
+	fclose(fp);
+}
+static void setBloomRow(BloomRows& rows, const std::string& name, float k) {
+	for (auto& r : rows)
+		if (_stricmp(r.first.c_str(), name.c_str()) == 0) { r.second = k; return; }
+	rows.emplace_back(name, k);
+}
+// Effects and lights read gFxBloom as they draw; a texture's strength is uploaded with its material on the next tick.
+static void applyBloomItem(const std::string& name, float k) {
+	setBloomRow(gFxBloom, name, k);
+	for (BldMaster& m : gBldMasters)
+		if (_stricmp(m.name.c_str(), name.c_str()) == 0) m.bloomDim = (uint8_t)lroundf((1.0f - k) * 100.0f);
+}
+// What the menu lists: the effects (beams first, then the models), then by name the object lights, the textures with
+// a glow mask and any other bloom.csv row. kind: effect, light or texture.
+static void bloomItems(std::vector<std::pair<std::string, const char*>>& items) {
+	for (const char* n : FX_NAMES) items.emplace_back(n, "effect");
+	for (const char* n : GLOW_SHAPES) items.emplace_back(n, "effect");
+	const size_t effects = items.size();
+	auto add = [&](const std::string& n, const char* kind) {
+		for (const auto& it : items)
+			if (_stricmp(it.first.c_str(), n.c_str()) == 0) return;
+		items.emplace_back(n, kind);
+	};
+	for (const BldLight& l : gBldLights) add(l.name, "light");
+	for (const BldMaster& m : gBldMasters)
+		if (m.glow) add(m.name, "texture");
+	for (const auto& r : gFxBloom) add(r.first, "texture");
+	for (const auto& r : gBloomEdits) add(r.first, "texture");
+	std::sort(items.begin() + effects, items.end(), [](const std::pair<std::string, const char*>& a,
+		const std::pair<std::string, const char*>& b) { return strcmp(a.first.c_str(), b.first.c_str()) < 0; });
+}
+// Writes the edits into bloom.csv: the file as it is now, edited rows replaced or added, sorted by name as the
+// Skinner writes it, through a temporary file so a failed write leaves the old one.
+static bool saveBloomCsv(std::string& path) {
+	path = (gBldDir.empty() ? getPluginSubdir("TangerineTrees\\buildings") : gBldDir) + "\\bloom.csv";
+	BloomRows rows;
+	readBloomCsv(path, rows);
+	for (const auto& e : gBloomEdits) setBloomRow(rows, e.first, e.second);
+	std::sort(rows.begin(), rows.end(), [](const BloomRows::value_type& a, const BloomRows::value_type& b) {
+		return strcmp(a.first.c_str(), b.first.c_str()) < 0; });
+	const std::string tmp = path + ".tmp";
+	FILE* fp = fopen(tmp.c_str(), "w");
+	if (!fp) return false;
+	bool ok = fprintf(fp, "name,strength\n") > 0;
+	for (const auto& r : rows) ok = ok && fprintf(fp, "%s,%g\n", r.first.c_str(), r.second) > 0;
+	ok = fclose(fp) == 0 && ok && MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+	if (!ok) DeleteFileA(tmp.c_str());
+	else gBloomEdits.clear();
+	return ok;
+}
 static BldDecode* gBldDecode = NULL;          // at most one decode in flight
 static std::vector<int> gBldQueue;            // masters waiting for the next decode
 static std::vector<BldPending> gBldPending;
@@ -5951,18 +6021,7 @@ static void loadBuildingMasters(BldLoad* job) {
 		fclose(fp);
 	}
 	// bloom.csv: name,strength (0..1), how strongly a texture's glow mask blooms; unlisted textures bloom fully.
-	std::map<std::string, uint8_t> bloomDims;
-	if (FILE* fp = fopen((job->dir + "\\bloom.csv").c_str(), "r")) {
-		char line[256], name[96];
-		float k = 1.0f;
-		while (fgets(line, sizeof(line), fp))
-			if (sscanf(line, "%95[^,],%f", name, &k) == 2 && isfinite(k)) {
-				k = (std::max)(0.0f, (std::min)(1.0f, k));
-				bloomDims[name] = (uint8_t)lroundf((1.0f - k) * 100.0f);
-				job->fxBloom.emplace_back(name, k);
-			}
-		fclose(fp);
-	}
+	readBloomCsv(job->dir + "\\bloom.csv", job->fxBloom);
 	WIN32_FIND_DATAA fd;
 	HANDLE f = FindFirstFileA((job->dir + "\\*.ref.png").c_str(), &fd);
 	if (f != INVALID_HANDLE_VALUE) {
@@ -5983,8 +6042,8 @@ static void loadBuildingMasters(BldLoad* job) {
 				if (at != antiTile.end()) { m.antiTile = true; std::copy(at->second.begin(), at->second.end(), m.at); }
 				auto mat = materials.find(name);
 				if (mat != materials.end()) m.mat = mat->second;
-				auto dim = bloomDims.find(name);
-				if (dim != bloomDims.end()) m.bloomDim = dim->second;
+				for (const auto& r : job->fxBloom) // any case, as effects and SetBloomItem match
+					if (_stricmp(r.first.c_str(), name.c_str()) == 0) m.bloomDim = (uint8_t)lroundf((1.0f - r.second) * 100.0f);
 				job->out.push_back(std::move(m));
 				InterlockedIncrement(&job->decoded);
 			}
@@ -6219,6 +6278,7 @@ static void tickBuildings() {
 		gBldMasters = std::move(gBldLoad->out);
 		gBldLights = std::move(gBldLoad->lights);
 		gFxBloom = std::move(gBldLoad->fxBloom);
+		for (const auto& e : gBloomEdits) applyBloomItem(e.first, e.second); // set before the list was read
 		const DWORD ms = GetTickCount() - gBldLoad->started;
 		const bool outOfMemory = gBldLoad->outOfMemory;
 		delete gBldLoad;
@@ -6307,11 +6367,8 @@ static void tickBuildings() {
 		++readbacks;
 		if (glGetError() != GL_NO_ERROR) continue;
 		const int light = matchLight(live.data(), w, h);
-		if (light >= 0) { // it blooms by the stock frame's brightness, and is still swapped if it has a master
-			const BldLight& l = gBldLights[light];
-			const float k = l.bright * fxBloomStrength(l.name.c_str(), l.name.size());
-			if (k > 0.0f) gLightTex.emplace_back(name, k);
-		}
+		// it blooms by the stock frame's brightness, and is still swapped if it has a master
+		if (light >= 0 && gBldLights[light].bright > 0.0f) gLightTex.emplace_back(name, light);
 		bool opaque = true;
 		for (size_t i = 3; i < live.size() && opaque; i += 4) opaque = live[i] == 255;
 		// a see-through texture is an effect frame: only clear masters are compared with it, and the other way round
@@ -7042,6 +7099,64 @@ static const char* __cdecl cmdSetBloom(void*, int, int argc, const char** argv) 
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 4.0f) return "False";
 	gBloom = v;
 	print("TangerineTrees: bloom = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+// Per-item bloom (bloom.csv): BloomItem(i) gives the i-th item as "name kind" ("" past the end), for the menu.
+static const char* __cdecl cmdBloomItem(void*, int, int argc, const char** argv) {
+	static std::string result;
+	std::vector<std::pair<std::string, const char*>> items;
+	bloomItems(items);
+	const int i = argc > 1 && argv[1] ? atoi(argv[1]) : -1;
+	if (i < 0 || i >= (int)items.size()) return "";
+	result = items[i].first + " " + items[i].second;
+	return result.c_str();
+}
+static const char* __cdecl cmdListBloomItems(void*, int, int, const char**) {
+	std::vector<std::pair<std::string, const char*>> items;
+	bloomItems(items);
+	for (const auto& it : items) {
+		char line[160];
+		snprintf(line, sizeof(line), "  %-20s %-8s %3ld%%", it.first.c_str(), it.second,
+			lroundf(fxBloomStrength(it.first.c_str(), it.first.size()) * 100.0f));
+		print("%s", line);
+	}
+	print("TangerineTrees: %s bloom items; SetBloomItem(name, 0..1) changes one, SaveBloomItems() writes bloom.csv",
+		std::to_string(items.size()).c_str());
+	return "True";
+}
+static const char* __cdecl cmdGetBloomItem(void*, int, int argc, const char** argv) {
+	static char result[16];
+	const char* name = argc > 1 && argv[1] ? argv[1] : "";
+	snprintf(result, sizeof(result), "%g", fxBloomStrength(name, strlen(name)));
+	return result;
+}
+static const char* __cdecl cmdSetBloomItem(void*, int, int argc, const char** argv) {
+	float k = 0.0f;
+	if (argc < 3 || !argv[1] || !argv[1][0] || strlen(argv[1]) > 95 || strchr(argv[1], ',') ||
+		!parseFiniteFloat(argv[2], k) || k < 0.0f || k > 1.0f) {
+		print("TangerineTrees::SetBloomItem(name, strength 0..1); ListBloomItems() lists the names");
+		return "False";
+	}
+	k = roundf(k * 100.0f) / 100.0f;
+	std::string name = argv[1]; // spelt as the list has it
+	std::vector<std::pair<std::string, const char*>> items;
+	bloomItems(items);
+	for (const auto& it : items)
+		if (_stricmp(it.first.c_str(), name.c_str()) == 0) name = it.first;
+	applyBloomItem(name, k);
+	setBloomRow(gBloomEdits, name, k);
+	print("TangerineTrees: %s blooms at %s%%", name.c_str(), std::to_string(lroundf(k * 100.0f)).c_str());
+	return "True";
+}
+static const char* __cdecl cmdSaveBloomItems(void*, int, int, const char**) {
+	if (gBloomEdits.empty()) return "True"; // nothing changed: the file is left as it is
+	std::string path;
+	if (!saveBloomCsv(path)) {
+		print("TangerineTrees: failed to save %s", path.c_str());
+		return "False";
+	}
+	print("TangerineTrees: saved %s", path.c_str());
 	return "True";
 }
 
@@ -8154,6 +8269,11 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetSharpen", cmdSetSharpen, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloom", cmdSetBloom, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloomDebug", cmdSetBloomDebug, 0);
+	addCommand(console, 0, "TangerineTrees::BloomItem", cmdBloomItem, 0);
+	addCommand(console, 0, "TangerineTrees::ListBloomItems", cmdListBloomItems, 0);
+	addCommand(console, 0, "TangerineTrees::GetBloomItem", cmdGetBloomItem, 0);
+	addCommand(console, 0, "TangerineTrees::SetBloomItem", cmdSetBloomItem, 0);
+	addCommand(console, 0, "TangerineTrees::SaveBloomItems", cmdSaveBloomItems, 0);
 	addCommand(console, 0, "TangerineTrees::SetAo", cmdSetAo, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoRadius", cmdSetAoRadius, 0);
 	addCommand(console, 0, "TangerineTrees::SetSunShadow", cmdSetSunShadow, 0);
