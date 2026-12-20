@@ -25,7 +25,7 @@ With the zip's `config\libs\` folder copied to your Tribes `config\libs\`, the m
 | Lines | slope facets, fold lines, square grid |
 | Fog | sky colour fog, near mist, haze bank, fog follows sky, old horizon clamp |
 | Buildings | building remaster, relief, shine, lamp highlights, sunlit relief, anti-tiling, detail range |
-| Screen | bloom, building glow, smoothing (FXAA), sharpen, ambient occlusion and its radius, AO, bloom and building debug views |
+| Screen | bloom, building glow, smoothing (FXAA), sharpen, ambient occlusion and its radius, sun shadows, AO, bloom and building debug views |
 | Colour | tone curve, colour grade (a look from `plugins\TangerineTrees\luts`), grade strength |
 
 Bloom for single textures and effects is set in `buildings\bloom.csv` (see `SetBloom` below). Only one of this menu and the MarmaladeSkies sky menu is open at a time, since both use the arrow keys.
@@ -141,6 +141,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetBloomDebug(0..2);` | Debug view: `1` shows the lights that bloom (white on black), `2` the bloom alone (default `0`) |
 | `TangerineTrees::SetAo(0..2);` | Ambient occlusion (horizon based, from the depth buffer): soft shadow in corners, under ledges and bridges, and where buildings, objects and players meet the ground. It fades out with the haze and leaves the sky alone; smoke, force fields and other see-through effects show the shading of what is behind them. Costs about 0.5 ms a frame at 1920x1080 (default `0` = off) |
 | `TangerineTrees::SetAoRadius(0.25..5);` | How far, in metres, a surface shades what is beside it (default `1.5`) |
+| `TangerineTrees::SetSunShadow(0..1);` | Short sun shadows from what is on screen: up to 5 m from each object, within about 100 m of the camera, on maps whose sun casts shadows. Costs about 0.3 ms a frame at 1920x1080 (default `0` = off) |
 | `TangerineTrees::SetAoDebug(0..2);` | `1` shows the occlusion alone (white is none), `2` the surface facing it rebuilds from depth (default `0`) |
 | `TangerineTrees::SetAoBias(0..0.9);` | The sine of the smallest rise that shades (default `0.5`, 30 degrees, so the terrain mesh's gentle folds between triangles do not show as lines) |
 | `TangerineTrees::SetToneCurve(0..1);` | An S-shaped tone curve on brightness: darker darks and brighter lights, colours kept (default `0` = off; `0.3` is gentle) |
@@ -163,7 +164,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::Bench([frames], [label]);` | Profile wall-clock FPS, P50/P95/P99/max frame time, and terrain pass time over `N` frames (default `240`) |
 | `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |
-| `TangerineTrees::Get(name);` | Return one setting for scripts such as the menu: `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `fxaa`, `sharpen`, `bloom`, `bloomdebug`, `ao`, `aoradius`, `aodebug`, `tonecurve`, `grade`, `gradename`, `gradecount`, `gradestrength`, `antitile`, `terraindrop`, `facets`, `edges`, `polygrid`, `picmip`, `saturation`, `shadowlift`, `skyambient`, `worldhaze`, `skyclamp`, `buildings`, `buildingrelief`, `buildingglow`, `buildingshine`, `buildinglamps`, `buildingnormals`, `buildingdetail` or `buildingdebug` |
+| `TangerineTrees::Get(name);` | Return one setting for scripts such as the menu: `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `fxaa`, `sharpen`, `bloom`, `bloomdebug`, `ao`, `aoradius`, `sunshadow`, `aodebug`, `tonecurve`, `grade`, `gradename`, `gradecount`, `gradestrength`, `antitile`, `terraindrop`, `facets`, `edges`, `polygrid`, `picmip`, `saturation`, `shadowlift`, `skyambient`, `worldhaze`, `skyclamp`, `buildings`, `buildingrelief`, `buildingglow`, `buildingshine`, `buildinglamps`, `buildingnormals`, `buildingdetail` or `buildingdebug` |
 | `TangerineTrees::Info();` | Show GL version, active mode/tunables, array status, triangle/LOD counts, and pass timing |
 
 ## Saving settings (`plugins\TangerineTrees.ini`)

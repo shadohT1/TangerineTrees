@@ -2613,6 +2613,7 @@ static GLint gLocBloomTex = -1, gLocBloomMode = -1, gLocBloomDir = -1, gLocBloom
 	gLocBloomOrigin = -1, gLocBloomAmount = -1;
 static float gAo = 0.0f;               // ambient occlusion strength, 0..2 (0 = off)
 static float gAoRadius = 1.5f;         // how far occlusion reaches, metres
+static float gSunShadow = 0.0f;        // screen-space sun shadows' strength, 0..1 (0 = off); needs the map's own sun
 static float gAoBias = 0.5f;           // TangerineTrees::SetAoBias: sine of the smallest rise that occludes (30 degrees:
                                        // the terrain mesh folds less, so its triangles do not outline themselves)
 static int gAoDebug = 0;               // TangerineTrees::SetAoDebug: 1 the occlusion alone (white: none), 2 the facing
@@ -2620,7 +2621,7 @@ static GLuint gAoProg = 0, gAoFbo = 0;
 static bool gAoFailed = false;
 static GLint gAoW = 0, gAoH = 0;       // TEX_ID_AO_* allocated size (the view's)
 static GLint gLocAoTex = -1, gLocAoMode = -1, gLocAoProj = -1, gLocAoProjOff = -1, gLocAoVp = -1, gLocAoOrigin = -1, gLocAoWin = -1,
-	gLocAoRadius = -1, gLocAoStrength = -1, gLocAoBias = -1, gLocAoFade = -1, gLocAoDir = -1;
+	gLocAoRadius = -1, gLocAoStrength = -1, gLocAoBias = -1, gLocAoSun = -1, gLocAoShadow = -1, gLocAoFade = -1, gLocAoDir = -1;
 static float gAoProj[16] = {};          // the 3D view's projection, taken at the terrain pass
 static GLint gAoVp[4] = {};             // and its viewport (window pixels)
 static bool gAoProjValid = false;       // set by this frame's terrain pass when it is a perspective view
@@ -4340,6 +4341,8 @@ static const char* kAoFS =
 "uniform float uBias;\n"   // sine of the smallest rise that occludes: the terrain mesh's shallow folds do not
 "uniform vec2 uFade;\n"    // occlusion fades out over this distance range (the haze)
 "uniform vec2 uDir;\n"
+"uniform vec3 uSun;\n"     // toward the sun, view space
+"uniform float uShadow;\n" // sun shadows' strength, 0 = none
 "out vec4 fragColor;\n"
 "ivec2 size;\n"
 "float depthAt(ivec2 p) { return texelFetch(uTex, clamp(p, ivec2(0), size - 1), 0).r; }\n"
@@ -4373,7 +4376,7 @@ static const char* kAoFS =
 "        float turn = float(h & 1023u) / 1024.0, jitter = float((h >> 10) & 1023u) / 1024.0;\n"
 "        const int DIRS = 8, STEPS = 4;\n"
 "        float stepPx = rPx / float(STEPS), r2 = uRadius * uRadius, occ = 0.0;\n"
-"        for (int i = 0; i < DIRS; ++i) {\n"
+"        for (int i = 0; i < (uStrength > 0.0 ? DIRS : 0); ++i) {\n"
 "            float a = (float(i) + turn) * 6.2831853 / float(DIRS);\n"
 "            vec2 dir = vec2(cos(a), sin(a));\n"
 "            float horizon = 0.0;\n"
@@ -4389,6 +4392,21 @@ static const char* kAoFS =
 "            occ += horizon;\n"
 "        }\n"
 "        float ao = clamp(1.0 - occ / float(DIRS) * uStrength, 0.0, 1.0);\n"
+"        float nearby = 1.0 - smoothstep(60.0, 120.0, dist);\n" // contact shadows: farther, thin objects shade themselves and the sky's depth is a surface
+"        if (uShadow > 0.0 && nearby > 0.0 && dot(N, uSun) > 0.05) {\n" // a sun-facing surface: march 5 m toward the sun
+"            vec3 Q0 = P + N * (0.02 + dist * 0.002);\n"
+"            for (int s = 1; s <= 16; ++s) {\n"
+"                vec3 Q = Q0 + uSun * ((float(s) - jitter) * (5.0 / 16.0));\n"
+"                if (Q.z > -0.05) break;\n"
+"                vec2 ndc = vec2(uProj.x * Q.x + uProjOff.x * Q.z, uProj.y * Q.y + uProjOff.y * Q.z) / -Q.z;\n"
+"                ivec2 q = ivec2((ndc * 0.5 + 0.5) * uVp.zw + uVp.xy - uWin);\n"
+"                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) break;\n"
+"                float dq = depthAt(q);\n"
+"                if (dq >= 1.0) continue;\n"
+"                float front = -Q.z - uProj.w / (dq * 2.0 - 1.0 + uProj.z);\n" // how far the scene there is in front of the ray
+"                if (front > 0.03 + dist * 0.003 && front < 2.0) { ao *= 1.0 - uShadow * nearby; break; }\n"
+"            }\n"
+"        }\n"
 "        fragColor = vec4(mix(ao, 1.0, smoothstep(uFade.x, uFade.y, dist)), enc, 1.0);\n"
 "    } else if (uMode == 1) {\n"
 "        vec4 c = texelFetch(uTex, p, 0);\n"
@@ -4436,6 +4454,8 @@ static bool ensureAo() {
 	gLocAoRadius = glfn.glGetUniformLocation(gAoProg, "uRadius");
 	gLocAoStrength = glfn.glGetUniformLocation(gAoProg, "uStrength");
 	gLocAoBias = glfn.glGetUniformLocation(gAoProg, "uBias");
+	gLocAoSun = glfn.glGetUniformLocation(gAoProg, "uSun");
+	gLocAoShadow = glfn.glGetUniformLocation(gAoProg, "uShadow");
 	gLocAoFade = glfn.glGetUniformLocation(gAoProg, "uFade");
 	gLocAoDir = glfn.glGetUniformLocation(gAoProg, "uDir");
 	return true;
@@ -4497,7 +4517,7 @@ static bool gradeActive() { return gToneCurve > 0.0f || (gGrade > 0 && gLutN > 0
 // ambient occlusion (gAo > 0) first, then FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then bloom
 // (gBloom > 0) added over it, then the colour grade (tone curve, look-up table). Restores every state it touches.
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
-	const bool ao = (gAo > 0.0f || gAoDebug) && gAoProjValid && ensureAo();
+	const bool ao = (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) && gAoProjValid && ensureAo();
 	gAoProjValid = false; // the next frame's terrain pass sets it again
 	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
 	const bool bloom = gBloom > 0.0f && ensureBloom();
@@ -4625,9 +4645,23 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			glfn.glUniform4fv(gLocAoVp, 1, vp);
 			glfn.glUniform2f(gLocAoWin, (float)x, (float)y);
 			glfn.glUniform1f(gLocAoRadius, gAoRadius);
-			glfn.glUniform1f(gLocAoStrength, gAoDebug && gAo <= 0.0f ? 1.0f : gAo);
+			glfn.glUniform1f(gLocAoStrength, gAoDebug && gAo <= 0.0f && gSunShadow <= 0.0f ? 1.0f : gAo);
 			glfn.glUniform2f(gLocAoFade, fadeNear, fadeFar);
 			glfn.glUniform1f(gLocAoBias, gAoBias);
+			// Sun shadows only with the map's own sun (Planet::shadowDirection points away from it), in the camera's
+			// space (gViewRot, taken at this frame's terrain pass).
+			float sunEye[3] = {}, shadow = 0.0f;
+			if (gSunShadow > 0.0f && *gPlanetShadows) {
+				const float* d = gPlanetShadowDir;
+				const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+				if (isfinite(len) && len > 0.5f && len < 2.0f) {
+					const float* r = gViewRot;
+					for (int i = 0; i < 3; ++i) sunEye[i] = -(r[i] * d[0] + r[3 + i] * d[1] + r[6 + i] * d[2]) / len;
+					shadow = gSunShadow;
+				}
+			}
+			glfn.glUniform3f(gLocAoSun, sunEye[0], sunEye[1], sunEye[2]);
+			glfn.glUniform1f(gLocAoShadow, shadow);
 			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gAoFbo);
 			auto pass = [&](GLuint src, GLuint dst, int mode, float dx, float dy) {
 				glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
@@ -6583,7 +6617,7 @@ static BYTE* const TS_HUD_CALL = (BYTE*)0x00557cb3;       // e8 rel32, after pus
 typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, int a, int* b, int* c);
 
 static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
-	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f || gAo > 0.0f || gAoDebug || gradeActive()) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
+	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f || gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive()) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
 		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
 		// The top control (the canvas content) spans the window, so its extent is the window's size.
 		const char* p = (const char*)ctl;
@@ -6633,7 +6667,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	gHasSkyTex = gSkyBlitValid;
 	gHasFrameStockHaze = false;
 	if (gBackdrop != BackdropDone) gSceneValid = false;
-	if (gAo > 0.0f || gAoDebug) captureAoView();
+	if (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) captureAoView();
 	if (rc && self) {
 		char* camPre = *((char**)rc + 1);
 		char* surfPre = *(char**)rc;
@@ -7086,6 +7120,14 @@ static const char* __cdecl cmdSetAo(void*, int, int argc, const char** argv) {
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 2.0f) return "False";
 	gAo = v;
 	print("TangerineTrees: ambient occlusion = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetSunShadow(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1.0f) return "False";
+	gSunShadow = v;
+	print("TangerineTrees: sun shadows = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
 	return "True";
 }
 
@@ -7642,6 +7684,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "bloomdebug") v = (float)gBloomDebug;
 	else if (key == "ao") v = gAo;
 	else if (key == "aoradius") v = gAoRadius;
+	else if (key == "sunshadow") v = gSunShadow;
 	else if (key == "aodebug") v = (float)gAoDebug;
 	else if (key == "buildings") v = gBldEnabled ? 1.0f : 0.0f;
 	else if (key == "buildingrelief") v = gBldRelief;
@@ -7702,6 +7745,7 @@ static void resetToDefaults() {
 	gBloom = 1.0f;
 	gAo = 0.0f;
 	gAoRadius = 1.5f;
+	gSunShadow = 0.0f;
 	gAoBias = 0.5f;
 	gAoDebug = 0;
 	gToneCurve = 0.0f;
@@ -7800,6 +7844,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("bloom", gBloom, 0.0f, 4.0f);
 	tryFloat("ao", gAo, 0.0f, 2.0f);
 	tryFloat("aoradius", gAoRadius, 0.25f, 5.0f);
+	tryFloat("sunshadow", gSunShadow, 0.0f, 1.0f);
 	tryFloat("tonecurve", gToneCurve, 0.0f, 1.0f);
 	tryFloat("gradestrength", gGradeStrength, 0.0f, 1.0f);
 	{
@@ -7928,6 +7973,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gBloom - 1.0f) > 1e-3f) fprintf(fp, "Bloom=%.2f\n", gBloom);
 	if (gAo > 0.0f) fprintf(fp, "Ao=%.2f\n", gAo);
 	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.2f\n", gAoRadius);
+	if (gSunShadow > 0.0f) fprintf(fp, "SunShadow=%.2f\n", gSunShadow);
 	if (gToneCurve > 0.0f) fprintf(fp, "ToneCurve=%.2f\n", gToneCurve);
 	if (gGrade > 0 && gGrade <= (int)gLutNames.size()) fprintf(fp, "Grade=%s\n", gLutNames[gGrade - 1].c_str());
 	if (fabsf(gGradeStrength - 1.0f) > 1e-3f) fprintf(fp, "GradeStrength=%.2f\n", gGradeStrength);
@@ -8110,6 +8156,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetBloomDebug", cmdSetBloomDebug, 0);
 	addCommand(console, 0, "TangerineTrees::SetAo", cmdSetAo, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoRadius", cmdSetAoRadius, 0);
+	addCommand(console, 0, "TangerineTrees::SetSunShadow", cmdSetSunShadow, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoDebug", cmdSetAoDebug, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoBias", cmdSetAoBias, 0);
 	addCommand(console, 0, "TangerineTrees::SetToneCurve", cmdSetToneCurve, 0);

@@ -2263,6 +2263,30 @@ static void testOpenGL() {
 		check(prog == (GLint)gTerrainProg && act == GL_TEXTURE3 && tex7 == (GLint)sentinel && enables && drawFbo == 0 &&
 			vp[0] == 0 && vp[2] == 128 && vp[3] == 128 && usedOnce,
 			"AO: program, texture unit, binding, enables, framebuffer and viewport restored; the projection used once");
+		// Sun shadows: the same scene with the sun low behind the wall (toward it: up 0.5, away 1). The floor in front of
+		// the wall falls in its shadow; the open floor beside it stays lit. No map sun, no shadow.
+		static uint8_t sunOff[128 * 128 * 4], sunOn[128 * 128 * 4], noSun[128 * 128 * 4];
+		static const float awayFromSun[3] = { 0.0f, -0.4472136f, 0.8944272f };
+		static const char shadowsOn = 1;
+		const float* dirWas = gPlanetShadowDir;
+		const char* shadowsWas = gPlanetShadows;
+		for (int i = 0; i < 9; ++i) gViewRot[i] = i % 4 == 0 ? 1.0f : 0.0f;
+		gSunShadow = 0.5f;
+		scene(); applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, noSun);
+		gPlanetShadowDir = awayFromSun; gPlanetShadows = &shadowsOn;
+		scene(); applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, sunOn);
+		gSunShadow = 0.0f;
+		scene(); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, sunOff);
+		gPlanetShadowDir = dirWas; gPlanetShadows = shadowsWas;
+		glDisable(GL_DEPTH_TEST);
+		// Column 32 rows 8 and 16: floor 0.8 and 0.5 m in front of the wall; column 120 row 40: open floor.
+		printf("  sun shadows: floor before the wall %d %d (lit %d %d), open floor %d (lit %d), no map sun %d\n",
+			r(sunOn, 32, 8), r(sunOn, 32, 16), r(sunOff, 32, 8), r(sunOff, 32, 16), r(sunOn, 120, 40), r(sunOff, 120, 40),
+			r(noSun, 32, 16));
+		check(r(sunOn, 32, 8) <= r(sunOff, 32, 8) * 60 / 100 && r(sunOn, 32, 16) <= r(sunOff, 32, 16) * 60 / 100,
+			"Sun shadows: the floor in front of the wall, seen from the sun's far side, is shaded");
+		check(r(sunOn, 120, 40) >= r(sunOff, 120, 40) - 3 && r(noSun, 32, 16) >= r(sunOff, 32, 16) - 3,
+			"Sun shadows: the open floor stays lit; with no map sun nothing is shaded");
 		gFxaa = fxaaWas; gSharpen = sharpenWas; gBloom = bloomWas;
 	}
 

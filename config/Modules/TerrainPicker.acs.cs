@@ -77,6 +77,7 @@ TerrainPicker::Row(5, "Smoothing (FXAA)", "fxaa", 1, 0, 1, "SetFxaa", "toggle");
 TerrainPicker::Row(5, "Sharpen", "sharpen", 0.05, 0, 1, "SetSharpen", "slider");
 TerrainPicker::Row(5, "Ambient occlusion", "ao", 0.1, 0, 2, "SetAo", "slider");
 TerrainPicker::Row(5, "AO radius", "aoradius", 0.25, 0.25, 5, "SetAoRadius", "slider");
+TerrainPicker::Row(5, "Sun shadows", "sunshadow", 0.1, 0, 1, "SetSunShadow", "slider");
 TerrainPicker::Row(5, "AO debug", "aodebug", 1, 0, 2, "SetAoDebug", "slider");
 TerrainPicker::Row(6, "Tone curve", "tonecurve", 0.05, 0, 1, "SetToneCurve", "slider");
 TerrainPicker::Row(6, "Colour grade", "grade", 1, 0, 0, "", "cycle");
@@ -126,6 +127,7 @@ TerrainPicker::About("sharpen", 100, "Brings back texture detail after the smoot
 TerrainPicker::About("tonecurve", 100, "More contrast in the middle tones, colours kept.");
 TerrainPicker::About("grade", 1, "A look for the whole view. Add your own: plugins\\TangerineTrees\\luts");
 TerrainPicker::About("gradestrength", 100, "How much of the colour grade is used.");
+TerrainPicker::About("sunshadow", 100, "Short shadows cast toward the sun, from what is on screen.");
 TerrainPicker::About("ao", 100, "Soft shadow in corners, under ledges and where things meet the ground.");
 TerrainPicker::About("aoradius", 1, "How far, in metres, a surface shades what is beside it.");
 TerrainPicker::About("aodebug", 1, "1 shows the occlusion alone (white is none), 2 the surface facing it uses.");
@@ -266,7 +268,7 @@ function TerrainPicker::Set(%i, %v) {
 // ---- the window (t1-script-libs) ----
 
 $TerrainPicker::WinW = 784; // seven tabs
-$TerrainPicker::WinH = 404; // the longest tab (9 rows), the hint and a margin
+$TerrainPicker::WinH = 436; // the longest tab (10 rows), the hint and a margin
 
 // One row of controls per line, made once; a tab shows its own lines.
 function TerrainPicker::MakeWindow() {
