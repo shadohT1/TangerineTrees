@@ -5163,24 +5163,31 @@ static int gFxSeenCount = 0;
 // cover (effects: beams, trails, explosions, jets): a blended batch marks by its coverage instead, alpha times
 // (1 - source alpha), so a quad's clear texels leave the mark as it was; an unblended one is blended ONE, ZERO and marks
 // fully; one that darkens (source factor ZERO) is not marked.
-struct FieldMarkState { GLint src, dst, srcA, dstA; GLboolean blend; };
-static bool beginFieldMark(FieldMarkState& st, bool cover = false) {
+// k (bloom.csv strength, covered effects only): below 1 the source alpha factor is CONSTANT_ALPHA with the blend
+// colour's alpha at 0.7 * (1 - k), so a fully covering texel leaves that mark instead of 0; 0 marks nothing.
+struct FieldMarkState { GLint src, dst, srcA, dstA; GLboolean blend; bool constant; GLfloat color[4]; };
+static bool beginFieldMark(FieldMarkState& st, bool cover = false, float k = 1.0f) {
 	GLboolean mask[4] = {};
 	glGetBooleanv(GL_COLOR_WRITEMASK, mask);
-	if (gBloom <= 0.0f || !glfn.hasSeparateBlend || !mask[3]) return false;
+	if (gBloom <= 0.0f || !glfn.hasSeparateBlend || !mask[3] || k <= 0.0f) return false;
 	st.blend = glIsEnabled(GL_BLEND);
 	if (!st.blend && !cover) return false;
 	glGetIntegerv(GL_BLEND_SRC_RGB, &st.src);
 	glGetIntegerv(GL_BLEND_DST_RGB, &st.dst);
 	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st.srcA);
 	glGetIntegerv(GL_BLEND_DST_ALPHA, &st.dstA);
+	if (st.blend && cover && st.src == GL_ZERO) return false;
+	st.constant = cover && k < 1.0f && glfn.glBlendColor;
+	const GLenum srcA = st.constant ? GL_CONSTANT_ALPHA : GL_ZERO;
+	if (st.constant) {
+		glGetFloatv(GL_BLEND_COLOR, st.color);
+		glfn.glBlendColor(st.color[0], st.color[1], st.color[2], 0.7f * (1.0f - k));
+	}
 	if (!st.blend) {
 		glEnable(GL_BLEND);
-		glfn.glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ZERO);
-	} else if (cover && st.src == GL_ZERO) {
-		return false;
+		glfn.glBlendFuncSeparate(GL_ONE, GL_ZERO, srcA, GL_ZERO);
 	} else {
-		glfn.glBlendFuncSeparate(st.src, st.dst, GL_ZERO, cover ? GL_ONE_MINUS_SRC_ALPHA : GL_ZERO);
+		glfn.glBlendFuncSeparate(st.src, st.dst, srcA, cover ? GL_ONE_MINUS_SRC_ALPHA : GL_ZERO);
 	}
 	if (cover) {
 		++gFxDraws;
@@ -5194,6 +5201,16 @@ static bool beginFieldMark(FieldMarkState& st, bool cover = false) {
 static void endFieldMark(const FieldMarkState& st) {
 	glfn.glBlendFuncSeparate(st.src, st.dst, st.srcA, st.dstA);
 	if (!st.blend) glDisable(GL_BLEND);
+	if (st.constant) glfn.glBlendColor(st.color[0], st.color[1], st.color[2], st.color[3]);
+}
+
+// bloom.csv rows, for effects: model file names (no folder or ".dts") and the names of the effects without a model,
+// FX_HOOKS[].name. Read with the building list; unlisted effects bloom fully.
+static std::vector<std::pair<std::string, float>> gFxBloom;
+static float fxBloomStrength(const char* name, size_t n) {
+	for (const auto& row : gFxBloom)
+		if (row.first.size() == n && _strnicmp(row.first.c_str(), name, n) == 0) return row.second;
+	return 1.0f;
 }
 
 // The stock models drawn whole as glowing effects: explosions, projectiles and their trails, jet flames, shield hits.
@@ -5204,12 +5221,18 @@ static const char* const GLOW_SHAPES[] = {
 	"plastrail", "pulse", "shield", "shield_large", "shield_medium", "shockwave", "shockwave_large", "shotgunbolt",
 	"shotgunex", "tumult_large", "tumult_medium", "tumult_small", "zap", "zap_5",
 };
-static bool glowShapeName(const char* path) {
-	const char* base = path;
+// The model's name without folder or ".dts": base and n.
+static void shapeBaseName(const char* path, const char*& base, size_t& n) {
+	base = path;
 	for (const char* p = path; *p; ++p)
 		if (*p == '/' || *p == '\\') base = p + 1;
-	size_t n = strlen(base);
+	n = strlen(base);
 	if (n > 4 && _stricmp(base + n - 4, ".dts") == 0) n -= 4;
+}
+static bool glowShapeName(const char* path) {
+	const char* base;
+	size_t n;
+	shapeBaseName(path, base, n);
 	for (const char* g : GLOW_SHAPES)
 		if (strlen(g) == n && _strnicmp(base, g, n) == 0) return true;
 	return false;
@@ -5246,7 +5269,7 @@ struct BldSwap {
 	std::vector<int> lw, lh;
 	std::vector<std::vector<uint8_t>> px; // the engine's own levels, for the restore
 };
-struct BldLoad { std::string dir; std::vector<BldMaster> out; volatile LONG done; volatile LONG decoded; DWORD started; bool outOfMemory; };
+struct BldLoad { std::string dir; std::vector<BldMaster> out; std::vector<std::pair<std::string, float>> fxBloom; volatile LONG done; volatile LONG decoded; DWORD started; bool outOfMemory; };
 // Masters to decode; out[k] carries name and reference size in, the decoded pixels out.
 struct BldDecode { std::string dir; std::vector<int> idx; std::vector<BldMaster> out; std::vector<uint8_t> ok; volatile LONG done; };
 struct BldPending { GLuint name; int master; std::vector<uint8_t> live; }; // matched, waiting for its master's decode
@@ -5524,8 +5547,11 @@ static void loadBuildingMasters(BldLoad* job) {
 		char line[256], name[96];
 		float k = 1.0f;
 		while (fgets(line, sizeof(line), fp))
-			if (sscanf(line, "%95[^,],%f", name, &k) == 2 && isfinite(k))
-				bloomDims[name] = (uint8_t)lroundf((1.0f - (std::max)(0.0f, (std::min)(1.0f, k))) * 100.0f);
+			if (sscanf(line, "%95[^,],%f", name, &k) == 2 && isfinite(k)) {
+				k = (std::max)(0.0f, (std::min)(1.0f, k));
+				bloomDims[name] = (uint8_t)lroundf((1.0f - k) * 100.0f);
+				job->fxBloom.emplace_back(name, k);
+			}
 		fclose(fp);
 	}
 	WIN32_FIND_DATAA fd;
@@ -5755,6 +5781,7 @@ static void tickBuildings() {
 		}
 		if (InterlockedCompareExchange(&gBldLoad->done, 0, 0) == 0) return;
 		gBldMasters = std::move(gBldLoad->out);
+		gFxBloom = std::move(gBldLoad->fxBloom);
 		const DWORD ms = GetTickCount() - gBldLoad->started;
 		const bool outOfMemory = gBldLoad->outOfMemory;
 		delete gBldLoad;
@@ -5899,6 +5926,7 @@ static int beginScreenMark(ScreenMarkState& st, GLuint tex) {
 	GLboolean mask[4] = {};
 	glGetBooleanv(GL_COLOR_WRITEMASK, mask);
 	if (!mask[3]) return SCREEN_NO_ALPHA;
+	st.fm.constant = false; // the screen's own blend colour is saved in st.color
 	st.fm.blend = glIsEnabled(GL_BLEND);
 	glGetIntegerv(GL_BLEND_SRC_RGB, &st.fm.src);
 	glGetIntegerv(GL_BLEND_DST_RGB, &st.fm.dst);
@@ -6002,20 +6030,22 @@ static void __fastcall hookShapeRender(void* self, void* /*edx*/, void* rc) {
 // while one renders they are marked for bloom by coverage (beginFieldMark). 0-4 always glow: laser and repair beams,
 // lightning, swoosh trails, tracers (they draw through TS::PointArray). 5: fxRenderImage, the model of every explosion
 // and projectile (shape instance at +0x74); 6: TribesShadowRenderImage, which draws the jet flame (Player+0xd84, shape
-// instance at +0x88) and every shape's shadow. 5 and 6 glow only when the model is in GLOW_SHAPES.
-struct FxHook { void** slot; const BYTE* orig; BYTE head[8]; int shapeAt; };
+// instance at +0x88) and every shape's shadow. 5 and 6 glow only when the model is in GLOW_SHAPES. name: the
+// bloom.csv row of an effect without a model.
+struct FxHook { void** slot; const BYTE* orig; BYTE head[8]; int shapeAt; const char* name; };
 static const FxHook FX_HOOKS[] = {
-	{ (void**)0x0065e244, (const BYTE*)0x004c59e0, { 0x83, 0xec, 0x4c, 0x8b, 0x44, 0x24, 0x50, 0x53 }, -1 }, // beam
-	{ (void**)0x0065e47c, (const BYTE*)0x004c8910, { 0x81, 0xec, 0xcc, 0x00, 0x00, 0x00, 0x53, 0x8b }, -1 }, // lightning
-	{ (void**)0x0065e71c, (const BYTE*)0x004c9ee0, { 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00, 0x53, 0x8b }, -1 }, // repair
-	{ (void**)0x0065db90, (const BYTE*)0x004bdab0, { 0x83, 0xec, 0x44, 0x56, 0x8b, 0xf1, 0x80, 0x7e }, -1 }, // swoosh trail
-	{ (void**)0x0065dbd0, (const BYTE*)0x004c02c0, { 0x83, 0xec, 0x54, 0x53, 0x56, 0x8b, 0xf1, 0xd9 }, -1 }, // tracer
-	{ (void**)0x0064bcc8, (const BYTE*)0x00558b20, { 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0x53, 0x55 }, 0x74 }, // fx model
-	{ (void**)0x00660328, (const BYTE*)0x00402150, { 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0x83, 0x49 }, 0x88 }, // jet
+	{ (void**)0x0065e244, (const BYTE*)0x004c59e0, { 0x83, 0xec, 0x4c, 0x8b, 0x44, 0x24, 0x50, 0x53 }, -1, "beam" }, // laser beam
+	{ (void**)0x0065e47c, (const BYTE*)0x004c8910, { 0x81, 0xec, 0xcc, 0x00, 0x00, 0x00, 0x53, 0x8b }, -1, "lightning" },
+	{ (void**)0x0065e71c, (const BYTE*)0x004c9ee0, { 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00, 0x53, 0x8b }, -1, "repair" }, // repair beam
+	{ (void**)0x0065db90, (const BYTE*)0x004bdab0, { 0x83, 0xec, 0x44, 0x56, 0x8b, 0xf1, 0x80, 0x7e }, -1, "trail" }, // swoosh trail
+	{ (void**)0x0065dbd0, (const BYTE*)0x004c02c0, { 0x83, 0xec, 0x54, 0x53, 0x56, 0x8b, 0xf1, 0xd9 }, -1, "tracer" },
+	{ (void**)0x0064bcc8, (const BYTE*)0x00558b20, { 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0x53, 0x55 }, 0x74, NULL }, // fx model
+	{ (void**)0x00660328, (const BYTE*)0x00402150, { 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0x83, 0x49 }, 0x88, NULL }, // jet
 };
 static const int FX_HOOK_COUNT = sizeof(FX_HOOKS) / sizeof(FX_HOOKS[0]);
 static void* gOrigFxRender[FX_HOOK_COUNT] = {};
 static bool gInGlowFx = false;
+static float gFxBloomK = 1.0f; // the glowing effect's bloom.csv strength
 
 // The model file a shape instance draws: its resource (+0x94), whose name ResourceManager::lock reads at +0x28.
 static bool readShapeName(const char* inst, char* out, size_t len) {
@@ -6032,9 +6062,10 @@ static bool readShapeName(const char* inst, char* out, size_t len) {
 	}
 }
 
-static bool glowFxModel(const char* image, int shapeAt) {
+// The effect model's bloom strength: 0 when it does not glow, else its bloom.csv strength (1 when unlisted).
+static float glowFxModel(const char* image, int shapeAt) {
 	char name[64];
-	if (!image || !readShapeName(*(const char* const*)(image + shapeAt), name, sizeof(name))) return false;
+	if (!image || !readShapeName(*(const char* const*)(image + shapeAt), name, sizeof(name))) return 0.0f;
 	const bool glow = glowShapeName(name);
 	bool seen = false;
 	for (int i = 0; i < gFxSeenCount && !seen; ++i) seen = strcmp(gFxSeen[i] + 1, name) == 0;
@@ -6042,15 +6073,22 @@ static bool glowFxModel(const char* image, int shapeAt) {
 		gFxSeen[gFxSeenCount][0] = glow ? '*' : ' ';
 		strcpy_s(gFxSeen[gFxSeenCount++] + 1, 23, name);
 	}
-	return glow;
+	if (!glow) return 0.0f;
+	const char* base;
+	size_t n;
+	shapeBaseName(name, base, n);
+	return fxBloomStrength(base, n);
 }
 
 template <int I> static void __fastcall hookFxRender(void* self, void* /*edx*/, void* rc) {
 	const bool was = gInGlowFx;
-	gInGlowFx = gMode > 0 && gBloom > 0.0f &&
-		(FX_HOOKS[I].shapeAt < 0 || glowFxModel((const char*)self, FX_HOOKS[I].shapeAt));
+	const float wasK = gFxBloomK;
+	gFxBloomK = !(gMode > 0 && gBloom > 0.0f) ? 0.0f : FX_HOOKS[I].shapeAt < 0 ?
+		fxBloomStrength(FX_HOOKS[I].name, strlen(FX_HOOKS[I].name)) : glowFxModel((const char*)self, FX_HOOKS[I].shapeAt);
+	gInGlowFx = gFxBloomK > 0.0f;
 	((TerrainRenderFn)gOrigFxRender[I])(self, rc);
 	gInGlowFx = was;
+	gFxBloomK = wasK;
 }
 static void* const FX_HOOK_FNS[FX_HOOK_COUNT] = { (void*)hookFxRender<0>, (void*)hookFxRender<1>,
 	(void*)hookFxRender<2>, (void*)hookFxRender<3>, (void*)hookFxRender<4>, (void*)hookFxRender<5>,
@@ -6068,7 +6106,7 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	bool hazed = false;
 	for (int i = 0; i < haze[0] && !hazed; ++i) hazed = ((const float*)haze[4])[i] != 1.0f;
 	FieldMarkState fm;
-	const bool marked = gInForceField ? beginFieldMark(fm) : gInGlowFx && beginFieldMark(fm, true);
+	const bool marked = gInForceField ? beginFieldMark(fm) : gInGlowFx && beginFieldMark(fm, true, gFxBloomK);
 	// Model screens: one texture layer, at +0x244 (drawSurfaceToBitmap binds it from there), and no haze pass, so
 	// the flush changes no blend state of its own while the mark is set.
 	ScreenMarkState sm;

@@ -1916,11 +1916,11 @@ static void testOpenGL() {
 		// Effects mark by coverage: on grey (alpha 1) an additive beam at source alpha 0.5 leaves alpha 0.5 and its
 		// colour as stock; a darkening effect is not marked; an unblended one marks fully and is unblended again after.
 		auto fxQuad = [&](int x, bool cover, bool blend, GLenum s, GLenum d, float r, float g, float b, float a,
-				uint8_t out[4], GLint after[5]) {
+				uint8_t out[4], GLint after[5], float k = 1.0f) {
 			if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
 			glBlendFunc(s, d);
 			FieldMarkState fm;
-			const bool marked = cover && beginFieldMark(fm, true);
+			const bool marked = cover && beginFieldMark(fm, true, k);
 			glColor4f(r, g, b, a);
 			glBegin(GL_QUADS);
 			glVertex2f(x / 64.0f - 1.0f, 0.0f); glVertex2f((x + 8) / 64.0f - 1.0f, 0.0f);
@@ -2001,6 +2001,32 @@ static void testOpenGL() {
 				"other textures are not marked; blend state and colour restored");
 			gBldSwaps.pop_back();
 			gBldMasters.pop_back();
+		}
+		// bloom.csv strength 0.5: the beam leaves 0.5 * 0.35 + 0.5 (alpha 172), the unblended model 0.35 (89); 0 marks
+		// nothing; the blend colour is put back.
+		{
+			glfn.glBlendColor(0.1f, 0.2f, 0.3f, 0.4f);
+			uint8_t halfBeam[4], halfSolid[4], zeroSolid[4];
+			GLint a1[5], a2[5], a3[5];
+			fxQuad(80, true, true, GL_SRC_ALPHA, GL_ONE, 0.4f, 0.3f, 0.1f, 0.5f, halfBeam, a1, 0.5f);
+			fxQuad(96, true, false, GL_ONE, GL_ZERO, 0.9f, 0.6f, 0.2f, 1.0f, halfSolid, a2, 0.5f);
+			fxQuad(112, true, false, GL_ONE, GL_ZERO, 0.9f, 0.6f, 0.2f, 1.0f, zeroSolid, a3, 0.0f);
+			GLfloat color[4];
+			glGetFloatv(GL_BLEND_COLOR, color);
+			gFxBloom = { {"lflame", 0.5f}, {"beam", 0.25f} };
+			const char* base;
+			size_t n;
+			shapeBaseName("shapes\\LFlame.dts", base, n);
+			printf("  effect strength 0.5: beam alpha %d (colour %d,%d,%d), unblended alpha %d; strength 0 alpha %d; "
+				"blend colour alpha after %.2f\n", halfBeam[3], halfBeam[0], halfBeam[1], halfBeam[2], halfSolid[3],
+				zeroSolid[3], color[3]);
+			check(abs(halfBeam[3] - 172) <= 2 && memcmp(halfBeam, beamOff, 3) == 0 && abs(halfSolid[3] - 89) <= 2 &&
+				zeroSolid[3] == 255 && a1[2] == GL_SRC_ALPHA && a2[4] == GL_FALSE && fabsf(color[3] - 0.4f) < 0.01f &&
+				fxBloomStrength(base, n) == 0.5f && fxBloomStrength("beam", 4) == 0.25f &&
+				fxBloomStrength("plasmabolt", 10) == 1.0f && glGetError() == GL_NO_ERROR,
+				"Effects: bloom.csv strength scales an effect's mark by model or effect name; 0 marks nothing; "
+				"blend state and colour restored");
+			gFxBloom.clear();
 		}
 		check(glowShapeName("shapes\\lflame.dts") && glowShapeName("PlasmaEx.DTS") && glowShapeName("zap_5") &&
 			!glowShapeName("smoke.dts") && !glowShapeName("flash") && !glowShapeName("grenade.dts"),
