@@ -10,13 +10,24 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 
 ### In-game menu
 
-Copy `config\Modules\TerrainPicker.acs.cs` into your Tribes `config\Modules\` folder. It needs a config with LastHope's `Core\Hud.cs`.
+Copy `config\Modules\TerrainPicker.acs.cs` into your Tribes `config\Modules\` folder, and the `config\libs\` folder into `config\libs\`. It needs a config with LastHope's `Core\Hud.cs`.
 
 - `Alt+T` opens or closes the menu. Closing it saves your settings.
 - Up and down choose a line; left and right change it while you watch the terrain behind it.
 - Under the binds in Options you can set your own keys for **Terrain menu**, **Terrain remaster on/off** and **Next terrain preset**.
 
-The menu shows the remaster on/off switch, the preset, picmip, saturation, shadow lift, valley shading, sky colour fog, near mist, the haze bank, anisotropy, ground detail, normal maps, lighting, slope facets and the square grid. Only one of this menu and the MarmaladeSkies sky menu is open at a time, since both use the arrow keys.
+With the zip's `config\libs\` folder copied to your Tribes `config\libs\`, the menu is a window with tabs that also works with the mouse: click a tab, the `<` `>` arrows or a `[x]` box, or drag a slider. The line under the settings explains the selected one. To set an exact value, type it in the units the line shows (75 for 75 percent) and press Enter; while the menu is open the number keys go to it. That folder holds the parts of [t1-script-libs](https://github.com/tr1bes/t1-script-libs) the window uses (MIT licence, in the folder); a full t1-script-libs install works too. Without it, the menu is a plain list worked by the arrow keys.
+
+| Tab | Settings |
+|---|---|
+| Terrain | remaster on/off, preset, picmip, saturation, shadow lift, anisotropy |
+| Ground | ground detail, normal maps, lighting, valley shading, sky fill, ground drop |
+| Lines | slope facets, fold lines, square grid |
+| Fog | sky colour fog, near mist, haze bank, fog follows sky, old horizon clamp |
+| Buildings | building remaster, relief, shine, lamp highlights, sunlit relief, anti-tiling, detail range |
+| Screen | bloom, building glow, smoothing (FXAA), sharpen, bloom and building debug views |
+
+Bloom for single textures and effects is set in `buildings\bloom.csv` (see `SetBloom` below). Only one of this menu and the MarmaladeSkies sky menu is open at a time, since both use the arrow keys.
 
 ### Recommended: xLoader
 
@@ -92,6 +103,7 @@ build.cmd         :: builds TangerineTrees.dll
       detail_ice.png
 <Tribes>\config\Modules\
   TerrainPicker.acs.cs  :: optional in-game menu (Alt+T)
+<Tribes>\config\libs\  :: optional: makes the menu a window with tabs (t1-script-libs parts, MIT)
 ```
 
 Reload textures live in-game at any time with `TangerineTrees::Reload();`.
@@ -124,6 +136,9 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetWorldHaze(0\|1);` | Sync Tribes' global world/building fog color with live sky haze (default `1`) |
 | `TangerineTrees::SetMist(0\|1);` | Haze bank at the map's own visible distance, so far hills emerge from haze instead of open sky. Shows no terrain past that distance (default `1`) |
 | `TangerineTrees::SetFxaa(0\|1);` | FXAA: smooths jagged polygon edges of the 3D view; the HUD stays sharp (default `1`) |
+| `TangerineTrees::SetBloom(0..4);` | Bloom: the lights painted into the remastered building textures, the screens on display stands, force fields, and weapon effects (beams, lightning, trails, tracers, explosions, energy projectiles, jet flames) spill a soft glow over what is around them on screen (default `1`, `0` = off). `buildings\bloom.csv` (`name,strength`, `0..1`) lowers it for single building textures, such as ceilings made of light panels, and for effects by model name (`lflame`, `mflame`, `hflame` for jet flames, `plasmabolt`, `discb`, `mortarex` and the other explosion and projectile models) or as `beam`, `repair`, `lightning`, `trail` and `tracer`; `0` turns one off. Read when the game starts. Needs a frame with an alpha channel; where the graphics driver gives none, nothing changes |
+| `TangerineTrees::SetBloomDebug(0..2);` | Debug view: `1` shows the lights that bloom (white on black), `2` the bloom alone (default `0`) |
+| `TangerineTrees::SetSharpen(0..1);` | Contrast-adaptive sharpening of the 3D view after FXAA (AMD FidelityFX CAS's kernel): restores texture detail without halos on strong edges; the HUD is untouched (default `0.3`, `0` = off) |
 | `TangerineTrees::SetTerrainDrop(0..0.5);` | Lowers the ground by this many metres while it is drawn, so a building floor that the ground rises slightly through, as at the Raindance bridge's south end (14 cm), stops flickering against it. Things standing on the ground are drawn that much above it (default `0.15`, `0` = stock) |
 | `TangerineTrees::SetAntiTile(0\|1);` | Breaks up the visible repeat of the remastered building textures listed in `buildings\antitile.csv` (default `1`) |
 | `TangerineTrees::SetFacets(0..2);` | Flat per-triangle polygon face shading contrast without blurring textures (default `0.0`, `0.35` in `hyper`) |
@@ -135,11 +150,12 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetBuildingDetail(1..64);` | Keeps each building detail level to `k` times its stock range, so a base's lighting does not flip as you move or turn near it (`1` = stock, default `6`) |
 | `TangerineTrees::SetBuildingNormals(0\|1);` | Lights the remastered building textures' relief by the map's own sun and the sky, through each wall's facing; `0` lights it from the texture's top left as before (default `1`) |
 | `TangerineTrees::SetBuildingShine(0..4);` | Strength of the sun highlights and sky reflections on the remastered building textures listed in `buildings\materials.csv` (`name,metal,roughness`, each `0..1`) (default `0.2`, `0` = off) |
+| `TangerineTrees::SetBuildingLamps(0\|1);` | Indoor highlights on those textures from the lamp each wall's lightmap brightens towards, where the sun does not reach; follows `SetBuildingShine` (default `1`) |
 | `TangerineTrees::SetBuildingDebug(0..3);` | Debug view: `1` tints remastered building textures green and the original ones magenta; `2` shows only the relief's light in grey (mid grey = unchanged); `3` shows only the shine (black = none) (default `0`) |
 | `TangerineTrees::Bench([frames], [label]);` | Profile wall-clock FPS, P50/P95/P99/max frame time, and terrain pass time over `N` frames (default `240`) |
 | `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |
-| `TangerineTrees::Get(name);` | Return one setting for scripts such as the menu: `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `facets`, `polygrid`, `picmip`, `saturation` or `shadowlift` |
+| `TangerineTrees::Get(name);` | Return one setting for scripts such as the menu: `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `fxaa`, `sharpen`, `bloom`, `bloomdebug`, `antitile`, `terraindrop`, `facets`, `edges`, `polygrid`, `picmip`, `saturation`, `shadowlift`, `skyambient`, `worldhaze`, `skyclamp`, `buildings`, `buildingrelief`, `buildingglow`, `buildingshine`, `buildinglamps`, `buildingnormals`, `buildingdetail` or `buildingdebug` |
 | `TangerineTrees::Info();` | Show GL version, active mode/tunables, array status, triangle/LOD counts, and pass timing |
 
 ## Saving settings (`plugins\TangerineTrees.ini`)

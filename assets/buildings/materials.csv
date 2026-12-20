@@ -10,6 +10,12 @@ greyrib,1,0.4
 ivent,1,0.5
 ext_iron5,1,0.45
 base_gold,1,0.55
+elevator1,1,0.4
+elevator_rect,1,0.45
+elevator_square,1,0.4
+metal_wt,1,0.45
+iltmetal,1,0.45
+idkmetalstrip,1,0.5
 special_metal,0,0.4
 cold_wt,0,0.5
 cold_64b,0,0.45

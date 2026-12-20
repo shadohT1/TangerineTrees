@@ -248,6 +248,8 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_BLEND_SRC_RGB                    0x80C9
 #define GL_BLEND_DST_ALPHA                  0x80CA
 #define GL_BLEND_SRC_ALPHA                  0x80CB
+#define GL_CONSTANT_ALPHA                   0x8003
+#define GL_BLEND_COLOR                      0x8005
 #define GL_FUNC_ADD                         0x8006
 #define GL_BLEND_EQUATION_RGB               0x8009
 #define GL_BLEND_EQUATION_ALPHA             0x883D
@@ -294,6 +296,7 @@ typedef void(APIENTRY* PFNGLACTIVETEXTUREPROC)(GLenum);
 typedef void(APIENTRY* PFNGLBINDSAMPLERPROC)(GLuint, GLuint);
 typedef void(APIENTRY* PFNGLBLENDFUNCSEPARATEPROC)(GLenum, GLenum, GLenum, GLenum);
 typedef void(APIENTRY* PFNGLBLENDEQUATIONSEPARATEPROC)(GLenum, GLenum);
+typedef void(APIENTRY* PFNGLBLENDCOLORPROC)(GLfloat, GLfloat, GLfloat, GLfloat);
 typedef void(APIENTRY* PFNGLGENBUFFERSPROC)(GLsizei, GLuint*);
 typedef void(APIENTRY* PFNGLBINDBUFFERPROC)(GLenum, GLuint);
 typedef void(APIENTRY* PFNGLBUFFERDATAPROC)(GLenum, GLsizeiptr, const void*, GLenum);
@@ -342,6 +345,7 @@ struct GLFuncs {
 	PFNGLBINDSAMPLERPROC glBindSampler;
 	PFNGLBLENDFUNCSEPARATEPROC glBlendFuncSeparate;
 	PFNGLBLENDEQUATIONSEPARATEPROC glBlendEquationSeparate;
+	PFNGLBLENDCOLORPROC glBlendColor; // optional: bloom on model screens
 	PFNGLGENBUFFERSPROC glGenBuffers;
 	PFNGLBINDBUFFERPROC glBindBuffer;
 	PFNGLBUFFERDATAPROC glBufferData;
@@ -420,6 +424,7 @@ static bool loadGLFuncs() {
 	LOAD_GL(glBindSampler, PFNGLBINDSAMPLERPROC);
 	LOAD_GL(glBlendFuncSeparate, PFNGLBLENDFUNCSEPARATEPROC);
 	LOAD_GL(glBlendEquationSeparate, PFNGLBLENDEQUATIONSEPARATEPROC);
+	LOAD_GL(glBlendColor, PFNGLBLENDCOLORPROC);
 	LOAD_GL(glGenBuffers, PFNGLGENBUFFERSPROC);
 	LOAD_GL(glBindBuffer, PFNGLBINDBUFFERPROC);
 	LOAD_GL(glBufferData, PFNGLBUFFERDATAPROC);
@@ -2091,6 +2096,8 @@ static const GLuint TEX_ID_SCENE   = 0x54540008u;
 static const GLuint TEX_ID_MAPNORMALS = 0x54540009u;
 static const GLuint TEX_ID_BLDRELIEF = 0x5454000Au; // building remaster relief, one layer per master
 static const GLuint TEX_ID_FXAA = 0x5454000Bu;      // copy of the 3D view for the FXAA pass
+static const GLuint TEX_ID_BLOOM_A = 0x5454000Cu;   // bloom, a quarter of the view: glow, then blurred
+static const GLuint TEX_ID_BLOOM_B = 0x5454000Du;   // bloom's half-blurred step
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -2131,6 +2138,8 @@ static const char* STRUCT_FRAG_SRC =
 "uniform float uSunOn;\n"          // 1: relief lit through the wall's own normal; 0: from the texture's top left
 "uniform float uSunReal;\n"        // 1: uSunEye is the map's own sun (highlights allowed)
 "uniform float uShine;\n"          // 0 = no shine
+"uniform float uBloomOut;\n"       // 1: mark glow cores in alpha for the bloom pass
+"uniform float uLamps;\n"          // 1: highlights from the lamp the lightmap brightens towards, where the sun does not reach
 "uniform vec4 uMat[64];\n"         // per relief layer (4 a vec4): metal * 16 + roughness, 0..15 each; 0 = none
 "uniform vec3 uHazeColor;\n"
 "uniform float uSkyWeight;\n"
@@ -2240,7 +2249,11 @@ static const char* STRUCT_FRAG_SRC =
 "    atBlend(e, oc + 1.0, layer, dx, dy, c1, r1);\n"
 "    base.rgb = mix(c0, c1, o - oc);\n"
 "    rel = mix(r0, r1, o - oc);\n"
-"}\n"
+"}\n";
+
+// Building lighting shared by walls (after STRUCT_FRAG_SRC) and elevators (after SHAPE_FRAG_SRC). It reads vEye, the
+// eye-space position, and the uniforms uReliefStrength, uSunEye, uUpEye, uSunReal, uShine, uSkyTex and uSkyWeight.
+static const char* BLD_LIGHT_SRC =
 // Relief lit through the wall's own normal: the relief's height slope g (per texel, along u and v) tilts the face normal
 // along the texture's directions on the wall, and the light changes by how much more or less the tilted normal faces the
 // sun and the sky than the flat wall did. The engine's lightmap already holds the flat wall's light, so only the change
@@ -2274,26 +2287,36 @@ static const char* STRUCT_FRAG_SRC =
 // - for metal, the sky's blurred colour reflected, stronger at grazing angles and when smooth, only for reflections
 //   pointing up, also at the lightmap's colour.
 // Metal tints both by the texture's colour; other surfaces reflect 4% (more at grazing angles), untinted.
-"vec3 shine(float code, vec3 base, vec3 light, float lmax, vec3 N, vec3 nb) {\n"
+// The highlight of one light from direction Ld (eye space) on the leaned normal nb, per unit of light.
+"vec3 highlight(float code, vec3 base, vec3 nb, vec3 Ld) {\n"
 "    float metal = floor(code / 16.0) / 15.0, rough = mod(code, 16.0) / 15.0;\n"
 "    vec3 V = normalize(-vEye);\n"
 "    vec3 F0 = mix(vec3(0.04), base, metal);\n"
 "    float a = rough * rough;\n"
 "    float p = max(2.0 / max(a * a, 1e-4) - 2.0, 1.0);\n"
-"    vec3 H = normalize(uSunEye + V);\n"
+"    vec3 H = normalize(Ld + V);\n"
 "    float nh = max(dot(nb, H), 0.0);\n"
 "    vec3 Fs = F0 + (1.0 - F0) * pow(1.0 - max(dot(V, H), 0.0), 5.0);\n"
-"    vec3 s = uSunReal * sunReach(N, lmax) * (p + 2.0) / 8.0 * pow(nh, p) * Fs * light;\n"
+"    return (p + 2.0) / 8.0 * pow(nh, p) * Fs;\n"
+"}\n"
+"vec3 shine(float code, vec3 base, vec3 light, float lmax, vec3 N, vec3 nb) {\n"
+"    float metal = floor(code / 16.0) / 15.0, rough = mod(code, 16.0) / 15.0;\n"
+"    vec3 V = normalize(-vEye);\n"
+"    vec3 F0 = mix(vec3(0.04), base, metal);\n"
+"    vec3 s = uSunReal * sunReach(N, lmax) * highlight(code, base, nb, uSunEye) * light;\n"
 "    vec3 R = reflect(-V, nb);\n"
 "    vec3 Fv = F0 + (1.0 - F0) * pow(1.0 - max(dot(nb, V), 0.0), 5.0);\n"
 "    vec3 sky = textureLod(uSkyTex, vec2(0.5, 0.84), 6.0).rgb;\n"
 "    s += step(0.001, uSkyWeight) * metal * (1.0 - rough) * smoothstep(-0.2, 0.4, dot(R, uUpEye)) * Fv * sky * light;\n"
 "    return min(uShine * s, vec3(1.0));\n"
-"}\n"
+"}\n";
+
+static const char* STRUCT_MAIN_SRC =
 "void main() {\n"
 "    vec4 base = texture(uBase, vBaseUv);\n"
 "    vec2 dx = dFdx(vBaseUv), dy = dFdy(vBaseUv);\n"
 "    vec3 wx = dFdx(vEye), wy = dFdy(vEye);\n"
+"    vec2 lx = dFdx(vLightUv), ly = dFdy(vLightUv);\n"
 "    float shade = 1.0;\n"
 "    vec3 glint = vec3(0.0);\n"
 "    vec4 light = texture(uLight, vLightUv);\n"
@@ -2315,13 +2338,40 @@ static const char* STRUCT_FRAG_SRC =
 "        vec3 lit = base.rgb * mix(light.rgb, tint, r.a * min(uGlowStrength, 1.0) * vis);\n"
 "        // Zero-mean relief, lit by the map's sun and sky, or else from the texture's top left like its painted bevels.\n"
 "        vec3 N, nb;\n"
-"        bool faced = uSunOn > 0.5 && reliefNormal(g, wx, wy, dx, dy, N, nb);\n"
+"        bool geo = reliefNormal(g, wx, wy, dx, dy, N, nb);\n"
+"        bool faced = uSunOn > 0.5 && geo;\n"
 "        shade = clamp(faced ? sunShade(N, nb, lmax) : uSunOn > 0.5 ? 1.0 : 1.0 + uReliefStrength * 0.7071 * (g.x + g.y),\n"
 "            0.5, 1.5);\n"
 "        lit *= shade;\n"
 "        int li = int(layer);\n"
-"        float code = li < 254 ? uMat[li >> 2][li & 3] : 0.0;\n"
-"        if (faced && code > 0.5 && uShine > 0.0) { glint = shine(code, base.rgb, light.rgb, lmax, N, nb); lit += glint; }\n"
+"        float code = li < 254 ? mod(uMat[li >> 2][li & 3], 256.0) : 0.0;\n"
+"        if (faced && code > 0.5 && uShine > 0.0) glint = shine(code, base.rgb, light.rgb, lmax, N, nb);\n"
+// Lamps: the lightmap holds no light direction, but it brightens towards its lamp. Its brightness one texel either
+// side, along the lightmap's u and v, gives the relative change per texel, turned into a direction along the wall;
+// the lamp's light leans from the wall's normal that way. Where the lightmap is even there is no direction (no
+// highlight), and where the map's sun reaches, the sun's highlight is used instead. Where the lightmap peaks (falls off
+// both ways) the slope is zero too, but there the lamp is straight in front: the light is along the normal.
+"        if (geo && code > 0.5 && uShine > 0.0 && uLamps > 0.5) {\n"
+"            vec2 lt = 1.0 / vec2(textureSize(uLight, 0));\n"
+"            const vec3 Y = vec3(0.299, 0.587, 0.114);\n"
+"            float l0 = max(dot(textureLod(uLight, vLightUv, 0.0).rgb, Y), 0.01);\n"
+"            float up = dot(textureLod(uLight, vLightUv + vec2(lt.x, 0.0), 0.0).rgb, Y);\n"
+"            float um = dot(textureLod(uLight, vLightUv - vec2(lt.x, 0.0), 0.0).rgb, Y);\n"
+"            float vp = dot(textureLod(uLight, vLightUv + vec2(0.0, lt.y), 0.0).rgb, Y);\n"
+"            float vm = dot(textureLod(uLight, vLightUv - vec2(0.0, lt.y), 0.0).rgb, Y);\n"
+"            vec2 s = vec2(up - um, vp - vm) / (2.0 * l0);\n"
+"            float peak = max(2.0 - (up + um + vp + vm) / (2.0 * l0), 0.0);\n"
+"            vec3 c0 = cross(wx, wy);\n"
+"            float n0 = max(dot(c0, c0), 1e-24);\n"
+"            vec3 au = (lx.x * cross(wy, c0) + ly.x * cross(c0, wx)) / n0;\n"
+"            vec3 av = (lx.y * cross(wy, c0) + ly.y * cross(c0, wx)) / n0;\n"
+"            vec3 along = s.x * au * inversesqrt(max(dot(au, au), 1e-24)) + s.y * av * inversesqrt(max(dot(av, av), 1e-24));\n"
+"            float sure = smoothstep(0.02, 0.1, length(s) + peak) * (1.0 - uSunReal * sunReach(N, lmax));\n"
+"            vec3 Ld = normalize(N + 6.0 * along);\n"
+"            glint += sure * highlight(code, base.rgb, nb, Ld) * light.rgb * uShine;\n"
+"            glint = min(glint, vec3(1.0));\n"
+"        }\n"
+"        lit += glint;\n"
 "        // Halo: the light's colour (its blurred texture, at full brightness) spills onto the texels around it,\n"
 "        // not onto the light itself, which is already at full brightness and would clip to white.\n"
 "        vec3 hue = textureLod(uBase, vBaseUv, 3.0).rgb * tint;\n"
@@ -2334,6 +2384,12 @@ static const char* STRUCT_FRAG_SRC =
 "    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
 "    vec3 sky = textureLod(uSkyTex, uv, 1.7 * (1.0 - w)).rgb;\n"
 "    fragColor = vec4(mix(mix(uHazeColor, sky, w), col.rgb, vis), col.a);\n"
+     // Bloom mark: a glow core leaves alpha below 0.7 (0 at full glow) for the post pass. Nothing else in the frame
+     // writes alpha that low: blending over an opaque frame leaves at least 0.75.
+     // bloom.csv scales a texture's mark: uMat carries (1 - strength) * 100 above its material code (x256).
+"    int bli = int(layer);\n"
+"    float bloomK = swapped && bli < 254 ? 1.0 - floor(uMat[bli >> 2][bli & 3] / 256.0) / 100.0 : 1.0;\n"
+"    if (uBloomOut > 0.5 && r.a * vis * bloomK > 0.004) fragColor.a = 0.7 * (1.0 - r.a * vis * bloomK);\n"
 "    if (uBldDebug > 2.5)\n"
 "        fragColor.rgb = glint;\n"
 "    else if (uBldDebug > 1.5)\n"
@@ -2344,6 +2400,8 @@ static const char* STRUCT_FRAG_SRC =
 
 // Shape (elevator) pass: fragment stage only, so the engine's fixed-function lighting still lights the vertices. Unit 0:
 // base MODULATE by that colour; unit 1: the engine's haze layer, DECAL. With relief 0 and no sky it is the stock draw.
+// Relief and shine as on walls (BLD_LIGHT_SRC), with the vertex colour where walls use the lightmap. With no vertex
+// stage there is no eye position to interpolate, so it is rebuilt from the pixel's depth through the projection.
 static const char* SHAPE_FRAG_SRC =
 "#version 330 compatibility\n"
 "uniform sampler2D uBase;\n"
@@ -2356,26 +2414,58 @@ static const char* SHAPE_FRAG_SRC =
 "uniform float uSkyWeight;\n"
 "uniform vec2 uViewportOrigin;\n"
 "uniform vec2 uViewportSize;\n"
+"uniform vec3 uSunEye;\n"
+"uniform vec3 uUpEye;\n"
+"uniform float uSunOn;\n"
+"uniform float uSunReal;\n"
+"uniform float uShine;\n"
+"uniform vec4 uMat[64];\n"
 "out vec4 fragColor;\n"
+"vec3 vEye;\n";
+
+static const char* SHAPE_MAIN_SRC =
 "void main() {\n"
-"    vec4 base = texture(uBase, gl_TexCoord[0].xy);\n"
+"    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
+"    float zn = (2.0 * gl_FragCoord.z - gl_DepthRange.near - gl_DepthRange.far) / gl_DepthRange.diff;\n"
+"    vec4 e = gl_ProjectionMatrixInverse * vec4(uv * 2.0 - 1.0, zn, 1.0);\n"
+"    vEye = e.xyz / e.w;\n"
+"    vec2 tc = gl_TexCoord[0].xy;\n"
+"    vec2 dx = dFdx(tc), dy = dFdy(tc);\n"
+"    vec3 wx = dFdx(vEye), wy = dFdy(vEye);\n"
+"    vec4 base = texture(uBase, tc);\n"
 "    vec4 col = base * gl_Color;\n"
 "    vec4 haze = uHasHaze > 0.5 ? texture(uHaze, gl_TexCoord[1].xy) : vec4(0.0);\n"
+"    float shade = 1.0;\n"
+"    vec3 glint = vec3(0.0);\n"
 "    if (uReliefStrength > 0.0 && base.a < 254.5 / 255.0) {\n"
-"        vec2 g = texture(uRelief, vec3(gl_TexCoord[0].xy, floor(254.5 - base.a * 255.0))).rg * 2.0 - 1.0;\n"
-"        col.rgb *= clamp(1.0 + uReliefStrength * 0.7071 * (g.x + g.y), 0.5, 1.5);\n"
+"        float layer = floor(254.5 - base.a * 255.0);\n"
+"        vec2 g = texture(uRelief, vec3(tc, layer)).rg * 2.0 - 1.0;\n"
+"        float lmax = max(gl_Color.r, max(gl_Color.g, gl_Color.b));\n"
+"        vec3 N, nb;\n"
+"        bool faced = uSunOn > 0.5 && reliefNormal(g, wx, wy, dx, dy, N, nb);\n"
+"        shade = clamp(faced ? sunShade(N, nb, lmax) : uSunOn > 0.5 ? 1.0 : 1.0 + uReliefStrength * 0.7071 * (g.x + g.y),\n"
+"            0.5, 1.5);\n"
+"        col.rgb *= shade;\n"
+"        int li = int(layer);\n"
+"        float code = li < 254 ? mod(uMat[li >> 2][li & 3], 256.0) : 0.0;\n"
+"        if (faced && code > 0.5 && uShine > 0.0) { glint = shine(code, base.rgb, gl_Color.rgb, lmax, N, nb); col.rgb += glint; }\n"
 "    }\n"
 "    float w = smoothstep(0.80, 0.99, haze.a) * uSkyWeight;\n"
-"    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
 "    vec3 sky = textureLod(uSkyTex, uv, 1.7 * (1.0 - w)).rgb;\n"
 "    fragColor = vec4(mix(col.rgb, mix(haze.rgb, sky, w), haze.a), col.a);\n"
-"    if (uBldDebug > 0.5)\n"
+"    if (uBldDebug > 2.5)\n"
+"        fragColor.rgb = glint;\n"
+"    else if (uBldDebug > 1.5)\n"
+"        fragColor.rgb = vec3(0.5 * shade);\n"
+"    else if (uBldDebug > 0.5)\n"
 "        fragColor.rgb = mix(fragColor.rgb, base.a < 254.5 / 255.0 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 1.0), 0.4);\n"
 "}\n";
 
 static GLuint gShapeProg = 0;
 static GLint gLocShapeSkyWeight = -1, gLocShapeVpOrigin = -1, gLocShapeVpSize = -1, gLocShapeRelief = -1,
-	gLocShapeDebug = -1, gLocShapeHasHaze = -1;
+	gLocShapeDebug = -1, gLocShapeHasHaze = -1, gLocShapeSunEye = -1, gLocShapeUpEye = -1, gLocShapeSunOn = -1,
+	gLocShapeSunReal = -1, gLocShapeShine = -1, gLocShapeMat = -1;
+static unsigned gShapeMatUploaded = 0; // gMatCode is in the shape program when it matches gMatVersion
 static GLuint gStructProg = 0;
 static GLint gLocStructHazeDist = -1;
 static GLint gLocStructVisDist = -1;
@@ -2396,9 +2486,11 @@ static bool gBldNormals = true;    // TangerineTrees::SetBuildingNormals: relief
 static GLint gLocStructSunEye = -1, gLocStructUpEye = -1, gLocStructSunOn = -1;
 static float gBldShine = 0.2f;     // TangerineTrees::SetBuildingShine: highlights and sky reflection from materials.csv
                                    // (0.2: the user's choice in game; 1 was a bit too strong)
+static bool gBldLamps = true;      // TangerineTrees::SetBuildingLamps: indoor highlights from the lightmap's slope
 static float gMatCode[256];        // per relief layer: metal * 16 + roughness (0 = no material)
 static unsigned gMatVersion = 1, gMatUploaded = 0; // gMatCode is in the structure program when they match
-static GLint gLocStructMat = -1, gLocStructSunReal = -1, gLocStructShine = -1;
+static GLint gLocStructMat = -1, gLocStructSunReal = -1, gLocStructShine = -1, gLocStructBloomOut = -1,
+	gLocStructLamps = -1;
 // Camera rotation (world to eye, GL column-major 3x3), read where the terrain is drawn: there the modelview is the
 // camera's own matrix, while a building's draw adds the building's rotation. Older than 250 ms, it is not used.
 static float gViewRot[9];
@@ -2502,6 +2594,17 @@ static GLuint gFxaaProg = 0;
 static bool gFxaaFailed = false;      // shader failed on this context: stay stock
 static GLint gFxaaTexW = 0, gFxaaTexH = 0; // TEX_ID_FXAA's allocated size
 static GLint gLocFxaaTex = -1, gLocFxaaRcp = -1, gLocFxaaOrigin = -1;
+static float gSharpen = 0.3f;          // contrast-adaptive sharpening after FXAA, 0..1 (0 = off)
+static GLuint gSharpProg = 0;
+static bool gSharpFailed = false;
+static GLint gLocSharpTex = -1, gLocSharpRcp = -1, gLocSharpOrigin = -1, gLocSharpAmount = -1;
+static float gBloom = 1.0f;            // bloom from remastered buildings' glow cores, 0..4 (0 = off)
+static int gBloomDebug = 0;            // TangerineTrees::SetBloomDebug: 1 the glow marks alone, 2 the bloom alone
+static GLuint gBloomProg = 0, gBloomFbo = 0;
+static bool gBloomFailed = false;
+static GLint gBloomW = 0, gBloomH = 0; // TEX_ID_BLOOM_A/B's allocated size (a quarter of the view)
+static GLint gLocBloomTex = -1, gLocBloomMode = -1, gLocBloomDir = -1, gLocBloomSigma = -1, gLocBloomRcp = -1,
+	gLocBloomOrigin = -1, gLocBloomAmount = -1;
 static GLuint gSceneFbo = 0;          // sky + haze bank: what far terrain and buildings dissolve into
 static bool gSceneValid = false;      // TEX_ID_SCENE holds this frame's view
 static float gMistDist = 0.0f;        // set by the last terrain pass: visibleDistance, or 0 = draw no haze bank
@@ -2572,10 +2675,12 @@ static uint32_t quickHashMatMap(const uint8_t* data, size_t len) {
 	return h;
 }
 
-static GLuint compileShader(GLenum type, const char* src) {
+// src2, src3: further parts appended to src (shared GLSL), in order.
+static GLuint compileShader(GLenum type, const char* src, const char* src2 = NULL, const char* src3 = NULL) {
 	GLuint sh = glfn.glCreateShader(type);
 	if (!sh) return 0;
-	glfn.glShaderSource(sh, 1, &src, NULL);
+	const char* parts[3] = { src, src2, src3 };
+	glfn.glShaderSource(sh, src3 ? 3 : src2 ? 2 : 1, parts, NULL);
 	glfn.glCompileShader(sh);
 	GLint ok = 0;
 	glfn.glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
@@ -2591,10 +2696,10 @@ static GLuint compileShader(GLenum type, const char* src) {
 }
 
 // vsrc NULL: fragment stage only, the vertices keep fixed-function processing (lighting).
-static GLuint buildProgram(const char* vsrc, const char* fsrc) {
+static GLuint buildProgram(const char* vsrc, const char* fsrc, const char* fsrc2 = NULL, const char* fsrc3 = NULL) {
 	GLuint vs = vsrc ? compileShader(GL_VERTEX_SHADER, vsrc) : 0;
 	if (vsrc && !vs) return 0;
-	GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsrc);
+	GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsrc, fsrc2, fsrc3);
 	if (!fs) {
 		if (vs) glfn.glDeleteShader(vs);
 		return 0;
@@ -2642,6 +2747,11 @@ static void resetGLHandlesForNewContext() {
 	gSceneValid = false;
 	gFxaaProg = 0;
 	gFxaaFailed = false;
+	gSharpProg = 0;
+	gSharpFailed = false;
+	gBloomProg = gBloomFbo = 0;
+	gBloomFailed = false;
+	gBloomW = gBloomH = 0;
 	gFxaaTexW = gFxaaTexH = 0;
 	gMistDist = 0.0f;
 	gMapNormalsEpoch = 0;
@@ -2693,6 +2803,13 @@ static void releaseGLResources() {
 		}
 		if (gMapNormalsEpoch) glDeleteTextures(1, &TEX_ID_MAPNORMALS);
 		if (gFxaaProg) glfn.glDeleteProgram(gFxaaProg);
+		if (gSharpProg) glfn.glDeleteProgram(gSharpProg);
+		if (gBloomProg) glfn.glDeleteProgram(gBloomProg);
+		if (gBloomFbo) glfn.glDeleteFramebuffers(1, &gBloomFbo);
+		if (gBloomW) {
+			const GLuint ids[2] = { TEX_ID_BLOOM_A, TEX_ID_BLOOM_B };
+			glDeleteTextures(2, ids);
+		}
 		if (gFxaaTexW) glDeleteTextures(1, &TEX_ID_FXAA);
 		if (glfn.hasPbo && (gSkyPbo[0] || gSkyPbo[1])) glfn.glDeleteBuffers(2, gSkyPbo);
 	}
@@ -2836,7 +2953,7 @@ static bool ensureGLReady() {
 	gLocSceneTex = glfn.glGetUniformLocation(gTerrainProg, "uSceneTex");
 
 	// Optional: if this fails to build, structures simply keep the stock fog path.
-	gStructProg = buildProgram(STRUCT_VERT_SRC, STRUCT_FRAG_SRC);
+	gStructProg = buildProgram(STRUCT_VERT_SRC, STRUCT_FRAG_SRC, BLD_LIGHT_SRC, STRUCT_MAIN_SRC);
 	if (gStructProg) {
 		gLocStructHazeDist = glfn.glGetUniformLocation(gStructProg, "uHazeDist");
 		gLocStructVisDist = glfn.glGetUniformLocation(gStructProg, "uVisDist");
@@ -2853,6 +2970,8 @@ static bool ensureGLReady() {
 		gLocStructMat = glfn.glGetUniformLocation(gStructProg, "uMat");
 		gLocStructSunReal = glfn.glGetUniformLocation(gStructProg, "uSunReal");
 		gLocStructShine = glfn.glGetUniformLocation(gStructProg, "uShine");
+		gLocStructBloomOut = glfn.glGetUniformLocation(gStructProg, "uBloomOut");
+		gLocStructLamps = glfn.glGetUniformLocation(gStructProg, "uLamps");
 		gMatUploaded = 0; // a new program holds no materials yet
 		gLocStructAtSeed = glfn.glGetUniformLocation(gStructProg, "uAtSeed");
 		gLocStructAtCount = glfn.glGetUniformLocation(gStructProg, "uAtCount");
@@ -2867,7 +2986,7 @@ static bool ensureGLReady() {
 		glfn.glUniform1i(glfn.glGetUniformLocation(gStructProg, "uRelief"), 7);
 		glfn.glUseProgram((GLuint)prevProg);
 	}
-	gShapeProg = buildProgram(NULL, SHAPE_FRAG_SRC);
+	gShapeProg = buildProgram(NULL, SHAPE_FRAG_SRC, BLD_LIGHT_SRC, SHAPE_MAIN_SRC);
 	if (gShapeProg) {
 		gLocShapeSkyWeight = glfn.glGetUniformLocation(gShapeProg, "uSkyWeight");
 		gLocShapeVpOrigin = glfn.glGetUniformLocation(gShapeProg, "uViewportOrigin");
@@ -2875,6 +2994,12 @@ static bool ensureGLReady() {
 		gLocShapeRelief = glfn.glGetUniformLocation(gShapeProg, "uReliefStrength");
 		gLocShapeDebug = glfn.glGetUniformLocation(gShapeProg, "uBldDebug");
 		gLocShapeHasHaze = glfn.glGetUniformLocation(gShapeProg, "uHasHaze");
+		gLocShapeSunEye = glfn.glGetUniformLocation(gShapeProg, "uSunEye");
+		gLocShapeUpEye = glfn.glGetUniformLocation(gShapeProg, "uUpEye");
+		gLocShapeSunOn = glfn.glGetUniformLocation(gShapeProg, "uSunOn");
+		gLocShapeSunReal = glfn.glGetUniformLocation(gShapeProg, "uSunReal");
+		gLocShapeShine = glfn.glGetUniformLocation(gShapeProg, "uShine");
+		gLocShapeMat = glfn.glGetUniformLocation(gShapeProg, "uMat");
 		GLint prevProg = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
 		glfn.glUseProgram(gShapeProg);
@@ -4046,6 +4171,110 @@ static const char* kFxaaFS =
 "    fragColor = vec4(texture(uTex, uv + (horz ? vec2(0.0, stepLen) : vec2(stepLen, 0.0)) * o).rgb, 1.0);\n"
 "}\n";
 
+// Sharpening after FXAA (or alone): the contrast-adaptive kernel of AMD FidelityFX CAS (MIT licence,
+// GPUOpen-Effects/FidelityFX-CAS, ffx_cas.h, the non-scaling path). Each channel's negative cross weight shrinks as the
+// 3x3 neighbourhood nears black or white, so flat areas stay exact and strong edges (FXAA's, a glow's) gain no halo.
+static const char* kSharpFS =
+"#version 330 compatibility\n"
+"uniform sampler2D uTex;\n"
+"uniform vec2 uRcp;\n"
+"uniform vec2 uOrigin;\n"
+"uniform float uSharp;\n" // 0..1
+"out vec4 fragColor;\n"
+"vec3 at(vec2 uv, int x, int y) { return texture(uTex, uv + vec2(x, y) * uRcp).rgb; }\n"
+"void main() {\n"
+"    vec2 uv = (gl_FragCoord.xy - uOrigin) * uRcp;\n"
+"    vec3 a = at(uv, -1, 1), b = at(uv, 0, 1), c = at(uv, 1, 1);\n"
+"    vec3 d = at(uv, -1, 0), e = at(uv, 0, 0), f = at(uv, 1, 0);\n"
+"    vec3 g = at(uv, -1, -1), h = at(uv, 0, -1), i = at(uv, 1, -1);\n"
+"    vec3 mn = min(min(min(d, e), min(f, b)), h), mx = max(max(max(d, e), max(f, b)), h);\n"
+"    mn += min(mn, min(min(a, c), min(g, i)));\n"
+"    mx += max(mx, max(max(a, c), max(g, i)));\n"
+"    vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0));\n"
+"    vec3 w = amp * (-1.0 / mix(8.0, 5.0, uSharp));\n"
+"    fragColor = vec4(clamp((e + w * (b + d + f + h)) / (1.0 + 4.0 * w), 0.0, 1.0), 1.0);\n"
+"}\n";
+
+static bool ensureSharpen() {
+	if (gSharpProg) return true;
+	if (gSharpFailed) return false;
+	gSharpProg = buildProgram(kFxaaVS, kSharpFS);
+	if (!gSharpProg) {
+		gSharpFailed = true;
+		print("TangerineTrees: sharpening unavailable on this driver.");
+		return false;
+	}
+	gLocSharpTex = glfn.glGetUniformLocation(gSharpProg, "uTex");
+	gLocSharpRcp = glfn.glGetUniformLocation(gSharpProg, "uRcp");
+	gLocSharpOrigin = glfn.glGetUniformLocation(gSharpProg, "uOrigin");
+	gLocSharpAmount = glfn.glGetUniformLocation(gSharpProg, "uSharp");
+	return true;
+}
+
+// Bloom: the remastered buildings' glow cores (marked in the frame's alpha by the building shader, below 0.7) spill
+// light over whatever is around them on screen. Mode 0 shrinks the marked colour to a quarter of the view (an exact 4x4
+// box of texels, so a light moving by a pixel brightens its neighbours smoothly), mode 1 blurs it (a Gaussian along
+// uDir, run across and then down; sigma a fixed share of the view's height), mode 2 adds it to the frame. Without an alpha channel the
+// frame reads alpha 1 everywhere: nothing is marked and nothing changes.
+static const char* kBloomFS =
+"#version 330 compatibility\n"
+"uniform sampler2D uTex;\n"
+"uniform int uMode;\n"
+"uniform vec2 uDir;\n"     // blur direction in texels
+"uniform float uSigma;\n"  // blur sigma in texels
+"uniform vec2 uRcp;\n"     // composite: 1 / view size
+"uniform vec2 uOrigin;\n"  // composite: window position of the view's first pixel
+"uniform float uAmount;\n"
+"out vec4 fragColor;\n"
+"void main() {\n"
+"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+"    if (uMode == 0) {\n"
+"        ivec2 size = textureSize(uTex, 0);\n"
+"        vec3 sum = vec3(0.0);\n"
+"        for (int y = 0; y < 4; ++y)\n"
+"            for (int x = 0; x < 4; ++x) {\n"
+"                vec4 t = texelFetch(uTex, min(p * 4 + ivec2(x, y), size - 1), 0);\n"
+"                sum += t.rgb * clamp(1.0 - t.a / 0.7, 0.0, 1.0);\n"
+"            }\n"
+"        fragColor = vec4(sum / 16.0, 1.0);\n"
+"    } else if (uMode == 1) {\n"
+"        ivec2 size = textureSize(uTex, 0);\n"
+"        int r = int(ceil(uSigma * 3.0));\n"
+"        vec3 sum = vec3(0.0);\n"
+"        float wsum = 0.0;\n"
+"        for (int i = -r; i <= r; ++i) {\n"
+"            float w = exp(-0.5 * float(i * i) / (uSigma * uSigma));\n"
+"            sum += w * texelFetch(uTex, clamp(p + ivec2(uDir) * i, ivec2(0), size - 1), 0).rgb;\n"
+"            wsum += w;\n"
+"        }\n"
+"        fragColor = vec4(sum / wsum, 1.0);\n"
+"    } else if (uMode == 2) {\n"
+"        fragColor = vec4(texture(uTex, (gl_FragCoord.xy - uOrigin) * uRcp).rgb * uAmount, 1.0);\n"
+"    } else {\n" // debug: the mark's weight, from the view's copy
+"        fragColor = vec4(vec3(clamp(1.0 - texelFetch(uTex, ivec2(gl_FragCoord.xy - uOrigin), 0).a / 0.7, 0.0, 1.0)), 1.0);\n"
+"    }\n"
+"}\n";
+
+static bool ensureBloom() {
+	if (gBloomProg) return true;
+	if (gBloomFailed) return false;
+	gBloomProg = buildProgram(kFxaaVS, kBloomFS);
+	if (gBloomProg) glfn.glGenFramebuffers(1, &gBloomFbo);
+	if (!gBloomProg || !gBloomFbo) {
+		gBloomFailed = true;
+		print("TangerineTrees: bloom unavailable on this driver.");
+		return false;
+	}
+	gLocBloomTex = glfn.glGetUniformLocation(gBloomProg, "uTex");
+	gLocBloomMode = glfn.glGetUniformLocation(gBloomProg, "uMode");
+	gLocBloomDir = glfn.glGetUniformLocation(gBloomProg, "uDir");
+	gLocBloomSigma = glfn.glGetUniformLocation(gBloomProg, "uSigma");
+	gLocBloomRcp = glfn.glGetUniformLocation(gBloomProg, "uRcp");
+	gLocBloomOrigin = glfn.glGetUniformLocation(gBloomProg, "uOrigin");
+	gLocBloomAmount = glfn.glGetUniformLocation(gBloomProg, "uAmount");
+	return true;
+}
+
 static bool ensureFxaa() {
 	if (gFxaaProg) return true;
 	if (gFxaaFailed) return false;
@@ -4061,10 +4290,13 @@ static bool ensureFxaa() {
 	return true;
 }
 
-// Filters the window rectangle x, y, w, h (GL window coordinates, origin bottom left) of the current draw buffer.
-// Restores every state it touches.
+// Filters the window rectangle x, y, w, h (GL window coordinates, origin bottom left) of the current draw buffer:
+// FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then bloom (gBloom > 0) added over it. Restores every
+// state it touches.
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
-	if (w < 16 || h < 16 || !ensureFxaa()) return;
+	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
+	const bool bloom = gBloom > 0.0f && ensureBloom();
+	if (w < 16 || h < 16 || !(fxaa || sharpen || bloom)) return;
 	GLint prevProgram = 0, prevVao = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevSampler = 0;
 	GLint prevReadFbo = 0, prevDrawFbo = 0, prevReadBuf = GL_BACK, prevDrawBuf = GL_BACK;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
@@ -4102,7 +4334,6 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
 
 	// Draw it back filtered: no depth, blend or test of any kind; colour only, alpha kept.
 	glDisable(GL_DEPTH_TEST);
@@ -4119,17 +4350,101 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
 	glViewport(x, y, w, h);
-	glfn.glUseProgram(gFxaaProg);
 	glfn.glBindVertexArray(0);
-	glfn.glUniform1i(gLocFxaaTex, 7);
-	glfn.glUniform2f(gLocFxaaRcp, 1.0f / (float)w, 1.0f / (float)h);
-	glfn.glUniform2f(gLocFxaaOrigin, (float)x, (float)y);
-	glBegin(GL_QUADS);
-	glVertex2f(-1.0f, -1.0f);
-	glVertex2f(1.0f, -1.0f);
-	glVertex2f(1.0f, 1.0f);
-	glVertex2f(-1.0f, 1.0f);
-	glEnd();
+	auto fullScreen = []() {
+		glBegin(GL_QUADS);
+		glVertex2f(-1.0f, -1.0f);
+		glVertex2f(1.0f, -1.0f);
+		glVertex2f(1.0f, 1.0f);
+		glVertex2f(-1.0f, 1.0f);
+		glEnd();
+	};
+	bool copied = false; // TEX_ID_FXAA holds the view (its alpha, the bloom mark, is never changed by these passes)
+	if (fxaa) {
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		copied = true;
+		glfn.glUseProgram(gFxaaProg);
+		glfn.glUniform1i(gLocFxaaTex, 7);
+		glfn.glUniform2f(gLocFxaaRcp, 1.0f / (float)w, 1.0f / (float)h);
+		glfn.glUniform2f(gLocFxaaOrigin, (float)x, (float)y);
+		fullScreen();
+	}
+	if (sharpen) {
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		copied = true;
+		glfn.glUseProgram(gSharpProg);
+		glfn.glUniform1i(gLocSharpTex, 7);
+		glfn.glUniform2f(gLocSharpRcp, 1.0f / (float)w, 1.0f / (float)h);
+		glfn.glUniform2f(gLocSharpOrigin, (float)x, (float)y);
+		glfn.glUniform1f(gLocSharpAmount, (std::min)(gSharpen, 1.0f));
+		fullScreen();
+	}
+	if (bloom) {
+		if (!copied) glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		const GLint bw = w / 4, bh = h / 4;
+		bool ok = true;
+		if (gBloomW != bw || gBloomH != bh) {
+			for (GLuint id : { TEX_ID_BLOOM_A, TEX_ID_BLOOM_B }) {
+				{
+					ScopedGlUploadState glGuard;
+					glfn.glActiveTexture(GL_TEXTURE7);
+					glBindTexture(GL_TEXTURE_2D, id);
+					glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bw, bh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+				}
+				glfn.glActiveTexture(GL_TEXTURE7);
+				glBindTexture(GL_TEXTURE_2D, id);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+			}
+			gBloomW = bw;
+			gBloomH = bh;
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gBloomFbo);
+			glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX_ID_BLOOM_A, 0);
+			ok = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+			if (!ok) {
+				gBloomFailed = true;
+				print("TangerineTrees: bloom unavailable on this driver (render target).");
+			}
+		}
+		if (ok) {
+			glfn.glUseProgram(gBloomProg);
+			glfn.glUniform1i(gLocBloomTex, 7);
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gBloomFbo);
+			glViewport(0, 0, bw, bh);
+			// The view's glow, shrunk: TEX_ID_FXAA -> A; blurred across: A -> B; and down: B -> A.
+			auto step = [&](GLuint src, GLuint dst, int mode, float dx, float dy) {
+				glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+				glBindTexture(GL_TEXTURE_2D, src);
+				glfn.glUniform1i(gLocBloomMode, mode);
+				glfn.glUniform2f(gLocBloomDir, dx, dy);
+				fullScreen();
+			};
+			glfn.glUniform1f(gLocBloomSigma, (std::max)(1.0f, bh * 0.015f)); // 16 px at 1080
+			step(TEX_ID_FXAA, TEX_ID_BLOOM_A, 0, 0.0f, 0.0f);
+			step(TEX_ID_BLOOM_A, TEX_ID_BLOOM_B, 1, 1.0f, 0.0f);
+			step(TEX_ID_BLOOM_B, TEX_ID_BLOOM_A, 1, 0.0f, 1.0f);
+			// Added over the view, colour only.
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+			glViewport(x, y, w, h);
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_BLOOM_A);
+			glfn.glUniform1i(gLocBloomMode, 2);
+			glfn.glUniform2f(gLocBloomRcp, 1.0f / (float)(bw * 4), 1.0f / (float)(bh * 4));
+			glfn.glUniform2f(gLocBloomOrigin, (float)x, (float)y);
+			glfn.glUniform1f(gLocBloomAmount, gBloomDebug == 2 ? 1.0f : gBloom);
+			if (gBloomDebug == 1) { // the marks alone, white on black
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+				glfn.glUniform1i(gLocBloomMode, 3);
+			} else if (gBloomDebug != 2) { // 2: the bloom alone, in place of the view
+				glEnable(GL_BLEND);
+				glBlendFunc(GL_ONE, GL_ONE);
+			}
+			fullScreen();
+		}
+	}
 
 	glfn.glUseProgram((GLuint)prevProgram);
 	glfn.glBindVertexArray((GLuint)prevVao);
@@ -4137,6 +4452,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	if (prevSampler) glfn.glBindSampler(7, (GLuint)prevSampler);
 	glReadBuffer((GLenum)prevReadBuf);
 	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFbo);
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
 	glPopAttrib();
 	glfn.glActiveTexture((GLenum)prevActive);
 }
@@ -4665,6 +4981,31 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 // across that draw. The engine caches its active unit, so each half restores the unit it found.
 struct StructFogState { GLint program, tex6, sampler6, tex7, sampler7; bool relief; };
 
+// The structure program's bloom mark: whether this building may mark at all, and whether the uniform is on now.
+static bool gStructMarkable = false, gStructBloomOut = false;
+
+// A bloom mark is written as the fragment's alpha, so only where alpha lands as is: no alpha test, alpha writes on,
+// blend off or replacing (a translucent material would read the mark as its opacity).
+static bool bloomMarkAllowed() {
+	if (glIsEnabled(GL_ALPHA_TEST)) return false;
+	GLboolean mask[4] = {};
+	glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+	GLint src = GL_ONE, dst = GL_ZERO;
+	if (glIsEnabled(GL_BLEND)) {
+		glGetIntegerv(GL_BLEND_SRC_ALPHA, &src);
+		glGetIntegerv(GL_BLEND_DST_ALPHA, &dst);
+	}
+	return mask[3] && src == GL_ONE && dst == GL_ZERO;
+}
+
+// Per building batch, with the structure program bound: follows the material state the engine set for this batch.
+static void updateStructBloomMark() {
+	const bool on = gStructMarkable && bloomMarkAllowed();
+	if (on == gStructBloomOut) return;
+	gStructBloomOut = on;
+	glfn.glUniform1f(gLocStructBloomOut, on ? 1.0f : 0.0f);
+}
+
 // fogSync: the world haze sync is live, so fog may turn to sky. relief: a swapped building texture may be drawn; then
 // the program also runs without a sky snapshot, with fog left at the engine's own colour.
 // shape: one shape (elevator) batch with gShapeProg instead; hazed: the batch carries the engine's haze layer.
@@ -4712,24 +5053,6 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	glfn.glActiveTexture((GLenum)active);
 
 	const float k = 1.0f - (std::max)(0.0f, (std::min)(1.0f, gSkyBlend));
-	if (shape) {
-		glfn.glUseProgram(gShapeProg);
-		glfn.glUniform1f(gLocShapeSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f);
-		glfn.glUniform1f(gLocShapeRelief, relief ? gBldRelief : 0.0f);
-		glfn.glUniform1f(gLocShapeDebug, gBldDebug == 1 ? 1.0f : 0.0f);
-		glfn.glUniform1f(gLocShapeHasHaze, hazed ? 1.0f : 0.0f);
-		glfn.glUniform2f(gLocShapeVpOrigin, (float)vp[0], (float)vp[1]);
-		glfn.glUniform2f(gLocShapeVpSize, (float)vp[2], (float)vp[3]);
-		return true;
-	}
-	glfn.glUseProgram(gStructProg);
-	glfn.glUniform1f(gLocStructHazeDist, hazeDist);
-	glfn.glUniform1f(gLocStructVisDist, visDist);
-	glfn.glUniform3f(gLocStructHazeColor, haze[0], haze[1], haze[2]);
-	glfn.glUniform1f(gLocStructSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f); // same blend as the terrain's far layer
-	glfn.glUniform1f(gLocStructReliefStrength, relief ? gBldRelief : 0.0f);
-	glfn.glUniform1f(gLocStructGlowStrength, relief ? gBldGlow : 0.0f);
-	glfn.glUniform1f(gLocStructBldDebug, (float)gBldDebug);
 	// Sun-facing relief: the map's sun (else the terrain's fixed one) and world up, turned into the camera's space.
 	const bool sunOn = relief && gBldNormals && gViewTick.QuadPart && gSkySnapFreq.QuadPart > 0 &&
 		(now.QuadPart - gViewTick.QuadPart) * 4 <= gSkySnapFreq.QuadPart;
@@ -4743,15 +5066,49 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 			sunReal = true;
 		}
 	}
+	const float* r = gViewRot;
+	const float sunEye[3] = { r[0] * sun[0] + r[3] * sun[1] + r[6] * sun[2],
+		r[1] * sun[0] + r[4] * sun[1] + r[7] * sun[2], r[2] * sun[0] + r[5] * sun[1] + r[8] * sun[2] };
+	if (shape) {
+		glfn.glUseProgram(gShapeProg);
+		glfn.glUniform1f(gLocShapeSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f);
+		glfn.glUniform1f(gLocShapeRelief, relief ? gBldRelief : 0.0f);
+		glfn.glUniform1f(gLocShapeDebug, (float)gBldDebug);
+		glfn.glUniform1f(gLocShapeHasHaze, hazed ? 1.0f : 0.0f);
+		glfn.glUniform2f(gLocShapeVpOrigin, (float)vp[0], (float)vp[1]);
+		glfn.glUniform2f(gLocShapeVpSize, (float)vp[2], (float)vp[3]);
+		glfn.glUniform3f(gLocShapeSunEye, sunEye[0], sunEye[1], sunEye[2]);
+		glfn.glUniform3f(gLocShapeUpEye, r[6], r[7], r[8]);
+		glfn.glUniform1f(gLocShapeSunOn, sunOn ? 1.0f : 0.0f);
+		glfn.glUniform1f(gLocShapeSunReal, sunReal ? 1.0f : 0.0f);
+		glfn.glUniform1f(gLocShapeShine, gBldShine);
+		if (gShapeMatUploaded != gMatVersion) {
+			glfn.glUniform4fv(gLocShapeMat, 64, gMatCode);
+			gShapeMatUploaded = gMatVersion;
+		}
+		return true;
+	}
+	glfn.glUseProgram(gStructProg);
+	glfn.glUniform1f(gLocStructHazeDist, hazeDist);
+	glfn.glUniform1f(gLocStructVisDist, visDist);
+	glfn.glUniform3f(gLocStructHazeColor, haze[0], haze[1], haze[2]);
+	glfn.glUniform1f(gLocStructSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f); // same blend as the terrain's far layer
+	glfn.glUniform1f(gLocStructReliefStrength, relief ? gBldRelief : 0.0f);
+	glfn.glUniform1f(gLocStructGlowStrength, relief ? gBldGlow : 0.0f);
+	glfn.glUniform1f(gLocStructBldDebug, (float)gBldDebug);
 	glfn.glUniform1f(gLocStructSunReal, sunReal ? 1.0f : 0.0f);
 	glfn.glUniform1f(gLocStructShine, gBldShine);
+	// Bloom mark only where alpha is written as is. The state here is what the previous draw left: the engine sets
+	// each material's blend and alpha test just before its batch, so the flush hook checks again per batch.
+	gStructMarkable = relief && gBloom > 0.0f;
+	gStructBloomOut = gStructMarkable && bloomMarkAllowed();
+	glfn.glUniform1f(gLocStructBloomOut, gStructBloomOut ? 1.0f : 0.0f);
+	glfn.glUniform1f(gLocStructLamps, gBldLamps ? 1.0f : 0.0f);
 	if (gMatUploaded != gMatVersion) {
 		glfn.glUniform4fv(gLocStructMat, 64, gMatCode);
 		gMatUploaded = gMatVersion;
 	}
-	const float* r = gViewRot;
-	glfn.glUniform3f(gLocStructSunEye, r[0] * sun[0] + r[3] * sun[1] + r[6] * sun[2],
-		r[1] * sun[0] + r[4] * sun[1] + r[7] * sun[2], r[2] * sun[0] + r[5] * sun[1] + r[8] * sun[2]);
+	glfn.glUniform3f(gLocStructSunEye, sunEye[0], sunEye[1], sunEye[2]);
 	glfn.glUniform3f(gLocStructUpEye, r[6], r[7], r[8]);
 	glfn.glUniform1f(gLocStructSunOn, sunOn ? 1.0f : 0.0f);
 	glfn.glUniform1i(gLocStructAtCount, relief && antiTile ? gAtCount : 0);
@@ -4794,6 +5151,92 @@ static bool gBldSupported = false;     // the engine code above matches 1.40
 static bool gBldEnabled = true;        // TangerineTrees::SetBuildings
 static unsigned gStructDraws[2] = {};  // interior draws without / with the structure shader, since the last Info
 static unsigned gShapeDraws[2] = {};   // elevator batches without / with the shape shader, since the last Info
+static unsigned gFieldDraws = 0;       // force field batches marked for bloom, since the last Info
+static GLint gFieldBlend[2] = {};      // the last marked batch's colour blend factors
+static unsigned gFxDraws = 0;          // effect batches marked for bloom, since the last Info
+static char gFxSeen[24][24] = {};      // effect model names met, for Info; first character '*' when it glows
+static int gFxSeenCount = 0;
+
+// Force fields glow: while one draws, only the alpha blend factors change, to ZERO, ZERO, so every pixel it covers
+// leaves alpha 0, the bloom pass's full mark; its colour blends as stock. Nothing changes when bloom is off or alpha
+// is not written. endFieldMark puts back the factors read here.
+// cover (effects: beams, trails, explosions, jets): a blended batch marks by its coverage instead, alpha times
+// (1 - source alpha), so a quad's clear texels leave the mark as it was; an unblended one is blended ONE, ZERO and marks
+// fully; one that darkens (source factor ZERO) is not marked.
+// k (bloom.csv strength, covered effects only): below 1 the source alpha factor is CONSTANT_ALPHA with the blend
+// colour's alpha at 0.7 * (1 - k), so a fully covering texel leaves that mark instead of 0; 0 marks nothing.
+struct FieldMarkState { GLint src, dst, srcA, dstA; GLboolean blend; bool constant; GLfloat color[4]; };
+static bool beginFieldMark(FieldMarkState& st, bool cover = false, float k = 1.0f) {
+	GLboolean mask[4] = {};
+	glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+	if (gBloom <= 0.0f || !glfn.hasSeparateBlend || !mask[3] || k <= 0.0f) return false;
+	st.blend = glIsEnabled(GL_BLEND);
+	if (!st.blend && !cover) return false;
+	glGetIntegerv(GL_BLEND_SRC_RGB, &st.src);
+	glGetIntegerv(GL_BLEND_DST_RGB, &st.dst);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st.srcA);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &st.dstA);
+	if (st.blend && cover && st.src == GL_ZERO) return false;
+	st.constant = cover && k < 1.0f && glfn.glBlendColor;
+	const GLenum srcA = st.constant ? GL_CONSTANT_ALPHA : GL_ZERO;
+	if (st.constant) {
+		glGetFloatv(GL_BLEND_COLOR, st.color);
+		glfn.glBlendColor(st.color[0], st.color[1], st.color[2], 0.7f * (1.0f - k));
+	}
+	if (!st.blend) {
+		glEnable(GL_BLEND);
+		glfn.glBlendFuncSeparate(GL_ONE, GL_ZERO, srcA, GL_ZERO);
+	} else {
+		glfn.glBlendFuncSeparate(st.src, st.dst, srcA, cover ? GL_ONE_MINUS_SRC_ALPHA : GL_ZERO);
+	}
+	if (cover) {
+		++gFxDraws;
+	} else {
+		gFieldBlend[0] = st.src;
+		gFieldBlend[1] = st.dst;
+		++gFieldDraws;
+	}
+	return true;
+}
+static void endFieldMark(const FieldMarkState& st) {
+	glfn.glBlendFuncSeparate(st.src, st.dst, st.srcA, st.dstA);
+	if (!st.blend) glDisable(GL_BLEND);
+	if (st.constant) glfn.glBlendColor(st.color[0], st.color[1], st.color[2], st.color[3]);
+}
+
+// bloom.csv rows, for effects: model file names (no folder or ".dts") and the names of the effects without a model,
+// FX_HOOKS[].name. Read with the building list; unlisted effects bloom fully.
+static std::vector<std::pair<std::string, float>> gFxBloom;
+static float fxBloomStrength(const char* name, size_t n) {
+	for (const auto& row : gFxBloom)
+		if (row.first.size() == n && _strnicmp(row.first.c_str(), name, n) == 0) return row.second;
+	return 1.0f;
+}
+
+// The stock models drawn whole as glowing effects: explosions, projectiles and their trails, jet flames, shield hits.
+// Smoke, dust, steam, shells and grenades are left out. Matched on the model's file name, without folder or ".dts".
+static const char* const GLOW_SHAPES[] = {
+	"bluex", "chainspk", "discb", "enbolt", "enex", "fiery", "flash_large", "flash_medium", "flash_small", "fusionbolt",
+	"fusionex", "hflame", "laserhit", "lflame", "mflame", "mortarex", "plasmabolt", "plasmaex", "plasmatrail",
+	"plastrail", "pulse", "shield", "shield_large", "shield_medium", "shockwave", "shockwave_large", "shotgunbolt",
+	"shotgunex", "tumult_large", "tumult_medium", "tumult_small", "zap", "zap_5",
+};
+// The model's name without folder or ".dts": base and n.
+static void shapeBaseName(const char* path, const char*& base, size_t& n) {
+	base = path;
+	for (const char* p = path; *p; ++p)
+		if (*p == '/' || *p == '\\') base = p + 1;
+	n = strlen(base);
+	if (n > 4 && _stricmp(base + n - 4, ".dts") == 0) n -= 4;
+}
+static bool glowShapeName(const char* path) {
+	const char* base;
+	size_t n;
+	shapeBaseName(path, base, n);
+	for (const char* g : GLOW_SHAPES)
+		if (strlen(g) == n && _strnicmp(base, g, n) == 0) return true;
+	return false;
+}
 
 // Only the references of every master stay loaded. Tribes has a 2 GB address space and all 170 decoded masters took
 // 820 MB of it, which starved the terrain's own decode (it crashed AntHill). A master is decoded on a worker thread
@@ -4808,11 +5251,15 @@ struct BldMaster {
 	std::vector<uint8_t> relief;            // BLD_RELIEF square, RGBA: RG = brightness slope, as height
 	int layer = -1;                         // its layer in TEX_ID_BLDRELIEF
 	bool glow = false;                      // relief BA hold a glow mask
+	bool glowWhole = false;                 // the mask covers the whole texture (a screen): models bloom it too
 	bool antiTile = false;                  // listed in antitile.csv: frame x, y, lock x, y, turns in at
 	float at[5] = {};
 	uint8_t mat = 0;                        // materials.csv: metal * 16 + roughness, each 0..15 (0 = not listed)
+	uint8_t bloomDim = 0;                   // bloom.csv: (1 - strength) * 100, so 0 = full bloom (not listed)
 	bool requested = false;                 // queued or being decoded
 	bool failed = false;                    // its master did not decode: never asked for again
+	bool clear = false;                     // see-through (an effect): its reference has alpha below 255, so it is
+	                                        // matched by colour times alpha and drawn with its own alpha, no relief
 };
 static const int BLD_RELIEF = 512;
 struct BldSwap {
@@ -4824,12 +5271,39 @@ struct BldSwap {
 	std::vector<int> lw, lh;
 	std::vector<std::vector<uint8_t>> px; // the engine's own levels, for the restore
 };
-struct BldLoad { std::string dir; std::vector<BldMaster> out; volatile LONG done; volatile LONG decoded; DWORD started; bool outOfMemory; };
+// Object lights (name.light.png, the stock frame): blinkers and dot lights whose whole texture is the light. The engine
+// binds each frame of a blink as its own texture, so a light found by the scan blooms by its bound frame: the "off"
+// frame (all clear) not at all, a dim one less. Its strength is the frame's brightness where it covers, times bloom.csv.
+struct BldLight { std::string name; int w = 0, h = 0; std::vector<uint8_t> rgba; float bright = 0.0f; };
+struct BldLoad { std::string dir; std::vector<BldMaster> out; std::vector<BldLight> lights; std::vector<std::pair<std::string, float>> fxBloom; volatile LONG done; volatile LONG decoded; DWORD started; bool outOfMemory; };
 // Masters to decode; out[k] carries name and reference size in, the decoded pixels out.
 struct BldDecode { std::string dir; std::vector<int> idx; std::vector<BldMaster> out; std::vector<uint8_t> ok; volatile LONG done; };
 struct BldPending { GLuint name; int master; std::vector<uint8_t> live; }; // matched, waiting for its master's decode
 static std::vector<BldMaster> gBldMasters;
 static std::vector<BldSwap> gBldSwaps;
+static std::vector<BldLight> gBldLights;
+static std::vector<std::pair<GLuint, float>> gLightTex; // engine textures found to be lights, with their strength
+static unsigned gLightDraws = 0;                         // light batches marked for bloom, since the last Info
+// The bloom strength of the light texture tex, 0 when it is not one (or Mode 5 is off: the list is emptied).
+static float lightBloom(GLuint tex) {
+	for (const auto& l : gLightTex) // ponytail: linear scan (a few dozen at most); a map if it shows in a profile
+		if (l.first == tex) return l.second;
+	return 0.0f;
+}
+// The light whose stock frame the w x h readback is (each channel within 8; colour ignored where both are clear).
+static int matchLight(const uint8_t* live, int w, int h) {
+	for (int k = 0; k < (int)gBldLights.size(); ++k) {
+		const BldLight& l = gBldLights[k];
+		if (l.w != w || l.h != h) continue;
+		bool same = true;
+		for (size_t i = 0; i < (size_t)w * h * 4 && same; i += 4) {
+			if (live[i + 3] < 8 && l.rgba[i + 3] < 8) continue;
+			for (int c = 0; c < 4 && same; ++c) same = abs((int)live[i + c] - (int)l.rgba[i + c]) <= 8;
+		}
+		if (same) return k;
+	}
+	return -1;
+}
 static BldLoad* gBldLoad = NULL;
 static bool gBldLoaded = false;
 static std::string gBldDir;
@@ -4847,6 +5321,7 @@ static int gBldLayers = 0;              // layers handed out
 static void dropBuildingSwaps(bool contextLost) { // forget, without GL: the names are dead or about to be reused
 	gBldSwaps.clear();
 	gBldPending.clear();
+	gLightTex.clear();
 	gBldScanned = 0;
 	gBldGeneration = INT_MIN;
 	if (contextLost) {
@@ -4857,11 +5332,14 @@ static void dropBuildingSwaps(bool contextLost) { // forget, without GL: the nam
 	}
 }
 
-static bool greyUnit(const uint8_t* rgba, size_t n, std::vector<float>& out) {
+// The image's brightness, zero mean and unit length. With clear, times alpha: the colour under clear pixels is
+// arbitrary (the engine's effect frames keep junk there), so it must not count.
+static bool greyUnit(const uint8_t* rgba, size_t n, std::vector<float>& out, bool clear = false) {
 	out.resize(n);
 	double mean = 0.0, ss = 0.0;
 	for (size_t i = 0; i < n; ++i) {
 		out[i] = 0.299f * rgba[i * 4] + 0.587f * rgba[i * 4 + 1] + 0.114f * rgba[i * 4 + 2];
+		if (clear) out[i] *= rgba[i * 4 + 3] / 255.0f;
 		mean += out[i];
 	}
 	mean /= (double)n;
@@ -4907,8 +5385,10 @@ static void resampleLuma(const uint8_t* img, int w, int h, std::vector<float>& o
 // The recognisable part of a master: its name and first reference.
 static bool makeBuildingRef(const std::string& name, const uint8_t* ref, int rw, int rh, BldMaster& m) {
 	if (rw <= 0 || rh <= 0) return false;
+	m.clear = false;
+	for (size_t i = 3; i < (size_t)rw * rh * 4 && !m.clear; i += 4) m.clear = ref[i] < 255;
 	m.refs.assign(1, {});
-	if (!greyUnit(ref, (size_t)rw * rh, m.refs[0])) return false;
+	if (!greyUnit(ref, (size_t)rw * rh, m.refs[0], m.clear)) return false;
 	m.name = name;
 	m.rw = rw; m.rh = rh;
 	return true;
@@ -4939,6 +5419,7 @@ static bool buildMasterPixels(const uint8_t* mas, int mw, int mh, BldMaster& m) 
 		m.mips.push_back(std::move(next));
 		w /= fx; h /= fy;
 	}
+	if (m.clear) return true; // effects are shapes: no relief (it would cost 1 MB a frame)
 	// Relief: brightness read as height, resampled (wrapping) to a BLD_RELIEF square. RG holds its slope per master
 	// pixel, 128 + 127 * slope / 32: a painted bevel (about 8 levels a pixel) gives a quarter of full scale.
 	const int n = BLD_RELIEF;
@@ -4986,6 +5467,9 @@ static void addBuildingGlow(const uint8_t* mask, int w, int h, BldMaster& m) {
 		m.relief[i * 4 + 3] = (uint8_t)lroundf((std::min)(255.0f, core[i]));
 	}
 	m.glow = true;
+	double sum = 0.0;
+	for (float v : core) sum += v;
+	m.glowWhole = sum >= 0.9 * 255.0 * core.size();
 }
 
 // One BLD_RELIEF layer per decoded master in TEX_ID_BLDRELIEF. Gives each newly decoded master a layer and uploads
@@ -4994,7 +5478,7 @@ static void addBuildingGlow(const uint8_t* mask, int w, int h, BldMaster& m) {
 static bool syncBuildingRelief() {
 	std::vector<int> added;
 	for (int i = 0; i < (int)gBldMasters.size(); ++i)
-		if (!gBldMasters[i].mips.empty() && gBldMasters[i].layer < 0) added.push_back(i);
+		if (!gBldMasters[i].mips.empty() && gBldMasters[i].layer < 0 && !gBldMasters[i].clear) added.push_back(i);
 	if (added.empty() && (gBldReliefTex || gBldLayers == 0)) return true;
 	if (!glfn.glTexImage3D || !glfn.glTexSubImage3D || !glfn.glGenerateMipmap) return false;
 	for (int i : added) {
@@ -5048,7 +5532,7 @@ static bool syncBuildingRelief() {
 // Another in-game copy of the master's texture; it must have the first reference's size.
 static bool addBuildingRef(BldMaster& m, const uint8_t* ref, int w, int h) {
 	std::vector<float> g;
-	if (w != m.rw || h != m.rh || !greyUnit(ref, (size_t)w * h, g)) return false;
+	if (w != m.rw || h != m.rh || !greyUnit(ref, (size_t)w * h, g, m.clear)) return false;
 	m.refs.push_back(std::move(g));
 	return true;
 }
@@ -5093,6 +5577,19 @@ static void loadBuildingMasters(BldLoad* job) {
 			}
 		fclose(fp);
 	}
+	// bloom.csv: name,strength (0..1), how strongly a texture's glow mask blooms; unlisted textures bloom fully.
+	std::map<std::string, uint8_t> bloomDims;
+	if (FILE* fp = fopen((job->dir + "\\bloom.csv").c_str(), "r")) {
+		char line[256], name[96];
+		float k = 1.0f;
+		while (fgets(line, sizeof(line), fp))
+			if (sscanf(line, "%95[^,],%f", name, &k) == 2 && isfinite(k)) {
+				k = (std::max)(0.0f, (std::min)(1.0f, k));
+				bloomDims[name] = (uint8_t)lroundf((1.0f - k) * 100.0f);
+				job->fxBloom.emplace_back(name, k);
+			}
+		fclose(fp);
+	}
 	WIN32_FIND_DATAA fd;
 	HANDLE f = FindFirstFileA((job->dir + "\\*.ref.png").c_str(), &fd);
 	if (f != INVALID_HANDLE_VALUE) {
@@ -5113,9 +5610,33 @@ static void loadBuildingMasters(BldLoad* job) {
 				if (at != antiTile.end()) { m.antiTile = true; std::copy(at->second.begin(), at->second.end(), m.at); }
 				auto mat = materials.find(name);
 				if (mat != materials.end()) m.mat = mat->second;
+				auto dim = bloomDims.find(name);
+				if (dim != bloomDims.end()) m.bloomDim = dim->second;
 				job->out.push_back(std::move(m));
 				InterlockedIncrement(&job->decoded);
 			}
+		} while (FindNextFileA(f, &fd));
+		FindClose(f);
+	}
+	f = FindFirstFileA((job->dir + "\\*.light.png").c_str(), &fd);
+	if (f != INVALID_HANDLE_VALUE) {
+		do {
+			const std::string file(fd.cFileName);
+			CachedImage img;
+			if (!decodeImageRgbaWic(wic, job->dir + "\\" + file, img) || img.w <= 0 || img.h <= 0) continue;
+			BldLight l;
+			l.name = file.substr(0, file.size() - 10);
+			l.w = img.w;
+			l.h = img.h;
+			l.rgba = std::move(img.rgba);
+			double lit = 0.0, cover = 0.0;
+			for (size_t i = 0; i < l.rgba.size(); i += 4) {
+				const double a = l.rgba[i + 3];
+				lit += a * (std::max)({ l.rgba[i], l.rgba[i + 1], l.rgba[i + 2] });
+				cover += a;
+			}
+			l.bright = cover > 0.0 ? (float)(lit / cover / 255.0) : 0.0f;
+			job->lights.push_back(std::move(l));
 		} while (FindNextFileA(f, &fd));
 		FindClose(f);
 	}
@@ -5134,7 +5655,7 @@ static DWORD WINAPI buildingDecodeWorker(LPVOID param) {
 				continue;
 			mas = CachedImage();
 			CachedImage glow;
-			if (decodeImageRgbaWic(wic, job->dir + "\\" + m.name + "_glow.png", glow) && glow.w > 0 && glow.h > 0)
+			if (!m.clear && decodeImageRgbaWic(wic, job->dir + "\\" + m.name + "_glow.png", glow) && glow.w > 0 && glow.h > 0)
 				addBuildingGlow(glow.rgba.data(), glow.w, glow.h, m);
 			job->ok[k] = 1;
 		} catch (...) {
@@ -5169,7 +5690,7 @@ static void evictBuildingMasters() {
 		std::vector<uint8_t>().swap(m.relief);
 		if (m.layer >= 0) gBldFreeLayers.push_back(m.layer);
 		m.layer = -1;
-		m.glow = false;
+		m.glow = m.glowWhole = false;
 	}
 }
 
@@ -5186,6 +5707,7 @@ static void pumpBuildingDecode() {
 			m.mips.swap(d.mips);
 			m.relief.swap(d.relief);
 			m.glow = d.glow;
+			m.glowWhole = d.glowWhole;
 		}
 		delete gBldDecode;
 		gBldDecode = NULL;
@@ -5200,6 +5722,7 @@ static void pumpBuildingDecode() {
 		m.name = gBldMasters[i].name;
 		m.rw = gBldMasters[i].rw;
 		m.rh = gBldMasters[i].rh;
+		m.clear = gBldMasters[i].clear;
 		job->out.push_back(std::move(m));
 	}
 	job->ok.assign(job->idx.size(), 0);
@@ -5242,14 +5765,18 @@ static bool swapBuildingTexture(GLuint name, const BldMaster& m, const std::vect
 	if (glGetError() != GL_NO_ERROR || s.px.empty()) return false;
 
 	double sl[3] = {}, sm[3] = {};
-	for (size_t i = 0; i < m.avg.size(); i += 4)
-		for (int c = 0; c < 3; ++c) { sl[c] += live[i + c]; sm[c] += m.avg[i + c]; }
+	for (size_t i = 0; i < m.avg.size(); i += 4) {
+		// a clear texture's colour counts where it shows: weighted by alpha
+		const double wl = m.clear ? live[i + 3] : 1.0, wm = m.clear ? m.avg[i + 3] : 1.0;
+		for (int c = 0; c < 3; ++c) { sl[c] += wl * live[i + c]; sm[c] += wm * m.avg[i + c]; }
+	}
 	uint8_t lut[3][256];
 	for (int c = 0; c < 3; ++c) {
 		const double g = sm[c] > 0.0 ? (std::max)(0.25, (std::min)(4.0, sl[c] / sm[c])) : 1.0;
 		for (int v = 0; v < 256; ++v) lut[c][v] = (uint8_t)(std::min)(255.0, v * g + 0.5);
 	}
-	// The structure shader finds the relief layer from alpha; the stock draw is opaque either way.
+	// The structure shader finds the relief layer from alpha; the stock draw is opaque either way. A clear master
+	// keeps its own alpha: the engine blends effects with it.
 	const uint8_t alpha = gBldReliefTex && m.layer >= 0 && m.layer < 254 ? (uint8_t)(254 - m.layer) : 255;
 	std::vector<uint8_t> buf;
 	for (size_t level = 0; level < m.mips.size(); ++level) {
@@ -5259,7 +5786,7 @@ static bool swapBuildingTexture(GLuint name, const BldMaster& m, const std::vect
 			buf[i] = lut[0][src[i]];
 			buf[i + 1] = lut[1][src[i + 1]];
 			buf[i + 2] = lut[2][src[i + 2]];
-			buf[i + 3] = alpha;
+			buf[i + 3] = m.clear ? src[i + 3] : alpha;
 		}
 		glTexImage2D(GL_TEXTURE_2D, (GLint)level, GL_RGBA8, (std::max)(1, m.mw >> level), (std::max)(1, m.mh >> level),
 			0, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
@@ -5317,6 +5844,8 @@ static void tickBuildings() {
 		}
 		if (InterlockedCompareExchange(&gBldLoad->done, 0, 0) == 0) return;
 		gBldMasters = std::move(gBldLoad->out);
+		gBldLights = std::move(gBldLoad->lights);
+		gFxBloom = std::move(gBldLoad->fxBloom);
 		const DWORD ms = GetTickCount() - gBldLoad->started;
 		const bool outOfMemory = gBldLoad->outOfMemory;
 		delete gBldLoad;
@@ -5340,12 +5869,12 @@ static void tickBuildings() {
 	{ // each relief layer's material, uploaded to the shader only when it changes
 		float codes[256] = {};
 		for (const BldMaster& m : gBldMasters)
-			if (m.layer >= 0 && m.layer < 256) codes[m.layer] = (float)m.mat;
+			if (m.layer >= 0 && m.layer < 256) codes[m.layer] = (float)m.mat + 256.0f * m.bloomDim;
 		if (memcmp(codes, gMatCode, sizeof(codes))) { memcpy(gMatCode, codes, sizeof(codes)); ++gMatVersion; }
 	}
 	const GLuint* names = NULL;
 	int count = 0;
-	if (gBldMasters.empty() || !readTexCache(gBldSurface, names, count)) return;
+	if ((gBldMasters.empty() && gBldLights.empty()) || !readTexCache(gBldSurface, names, count)) return;
 	if (*gTexGeneration != gBldGeneration || count < gBldScanned) {
 		dropBuildingSwaps(false); // flushed: the engine deleted every name
 		gBldGeneration = *gTexGeneration;
@@ -5398,19 +5927,28 @@ static void tickBuildings() {
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &fmt);
 		bool sized = false;
 		for (const BldMaster& m : gBldMasters) sized |= m.rw == w && m.rh == h;
+		for (const BldLight& l : gBldLights) sized |= l.w == w && l.h == h;
 		if (!sized || fmt != GL_RGBA8 || glGetError() != GL_NO_ERROR) continue;
 		live.resize((size_t)w * h * 4);
 		glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, live.data());
 		++readbacks;
+		if (glGetError() != GL_NO_ERROR) continue;
+		const int light = matchLight(live.data(), w, h);
+		if (light >= 0) { // it blooms by the stock frame's brightness, and is still swapped if it has a master
+			const BldLight& l = gBldLights[light];
+			const float k = l.bright * fxBloomStrength(l.name.c_str(), l.name.size());
+			if (k > 0.0f) gLightTex.emplace_back(name, k);
+		}
 		bool opaque = true;
 		for (size_t i = 3; i < live.size() && opaque; i += 4) opaque = live[i] == 255;
-		if (glGetError() != GL_NO_ERROR || !opaque || !greyUnit(live.data(), (size_t)w * h, grey)) continue;
+		// a see-through texture is an effect frame: only clear masters are compared with it, and the other way round
+		if (glGetError() != GL_NO_ERROR || !greyUnit(live.data(), (size_t)w * h, grey, !opaque)) continue;
 		// A true match correlates 1.000 on every map measured; look-alike textures reach 0.96.
 		int best = -1;
 		float bestCorr = 0.99f;
 		for (int k = 0; k < (int)gBldMasters.size(); ++k) {
 			const BldMaster& m = gBldMasters[k];
-			if (m.rw != w || m.rh != h) continue;
+			if (m.rw != w || m.rh != h || m.clear == opaque) continue;
 			for (const std::vector<float>& ref : m.refs) {
 				float c = 0.0f;
 				for (size_t i = 0; i < grey.size(); ++i) c += grey[i] * ref[i];
@@ -5435,10 +5973,56 @@ static void tickBuildings() {
 	glPopClientAttrib();
 }
 
+// Screens on models (display stands, pads) are drawn by the stock shape code, which the building shader's glow never
+// reaches. A batch whose texture is a swapped master with a whole-screen glow mask is marked for bloom at its bloom.csv
+// strength k: alpha factors (CONSTANT_ALPHA, ZERO), the blend colour's alpha set so the batch leaves 0.7 * (1 - k).
+// The swapped texture's own alpha is its relief layer code, 254 - layer, so the constant divides that out. Shapes
+// draw with blending on (Info's counts showed every screen batch blended), so the colour factors stay as they are; a
+// darkening batch (source factor ZERO) is not marked. endFieldMark and the saved blend colour put everything back.
+// Info counts, since the last Info, the batches drawn with a whole-screen master, by outcome: SCREEN_* below.
+enum { SCREEN_MARKED, SCREEN_BLOOM_OFF, SCREEN_NOT_WHOLE, SCREEN_NO_ALPHA, SCREEN_DARKENS, SCREEN_LAYERS, SCREEN_HAZED,
+	SCREEN_IN_BUILDING, SCREEN_OUTCOMES, SCREEN_NONE = SCREEN_OUTCOMES };
+static unsigned gScreenSeen[SCREEN_OUTCOMES] = {};
+struct ScreenMarkState { FieldMarkState fm; GLfloat color[4]; };
+static const BldMaster* screenMaster(GLuint tex) {
+	if (!tex) return NULL;
+	for (const BldSwap& s : gBldSwaps) // ponytail: linear scan of the swaps (dozens); a map if it ever shows in a profile
+		if (s.name == tex) return gBldMasters[s.master].glow ? &gBldMasters[s.master] : NULL;
+	return NULL;
+}
+// Returns SCREEN_MARKED when the mark is set (endScreenMark puts it back), else why not.
+static int beginScreenMark(ScreenMarkState& st, GLuint tex) {
+	const BldMaster* m = screenMaster(tex);
+	if (!m) return SCREEN_NONE;
+	if (gBloom <= 0.0f || !glfn.hasSeparateBlend || !glfn.glBlendColor) return SCREEN_BLOOM_OFF;
+	if (!m->glowWhole || m->layer < 0 || m->bloomDim >= 100) return SCREEN_NOT_WHOLE;
+	GLboolean mask[4] = {};
+	glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+	if (!mask[3]) return SCREEN_NO_ALPHA;
+	st.fm.constant = false; // the screen's own blend colour is saved in st.color
+	st.fm.blend = glIsEnabled(GL_BLEND);
+	glGetIntegerv(GL_BLEND_SRC_RGB, &st.fm.src);
+	glGetIntegerv(GL_BLEND_DST_RGB, &st.fm.dst);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st.fm.srcA);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &st.fm.dstA);
+	if (st.fm.blend && st.fm.src == GL_ZERO) return SCREEN_DARKENS;
+	glGetFloatv(GL_BLEND_COLOR, st.color);
+	const float target = 0.7f * m->bloomDim / 100.0f;
+	if (!st.fm.blend) glEnable(GL_BLEND);
+	glfn.glBlendFuncSeparate(st.fm.blend ? st.fm.src : GL_ONE, st.fm.blend ? st.fm.dst : GL_ZERO, GL_CONSTANT_ALPHA, GL_ZERO);
+	glfn.glBlendColor(0.0f, 0.0f, 0.0f, (std::min)(1.0f, target * 255.0f / (254 - m->layer)));
+	return SCREEN_MARKED;
+}
+static void endScreenMark(const ScreenMarkState& st) {
+	endFieldMark(st.fm);
+	glfn.glBlendColor(st.color[0], st.color[1], st.color[2], st.color[3]);
+}
+
 #ifndef TANGERINE_TEST
 // InteriorShape::RenderImage::render vtable hook: recolours fog only. Scoping, culling, geometry and the
 // stock fog amount are untouched, and any failed check leaves the stock draw exactly as it was.
 static void* gOrigInteriorRender = NULL;
+static bool gInStructure = false; // a building is drawing with the structure program; its batches pass the flush hook
 
 static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	StructFogState st;
@@ -5475,7 +6059,9 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 		((TerrainRenderFn)gOrigInteriorRender)(self, rc);
 		return;
 	}
+	gInStructure = true;
 	((TerrainRenderFn)gOrigInteriorRender)(self, rc);
+	gInStructure = false;
 	endStructureFog(st);
 }
 
@@ -5484,47 +6070,145 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 // MODULATE layer plus the optional haze layer (shadows, translucency), stays stock.
 static void* gOrigShapeRender = NULL;
 static void* gOrigSurfaceFlush = NULL;
-static bool gShapeFogSync = false, gShapeRelief = false, gInMoveable = false;
+static bool gShapeFogSync = false, gShapeRelief = false, gInMoveable = false, gInForceField = false;
 typedef void(__thiscall* SurfaceFlushFn)(void* self, int prim, int* idx, int* verts, int* normals, int* uvs,
 	int* colors, int* haze, int arrays);
 
 static void __fastcall hookShapeRender(void* self, void* /*edx*/, void* rc) {
 	// The main image sits at ShapeBase+0x2ac; Car keeps an array of these images elsewhere, so check the owner.
+	const char* owner = self ? (const char*)self - 0x2ac : NULL;
+	const bool moveable = owner && *(void* const*)owner == MOVEABLE_VTABLE;
+	// Force fields: in stock scripts the six DoorForceField datablocks are the only Moveables with isTranslucent, a byte
+	// at datablock +0xf4 (StaticBaseData::unpack) that StaticShape's query (0x004dde10) reads through owner +0x7e8.
+	const char* data = moveable ? *(const char* const*)(owner + 0x7e8) : NULL;
+	gInForceField = data && data[0xf4] != 0 && gMode > 0;
 	gShapeFogSync = gWorldHazeSync && gHasLastWrittenWorldHaze && !gSkyClamp;
 	gShapeRelief = gBldReliefTex && !gBldSwaps.empty();
 	const char* surface = rc ? *(const char* const*)rc : NULL;
 	const char* camera = rc ? *((const char* const*)rc + 1) : NULL;
-	if (!self || *(void* const*)((const char*)self - 0x2ac) != MOVEABLE_VTABLE || gMode != 5 ||
+	if (!moveable || gMode != 5 ||
 		!(gShapeFogSync || gShapeRelief) || !*GFX_HAS_VERTEX_ARRAYS || !*GFX_USE_VERTEX_ARRAYS ||
 		*GFX_MIN_ARRAY_INDICES > 0 || !surface || !camera || *(const int*)(camera + 0x04) != 0 ||
 		(*(void* const* const*)surface)[0x144 / 4] != SET_DEPTH_MODE || glIsEnabled(GL_FOG)) {
 		((TerrainRenderFn)gOrigShapeRender)(self, rc);
+		gInForceField = false;
 		return;
 	}
 	gInMoveable = true;
 	((TerrainRenderFn)gOrigShapeRender)(self, rc);
-	gInMoveable = false;
+	gInMoveable = gInForceField = false;
 }
+
+// Effects glow: each of these render images flushes its batches through drawSurfaceToBitmap before it returns, and
+// while one renders they are marked for bloom by coverage (beginFieldMark). 0-4 always glow: laser and repair beams,
+// lightning, swoosh trails, tracers (they draw through TS::PointArray). 5: fxRenderImage, the model of every explosion
+// and projectile (shape instance at +0x74); 6: TribesShadowRenderImage, which draws the jet flame (Player+0xd84, shape
+// instance at +0x88) and every shape's shadow. 5 and 6 glow only when the model is in GLOW_SHAPES. name: the
+// bloom.csv row of an effect without a model.
+struct FxHook { void** slot; const BYTE* orig; BYTE head[8]; int shapeAt; const char* name; };
+static const FxHook FX_HOOKS[] = {
+	{ (void**)0x0065e244, (const BYTE*)0x004c59e0, { 0x83, 0xec, 0x4c, 0x8b, 0x44, 0x24, 0x50, 0x53 }, -1, "beam" }, // laser beam
+	{ (void**)0x0065e47c, (const BYTE*)0x004c8910, { 0x81, 0xec, 0xcc, 0x00, 0x00, 0x00, 0x53, 0x8b }, -1, "lightning" },
+	{ (void**)0x0065e71c, (const BYTE*)0x004c9ee0, { 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00, 0x53, 0x8b }, -1, "repair" }, // repair beam
+	{ (void**)0x0065db90, (const BYTE*)0x004bdab0, { 0x83, 0xec, 0x44, 0x56, 0x8b, 0xf1, 0x80, 0x7e }, -1, "trail" }, // swoosh trail
+	{ (void**)0x0065dbd0, (const BYTE*)0x004c02c0, { 0x83, 0xec, 0x54, 0x53, 0x56, 0x8b, 0xf1, 0xd9 }, -1, "tracer" },
+	{ (void**)0x0064bcc8, (const BYTE*)0x00558b20, { 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0x53, 0x55 }, 0x74, NULL }, // fx model
+	{ (void**)0x00660328, (const BYTE*)0x00402150, { 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0x83, 0x49 }, 0x88, NULL }, // jet
+};
+static const int FX_HOOK_COUNT = sizeof(FX_HOOKS) / sizeof(FX_HOOKS[0]);
+static void* gOrigFxRender[FX_HOOK_COUNT] = {};
+static bool gInGlowFx = false;
+static float gFxBloomK = 1.0f; // the glowing effect's bloom.csv strength
+
+// The model file a shape instance draws: its resource (+0x94), whose name ResourceManager::lock reads at +0x28.
+static bool readShapeName(const char* inst, char* out, size_t len) {
+	__try {
+		const char* res = inst ? *(const char* const*)(inst + 0x94) : NULL;
+		const char* name = res ? *(const char* const*)(res + 0x28) : NULL;
+		if (!name) return false;
+		size_t i = 0;
+		for (; i + 1 < len && name[i]; ++i) out[i] = name[i];
+		out[i] = 0;
+		return i > 0;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
+// The effect model's bloom strength: 0 when it does not glow, else its bloom.csv strength (1 when unlisted).
+static float glowFxModel(const char* image, int shapeAt) {
+	char name[64];
+	if (!image || !readShapeName(*(const char* const*)(image + shapeAt), name, sizeof(name))) return 0.0f;
+	const bool glow = glowShapeName(name);
+	bool seen = false;
+	for (int i = 0; i < gFxSeenCount && !seen; ++i) seen = strcmp(gFxSeen[i] + 1, name) == 0;
+	if (!seen && gFxSeenCount < 24 && strlen(name) < 23) {
+		gFxSeen[gFxSeenCount][0] = glow ? '*' : ' ';
+		strcpy_s(gFxSeen[gFxSeenCount++] + 1, 23, name);
+	}
+	if (!glow) return 0.0f;
+	const char* base;
+	size_t n;
+	shapeBaseName(name, base, n);
+	return fxBloomStrength(base, n);
+}
+
+template <int I> static void __fastcall hookFxRender(void* self, void* /*edx*/, void* rc) {
+	const bool was = gInGlowFx;
+	const float wasK = gFxBloomK;
+	gFxBloomK = !(gMode > 0 && gBloom > 0.0f) ? 0.0f : FX_HOOKS[I].shapeAt < 0 ?
+		fxBloomStrength(FX_HOOKS[I].name, strlen(FX_HOOKS[I].name)) : glowFxModel((const char*)self, FX_HOOKS[I].shapeAt);
+	gInGlowFx = gFxBloomK > 0.0f;
+	((TerrainRenderFn)gOrigFxRender[I])(self, rc);
+	gInGlowFx = was;
+	gFxBloomK = wasK;
+}
+static void* const FX_HOOK_FNS[FX_HOOK_COUNT] = { (void*)hookFxRender<0>, (void*)hookFxRender<1>,
+	(void*)hookFxRender<2>, (void*)hookFxRender<3>, (void*)hookFxRender<4>, (void*)hookFxRender<5>,
+	(void*)hookFxRender<6> };
 
 // OpenGL::Surface::drawSurfaceToBitmap (0x00424790): uvs = four texcoord arrays {count, cap, -, -, data}, haze = the
 // per-vertex haze amounts (1 = none). Its layer count and haze test are repeated here exactly.
 static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int* idx, int* verts, int* normals,
 	int* uvs, int* colors, int* haze, int arrays) {
-	if (!gInMoveable) {
-		((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
-		return;
-	}
+	// Buildings: ITRRender::renderSurfacesOGLSP (0x004f8840) sets each material's state, then flushes here.
+	if (gInStructure) updateStructBloomMark();
 	const char* s = (const char*)self;
 	int layers = *(const int*)(s + 0x244) == *(const int*)(s + 0x180);
 	for (int i = 0; i < 4; ++i) layers += uvs[i * 5] != 0;
 	bool hazed = false;
 	for (int i = 0; i < haze[0] && !hazed; ++i) hazed = ((const float*)haze[4])[i] != 1.0f;
+	FieldMarkState fm;
+	// Object lights: one texture layer, no haze pass, outside buildings; marked by coverage like an effect, at the
+	// bound frame's strength, so the bloom blinks with the light.
+	const float lightK = gInForceField || gInGlowFx || gInStructure || layers != 1 || hazed ? 0.0f :
+		lightBloom(*(const GLuint*)(s + 0x244));
+	const bool marked = gInForceField ? beginFieldMark(fm) : gInGlowFx ? beginFieldMark(fm, true, gFxBloomK) :
+		lightK > 0.0f && beginFieldMark(fm, true, lightK);
+	if (marked && lightK > 0.0f) { --gFxDraws; ++gLightDraws; }
+	// Model screens: one texture layer, at +0x244 (drawSurfaceToBitmap binds it from there), and no haze pass, so
+	// the flush changes no blend state of its own while the mark is set.
+	ScreenMarkState sm;
+	int why = SCREEN_NONE;
+	if (!marked && screenMaster(*(const GLuint*)(s + 0x244)))
+		why = gInStructure ? SCREEN_IN_BUILDING : layers != 1 ? SCREEN_LAYERS : hazed ? SCREEN_HAZED :
+			beginScreenMark(sm, *(const GLuint*)(s + 0x244));
+	if (why != SCREEN_NONE) ++gScreenSeen[why];
+	const bool screen = why == SCREEN_MARKED;
+	if (!gInMoveable) {
+		((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
+		if (marked) endFieldMark(fm);
+		if (screen) endScreenMark(sm);
+		return;
+	}
 	StructFogState st;
 	const bool active = layers == 1 && *(const int*)(s + 0x264) == 1 /* MODULATE */ && *(const int*)(s + 0x154) == 0 &&
 		*(const int*)(s + 0x170) >= 2 && beginStructureFog(s, st, gShapeFogSync, gShapeRelief, true, hazed);
 	++gShapeDraws[active ? 1 : 0];
 	((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
 	if (active) endStructureFog(st);
+	if (marked) endFieldMark(fm);
+	if (screen) endScreenMark(sm);
 }
 
 // ITRInstance::setDetailByPixels (0x004f3890, "Box3F::contains" in the export) picks an interior's detail level from
@@ -5560,7 +6244,7 @@ static BYTE* const TS_HUD_CALL = (BYTE*)0x00557cb3;       // e8 rel32, after pus
 typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, int a, int* b, int* c);
 
 static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
-	if (gFxaa && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
+	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
 		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
 		// The top control (the canvas content) spans the window, so its extent is the window's size.
 		const char* p = (const char*)ctl;
@@ -5971,6 +6655,30 @@ static const char* __cdecl cmdSetFxaa(void*, int, int argc, const char** argv) {
 	return "True";
 }
 
+static const char* __cdecl cmdSetSharpen(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1.0f) return "False";
+	gSharpen = v;
+	print("TangerineTrees: sharpening = %s", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetBloom(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 4.0f) return "False";
+	gBloom = v;
+	print("TangerineTrees: bloom = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetBloomDebug(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v) || v < 0 || v > 2) return "False";
+	gBloomDebug = v;
+	print("TangerineTrees: bloom debug view = %s", v == 1 ? "glow marks" : v == 2 ? "bloom alone" : "off");
+	return "True";
+}
+
 static const char* __cdecl cmdSetTerrainDrop(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 0.5f) return "False";
@@ -6206,6 +6914,13 @@ static const char* __cdecl cmdSetBuildingShine(void*, int, int argc, const char*
 	char text[32];
 	snprintf(text, sizeof(text), "%.2f", gBldShine);
 	print("TangerineTrees: building shine = %s", text);
+	return "True";
+}
+
+static const char* __cdecl cmdSetBuildingLamps(void*, int, int argc, const char** argv) {
+	if (argc < 2 || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return "False";
+	gBldLamps = argv[1][0] == '1';
+	print("TangerineTrees: building lamp highlights %s", gBldLamps ? "on" : "off");
 	return "True";
 }
 
@@ -6458,6 +7173,8 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "atmofog") v = gAtmoFog;
 	else if (key == "mist") v = gMist ? 1.0f : 0.0f;
 	else if (key == "fxaa") v = gFxaa ? 1.0f : 0.0f;
+	else if (key == "sharpen") v = gSharpen;
+	else if (key == "bloom") v = gBloom;
 	else if (key == "antitile") v = gAntiTile ? 1.0f : 0.0f;
 	else if (key == "buildingnormals") v = gBldNormals ? 1.0f : 0.0f;
 	else if (key == "terraindrop") v = gTerrainDrop;
@@ -6466,9 +7183,23 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "picmip") v = gPicmip;
 	else if (key == "saturation") v = gSaturation;
 	else if (key == "shadowlift") v = gShadowLift;
+	else if (key == "skyambient") v = gSkyAmbient;
+	else if (key == "edges") v = gEdgeStrength;
+	else if (key == "worldhaze") v = gWorldHazeSync ? 1.0f : 0.0f;
+	else if (key == "skyclamp") v = gSkyClamp ? 1.0f : 0.0f;
+	else if (key == "bloomdebug") v = (float)gBloomDebug;
+	else if (key == "buildings") v = gBldEnabled ? 1.0f : 0.0f;
+	else if (key == "buildingrelief") v = gBldRelief;
+	else if (key == "buildingglow") v = gBldGlow;
+	else if (key == "buildingshine") v = gBldShine;
+	else if (key == "buildinglamps") v = gBldLamps ? 1.0f : 0.0f;
+	else if (key == "buildingdetail") v = gBldDetailRange;
+	else if (key == "buildingdebug") v = (float)gBldDebug;
 	else {
 		print("TangerineTrees::Get(enabled | preset | presetname | presetcount | aniso | detail | normals | lighting | "
-			"occlusion | skyblend | atmofog | mist | facets | polygrid | picmip | saturation | shadowlift)");
+			"occlusion | skyblend | atmofog | mist | fxaa | sharpen | bloom | bloomdebug | antitile | terraindrop | facets | "
+			"edges | polygrid | picmip | saturation | shadowlift | skyambient | worldhaze | skyclamp | buildings | "
+			"buildingrelief | buildingglow | buildingshine | buildinglamps | buildingnormals | buildingdetail | buildingdebug)");
 		return "";
 	}
 	snprintf(result, sizeof(result), "%g", v);
@@ -6512,10 +7243,19 @@ static void resetToDefaults() {
 	gAlpha = 0.55f;
 	gMist = true;
 	gFxaa = true;
+	gSharpen = 0.3f;
+	gBloom = 1.0f;
 	gAntiTile = true;
 	gTerrainDrop = kTerrainDropDefault;
 	gShowGrid = true;
 	gSkyClamp = false;
+	gBldEnabled = true;
+	gBldRelief = 1.0f;
+	gBldGlow = 1.0f;
+	gBldShine = 0.2f;
+	gBldLamps = true;
+	gBldNormals = true;
+	gBldDetailRange = 6.0f;
 	gSunDir[0] = -0.6124f;
 	gSunDir[1] = 0.3536f;
 	gSunDir[2] = 0.7071f;
@@ -6594,6 +7334,8 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	if (tryFloat("aniso", gAniso, 1.0f, 16.0f)) gAnisoDirty = true;
 	tryFloat("detail", gDetailStrength, 0.0f, 2.0f);
 	tryFloat("terraindrop", gTerrainDrop, 0.0f, 0.5f);
+	tryFloat("sharpen", gSharpen, 0.0f, 1.0f);
+	tryFloat("bloom", gBloom, 0.0f, 4.0f);
 	tryFloat("normals", gNormalStrength, 0.0f, 2.0f);
 	tryFloat("lighting", gLightingStrength, 0.0f, 2.0f);
 	tryFloat("occlusion", gOcclusionStrength, 0.0f, 2.0f);
@@ -6612,6 +7354,14 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryBool("fxaa", gFxaa);
 	tryBool("antitile", gAntiTile);
 	tryBool("grid", gShowGrid);
+	tryBool("skyclamp", gSkyClamp);
+	tryBool("buildings", gBldEnabled);
+	tryFloat("buildingrelief", gBldRelief, 0.0f, 4.0f);
+	tryFloat("buildingglow", gBldGlow, 0.0f, 4.0f);
+	tryFloat("buildingshine", gBldShine, 0.0f, 4.0f);
+	tryBool("buildinglamps", gBldLamps);
+	tryBool("buildingnormals", gBldNormals);
+	tryFloat("buildingdetail", gBldDetailRange, 1.0f, 64.0f);
 
 	auto itSun = kv.find("sundir");
 	if (itSun != kv.end()) {
@@ -6698,9 +7448,19 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gAlpha - 0.55f) > 1e-3f) fprintf(fp, "Alpha=%.2f\n", gAlpha);
 	if (!gMist) fprintf(fp, "Mist=false\n");
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
+	if (fabsf(gSharpen - 0.3f) > 1e-3f) fprintf(fp, "Sharpen=%.2f\n", gSharpen);
+	if (fabsf(gBloom - 1.0f) > 1e-3f) fprintf(fp, "Bloom=%.2f\n", gBloom);
 	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
 	if (fabsf(gTerrainDrop - kTerrainDropDefault) > 1e-5f) fprintf(fp, "TerrainDrop=%g\n", gTerrainDrop);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
+	if (gSkyClamp) fprintf(fp, "SkyClamp=true\n");
+	if (!gBldEnabled) fprintf(fp, "Buildings=false\n");
+	if (fabsf(gBldRelief - 1.0f) > 1e-3f) fprintf(fp, "BuildingRelief=%.2f\n", gBldRelief);
+	if (fabsf(gBldGlow - 1.0f) > 1e-3f) fprintf(fp, "BuildingGlow=%.2f\n", gBldGlow);
+	if (fabsf(gBldShine - 0.2f) > 1e-3f) fprintf(fp, "BuildingShine=%.2f\n", gBldShine);
+	if (!gBldLamps) fprintf(fp, "BuildingLamps=false\n");
+	if (!gBldNormals) fprintf(fp, "BuildingNormals=false\n");
+	if (fabsf(gBldDetailRange - 6.0f) > 1e-3f) fprintf(fp, "BuildingDetail=%.2f\n", gBldDetailRange);
 	if (fabsf(gSunDir[0] - (-0.6124f)) > 1e-3f || fabsf(gSunDir[1] - 0.3536f) > 1e-3f || fabsf(gSunDir[2] - 0.7071f) > 1e-3f)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
 	fclose(fp);
@@ -6804,6 +7564,25 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gBldDetailRange, gBldDetailPatched ? "" : " (unavailable)", gStructDraws[0], gStructDraws[1],
 		gShapeDraws[0], gShapeDraws[1]);
 	print("%s", line);
+	snprintf(line, sizeof(line), "  Force field batches marked for bloom: %u (blend 0x%x 0x%x)", gFieldDraws,
+		(unsigned)gFieldBlend[0], (unsigned)gFieldBlend[1]);
+	print("%s", line);
+	gFieldDraws = 0;
+	int n = snprintf(line, sizeof(line), "  Effect batches marked for bloom: %u | models met (* glows):", gFxDraws);
+	for (int i = 0; i < gFxSeenCount && n > 0 && n < (int)sizeof(line) - 30; ++i)
+		n += snprintf(line + n, sizeof(line) - n, " %s%s", gFxSeen[i][0] == '*' ? "*" : "", gFxSeen[i] + 1);
+	print("%s", line);
+	gFxDraws = 0;
+	snprintf(line, sizeof(line), "  Model screen batches: marked %u | not marked: bloom off %u, mask not whole %u, "
+		"no alpha %u, darkening %u, layers %u, hazed %u, in a building %u", gScreenSeen[SCREEN_MARKED],
+		gScreenSeen[SCREEN_BLOOM_OFF], gScreenSeen[SCREEN_NOT_WHOLE], gScreenSeen[SCREEN_NO_ALPHA],
+		gScreenSeen[SCREEN_DARKENS], gScreenSeen[SCREEN_LAYERS], gScreenSeen[SCREEN_HAZED], gScreenSeen[SCREEN_IN_BUILDING]);
+	print("%s", line);
+	memset(gScreenSeen, 0, sizeof(gScreenSeen));
+	snprintf(line, sizeof(line), "  Object lights: %u frames loaded, %u found, %u batches marked", (unsigned)gBldLights.size(),
+		(unsigned)gLightTex.size(), gLightDraws);
+	print("%s", line);
+	gLightDraws = 0;
 	if (!gBldLoaded) {
 		if (gBldLoad)
 			snprintf(line, sizeof(line), "  Buildings loading: %ld decoded in %lu ms", gBldLoad->decoded,
@@ -6845,6 +7624,9 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetFxaa", cmdSetFxaa, 0);
 	addCommand(console, 0, "TangerineTrees::SetAntiTile", cmdSetAntiTile, 0);
 	addCommand(console, 0, "TangerineTrees::SetTerrainDrop", cmdSetTerrainDrop, 0);
+	addCommand(console, 0, "TangerineTrees::SetSharpen", cmdSetSharpen, 0);
+	addCommand(console, 0, "TangerineTrees::SetBloom", cmdSetBloom, 0);
+	addCommand(console, 0, "TangerineTrees::SetBloomDebug", cmdSetBloomDebug, 0);
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);
@@ -6868,6 +7650,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetBuildingDebug", cmdSetBuildingDebug, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingNormals", cmdSetBuildingNormals, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingShine", cmdSetBuildingShine, 0);
+	addCommand(console, 0, "TangerineTrees::SetBuildingLamps", cmdSetBuildingLamps, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingDetail", cmdSetBuildingDetail, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
@@ -6935,6 +7718,16 @@ static void setup() {
 		installHook(SURFACE_FLUSH_SLOT, (void*)hookSurfaceFlush, gOrigSurfaceFlush) == HookFailed ||
 		installHook(SHAPE_RENDER_SLOT, (void*)hookShapeRender, gOrigShapeRender) == HookFailed)
 		print("TangerineTrees: elevator shading unavailable; elevators draw stock.");
+	int fxHooked = 0;
+	for (int i = 0; gOrigSurfaceFlush && i < FX_HOOK_COUNT; ++i)
+		fxHooked += isReadableMemoryRange(FX_HOOKS[i].orig, 8) && isReadableMemoryRange(FX_HOOKS[i].slot, sizeof(void*)) &&
+			*FX_HOOKS[i].slot == FX_HOOKS[i].orig && memcmp(FX_HOOKS[i].orig, FX_HOOKS[i].head, 8) == 0 &&
+			installHook(FX_HOOKS[i].slot, FX_HOOK_FNS[i], gOrigFxRender[i]) != HookFailed;
+	if (fxHooked < FX_HOOK_COUNT) {
+		char msg[96];
+		snprintf(msg, sizeof(msg), "TangerineTrees: %d of %d effect types glow with bloom.", fxHooked, FX_HOOK_COUNT);
+		print("%s", msg);
+	}
 	gBldDetailPatched = patchDetailCall();
 	if (!gBldDetailPatched) print("TangerineTrees: building detail range unavailable on this Tribes.exe.");
 	if (!patchTsHudCall()) print("TangerineTrees: FXAA unavailable on this Tribes.exe.");

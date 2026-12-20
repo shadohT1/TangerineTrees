@@ -144,17 +144,26 @@ static void testLogic() {
 		applyPresetInternal(6, false, true); // picmip
 		gSkyBlend = 0.62f;                   // custom override on top of preset
 		gAtmoFog = 1.25f;
+		gBldEnabled = false;                 // building and horizon settings the menu sets are kept too
+		gBldShine = 0.75f;
+		gBldDetailRange = 12.0f;
+		gBldLamps = false;
+		gSkyClamp = true;
 		const std::string iniPath = "Release\\test_tangerine_prefs.ini";
 		check(savePrefsToFile(iniPath), "savePrefsToFile writes clean .ini");
 
 		resetToDefaults();
 		check(gMode == 5 && gCurrentPreset == 0 && fabsf(gPicmip) < 1e-4f && fabsf(gAtmoFog - 1.0f) < 1e-3f,
 			"resetToDefaults restores balanced");
+		check(gBldEnabled && fabsf(gBldShine - 0.2f) < 1e-3f && gBldDetailRange == 6.0f && gBldLamps && !gSkyClamp,
+			"resetToDefaults restores the building and horizon settings");
 
 		check(loadPrefsFromFile(iniPath), "loadPrefsFromFile reads saved .ini");
 		check(gMode == 5 && gCurrentPreset == 6 && fabsf(gPicmip - 4.5f) < 1e-3f &&
 			fabsf(gSkyBlend - 0.62f) < 1e-3f && fabsf(gAtmoFog - 1.25f) < 1e-3f && fabsf(gSaturation - 0.52f) < 1e-3f,
 			"ini round-trip restores preset and fine-tune override");
+		check(!gBldEnabled && fabsf(gBldShine - 0.75f) < 1e-3f && gBldDetailRange == 12.0f && !gBldLamps && gSkyClamp,
+			"ini round-trip restores the building and horizon settings");
 
 		// Verify switching preset in .ini clears stale knobs cleanly
 		std::map<std::string, std::string> nextEntries;
@@ -938,6 +947,61 @@ static void testOpenGL() {
 		const float tint[3] = { 0.5f, 0.75f, 1.0f };
 		for (int c = 0; c < 3 && glows; ++c) glows = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(swapped[c] * tint[c])) <= 2;
 		check(glows, "Building glow: a glow-core texel keeps the lightmap's colour at full brightness");
+		// Bloom mark: the glow core leaves alpha 0 (full glow, no haze); with bloom off, or drawn blended (the mark
+		// would make the wall see-through), alpha stays 255.
+		const int markOn = px[(64 * 128 + 32) * 4 + 3];
+		const float bloomWas = gBloom;
+		gBloom = 0.0f;
+		drawRelief();
+		const int markOff = px[(64 * 128 + 32) * 4 + 3];
+		gBloom = 1.0f;
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		drawRelief();
+		glDisable(GL_BLEND);
+		const int markBlend = px[(64 * 128 + 32) * 4 + 3];
+		const uint8_t blendedRgb[3] = { px[(64 * 128 + 32) * 4], px[(64 * 128 + 32) * 4 + 1], px[(64 * 128 + 32) * 4 + 2] };
+		// bloom.csv strength 0.3 (dim 70 above the material code): the mark falls to 0.3, alpha 0.7 * 0.7; the colour
+		// and a material code below it (metal 1, roughness 1) are unchanged.
+		const uint8_t fullRgb[3] = { px[(64 * 128 + 32) * 4], px[(64 * 128 + 32) * 4 + 1], px[(64 * 128 + 32) * 4 + 2] };
+		gMatCode[0] = 15.0f * 16.0f + 15.0f + 256.0f * 70.0f;
+		++gMatVersion;
+		drawRelief();
+		const int markDim = px[(64 * 128 + 32) * 4 + 3];
+		const bool dimRgb = memcmp(px + (64 * 128 + 32) * 4, fullRgb, 3) == 0;
+		gMatCode[0] = 0.0f;
+		++gMatVersion;
+		printf("  bloom mark alpha at strength 0.3: %d (full glow %d), colour unchanged %d\n", markDim, markOn, dimRgb);
+		check(abs(markDim - 125) <= 2 && dimRgb, "Bloom strength per texture: bloom.csv 0.3 marks 0.3 of the glow");
+		gBloom = bloomWas;
+		printf("  bloom mark alpha: glow %d, bloom off %d, blended %d\n", markOn, markOff, markBlend);
+		check(markOn <= 1 && markOff == 255 && markBlend == 255 && glGetError() == GL_NO_ERROR,
+			"Bloom mark: a glow core marks alpha; bloom off or a blended draw leaves it opaque");
+		// The engine sets each material's blend just before its batch, after the building's render began with the
+		// previous draw's state (Rollercoaster: blending left on, so no building marked). The flush hook re-checks.
+		auto drawBatch = [&](bool leftoverBlend, bool batchBlend) {
+			fog[0] = 1000.0f; fog[1] = 2000.0f;
+			glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT);
+			if (leftoverBlend) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
+			const bool ok = beginStructureFog(surf, st, true, true);
+			glEnable(GL_BLEND);
+			if (batchBlend) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+			else glBlendFunc(GL_ONE, GL_ZERO);
+			if (ok) { updateStructBloomMark(); glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
+			glDisable(GL_BLEND);
+			glBlendFunc(GL_ONE, GL_ZERO);
+			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+			return px[(64 * 128 + 32) * 4 + 3];
+		};
+		const int markLate = drawBatch(true, false), markLateBlend = drawBatch(false, true);
+		// A mark read as opacity would hide the blended batch: its colour must match the plain blended draw's.
+		const bool lateRgb = memcmp(&px[(64 * 128 + 32) * 4], blendedRgb, 3) == 0;
+		printf("  bloom mark per batch: replacing batch after leftover blending %d, blended batch after replacing %d "
+			"(colour %d,%d,%d, plain blended %d,%d,%d)\n", markLate, markLateBlend, px[(64 * 128 + 32) * 4],
+			px[(64 * 128 + 32) * 4 + 1], px[(64 * 128 + 32) * 4 + 2], blendedRgb[0], blendedRgb[1], blendedRgb[2]);
+		check(markLate <= 1 && markLateBlend == 255 && lateRgb && glGetError() == GL_NO_ERROR,
+			"Bloom mark per batch: follows the batch's own blend, not the state left before the building");
 
 		// Sun-facing relief: a wall facing the camera (identity camera, so world = eye), u running across it, height
 		// rising along u at full slope, under a white lightmap. The map's sun comes in through the planet globals. The
@@ -960,13 +1024,15 @@ static void testOpenGL() {
 			const float id[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 			memcpy(gViewRot, id, sizeof(id));
 			// Pixel (32, 64) of the wall (u along x, v along y), lit by a sun from direction (sunX, sunY) at 45 degrees.
-			auto shadeAt = [&](float sunX, bool uAlongX, float sunY = 0.0f) {
+			// shape: the same wall through the elevator program, lit by its white vertex colour instead of a lightmap.
+			auto shadeAt = [&](float sunX, bool uAlongX, float sunY = 0.0f, bool shape = false) {
 				const float s = 0.70710678f;
 				testShadowDir[0] = -sunX * s; testShadowDir[1] = -sunY * s; testShadowDir[2] = -s; // away from the sun
 				QueryPerformanceCounter(&gViewTick);
 				fog[0] = 1000.0f; fog[1] = 2000.0f;
-				if (!beginStructureFog(surf, st, true, true)) return -1.0f;
+				if (!beginStructureFog(surf, st, true, true, shape)) return -1.0f;
 				glDisableClientState(GL_VERTEX_ARRAY);
+				glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 				glBegin(GL_QUADS);
 				for (int i = 0; i < 4; ++i) {
 					glTexCoord2f(uAlongX ? verts[i][0] / 64.0f : 1.0f - verts[i][0] / 64.0f, verts[i][1] / 64.0f);
@@ -980,6 +1046,15 @@ static void testOpenGL() {
 			};
 			const float fromMinusU = shadeAt(-1.0f, true), fromPlusU = shadeAt(1.0f, true);
 			const float flippedMinus = shadeAt(-1.0f, false), flippedPlus = shadeAt(1.0f, false);
+			// Elevators: no vertex shader (the engine's own lighting colours the vertices), so the program rebuilds the
+			// eye position from the depth; the factors must match the wall's.
+			const float shapeMinusU = shadeAt(-1.0f, true, 0.0f, true), shapePlusU = shadeAt(1.0f, true, 0.0f, true);
+			const float shapeFlipMinus = shadeAt(-1.0f, false, 0.0f, true), shapeFlipPlus = shadeAt(1.0f, false, 0.0f, true);
+			printf("  elevator sun-facing relief: sun from -u x%.3f, from +u x%.3f; u reversed x%.3f, x%.3f\n", shapeMinusU,
+				shapePlusU, shapeFlipMinus, shapeFlipPlus);
+			check(fabsf(shapeMinusU - 1.146f) < 0.02f && fabsf(shapePlusU - 0.5f) < 0.02f &&
+				fabsf(shapeFlipMinus - 0.5f) < 0.02f && fabsf(shapeFlipPlus - 1.146f) < 0.02f && glGetError() == GL_NO_ERROR,
+				"Elevator relief: lit by the map's sun through the shape's own normal, as a building wall");
 			gBldNormals = false;
 			const float topLeft = shadeAt(1.0f, true);
 			gBldNormals = true;
@@ -1009,11 +1084,12 @@ static void testOpenGL() {
 			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
 			glfn.glActiveTexture(GL_TEXTURE1);
 			int plainRed = -1, metalRed = -1, fallbackRed = -1;
-			auto drawFront = [&](int& red) {
+			auto drawFront = [&](int& red, bool shape = false) {
 				QueryPerformanceCounter(&gViewTick);
 				fog[0] = 1000.0f; fog[1] = 2000.0f;
-				if (!beginStructureFog(surf, st, true, true)) return;
+				if (!beginStructureFog(surf, st, true, true, shape)) return;
 				glDisableClientState(GL_VERTEX_ARRAY);
+				glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 				glBegin(GL_QUADS);
 				for (int i = 0; i < 4; ++i) {
 					glTexCoord2f(verts[i][0] / 64.0f, verts[i][1] / 64.0f);
@@ -1032,8 +1108,82 @@ static void testOpenGL() {
 			gMatCode[0] = 15.0f * 16.0f + 15.0f; // metal 1, roughness 1
 			++gMatVersion;
 			drawFront(metalRed);
+			int shapePlain = -1, shapeMetal = -1;
+			drawFront(shapeMetal, true);
+			gMatCode[0] = 0.0f;
+			++gMatVersion;
+			drawFront(shapePlain, true);
+			gMatCode[0] = 15.0f * 16.0f + 15.0f;
+			++gMatVersion;
+			printf("  elevator shine: red unlisted %d, metal %d\n", shapePlain, shapeMetal);
+			check(abs(shapePlain - 200) <= 1 && shapeMetal >= 245 && glGetError() == GL_NO_ERROR,
+				"Elevator shine: a listed metal catches the map's sun; unlisted, unchanged");
 			testShadows = 0;
 			drawFront(fallbackRed);
+			// Lamps: no map sun (indoors), the same metal wall under a lightmap that brightens across it (4 texels,
+			// 60..180 along u) catches a highlight from the lamp it points to; under an even lightmap of the same
+			// mean brightness, or with SetBuildingLamps(0), none. Read in debug view 3 (the shine alone).
+			typedef void(APIENTRY * MultiTexCoord2f)(GLenum, GLfloat, GLfloat);
+			const MultiTexCoord2f multiTexCoord2f = (MultiTexCoord2f)wglGetProcAddress("glMultiTexCoord2f");
+			GLuint lampTex = 0;
+			GLint keepLight = 0;
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &keepLight); // unit 1 is active here
+			glGenTextures(1, &lampTex);
+			auto lampGlint = [&](const unsigned char* lightmap) {
+				glBindTexture(GL_TEXTURE_2D, lampTex);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, lightmap);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				gBldDebug = 3;
+				int best = -1;
+				QueryPerformanceCounter(&gViewTick);
+				fog[0] = 1000.0f; fog[1] = 2000.0f;
+				if (multiTexCoord2f && beginStructureFog(surf, st, true, true)) {
+					glDisableClientState(GL_VERTEX_ARRAY);
+					glBegin(GL_QUADS);
+					for (int i = 0; i < 4; ++i) {
+						glTexCoord2f(verts[i][0] / 64.0f, verts[i][1] / 64.0f);
+						multiTexCoord2f(GL_TEXTURE1, verts[i][0] / 64.0f, 0.5f);
+						glVertex3f(verts[i][0], verts[i][1], verts[i][2]);
+					}
+					glEnd();
+					glEnableClientState(GL_VERTEX_ARRAY);
+					endStructureFog(st);
+					glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
+					for (int x = 0; x < 128; ++x) best = (std::max)(best, (int)px[(64 * 128 + x) * 4]);
+				}
+				gBldDebug = 0;
+				return best;
+			};
+			// A lamp straight in front of the wall: the lightmap peaks mid-wall (lightmap u 0.5, screen column 64), where
+			// its slope is zero but the light is plainly along the normal. The highlight must not drop out there.
+			const unsigned char peak[16] = { 60, 60, 60, 255, 180, 180, 180, 255, 180, 180, 180, 255, 60, 60, 60, 255 };
+			lampGlint(peak);
+			int peakProfile[9], peakMax = 0;
+			for (int i = 0; i < 9; ++i) {
+				peakProfile[i] = px[(64 * 128 + 32 + i * 8) * 4];
+				peakMax = (std::max)(peakMax, peakProfile[i]);
+			}
+			const int peakMid = peakProfile[4];
+			printf("  lamp shine under a peaked lightmap, columns 32..96: %d %d %d %d [%d] %d %d %d %d\n", peakProfile[0],
+				peakProfile[1], peakProfile[2], peakProfile[3], peakProfile[4], peakProfile[5], peakProfile[6], peakProfile[7],
+				peakProfile[8]);
+			check(peakMax >= 20 && peakMid * 10 >= peakMax * 6,
+				"Building lamps: no gap in the highlight where the lightmap peaks (a lamp straight in front)");
+			const unsigned char ramp[16] = { 60, 60, 60, 255, 100, 100, 100, 255, 140, 140, 140, 255, 180, 180, 180, 255 };
+			const unsigned char even[16] = { 120, 120, 120, 255, 120, 120, 120, 255, 120, 120, 120, 255, 120, 120, 120, 255 };
+			const int lampRamp = lampGlint(ramp), lampEven = lampGlint(even);
+			gBldLamps = false;
+			const int lampOff = lampGlint(ramp);
+			gBldLamps = true;
+			glBindTexture(GL_TEXTURE_2D, (GLuint)keepLight);
+			glDeleteTextures(1, &lampTex);
+			printf("  lamp shine (debug view, brightest red in a row): sloped lightmap %d, even %d, lamps off %d\n", lampRamp,
+				lampEven, lampOff);
+			check(lampRamp >= 20 && lampEven <= 1 && lampOff <= 1 && glGetError() == GL_NO_ERROR,
+				"Building lamps: indoors a listed metal catches a highlight from the lamp its lightmap brightens towards");
 			testShadows = 1;
 			gBldShine = shineWas;
 			gMatCode[0] = 0.0f;
@@ -1389,7 +1539,7 @@ static void testOpenGL() {
 			"Buildings: master built with a 32x32..1x1 mip chain");
 
 		char cache[0x20] = {};
-		GLuint names[2] = { other, tex };
+		GLuint names[4] = { other, tex, 0, 0 };
 		*(int*)(cache + 0x08) = 2;
 		*(int*)(cache + 0x0c) = 2;
 		*(GLuint**)(cache + 0x18) = names;
@@ -1492,6 +1642,132 @@ static void testOpenGL() {
 			gMode = 0;
 			tickBuildings();
 			glDeleteTextures(1, &copy);
+		}
+
+		// A see-through effect frame (alpha below 255, junk colour under its clear pixels) beside an opaque texture of the
+		// same colours: the clear master matches only the frame, is swapped with its own alpha and gets no relief layer.
+		{
+			std::vector<unsigned char> fx(8 * 8 * 4), solid(8 * 8 * 4), fxMas(32 * 32 * 4);
+			for (int y = 0; y < 8; ++y)
+				for (int x = 0; x < 8; ++x) {
+					unsigned char* p = &fx[((size_t)y * 8 + x) * 4];
+					const int a = (std::max)(0, 255 - 45 * (abs(x - 3) + abs(y - 4))); // a soft blob
+					for (int c = 0; c < 3; ++c) p[c] = a ? pattern(x, y, c, 3) : (unsigned char)(x * 37 + y * 11 + c * 91);
+					p[3] = (unsigned char)a;
+					unsigned char* q = &solid[((size_t)y * 8 + x) * 4];
+					for (int c = 0; c < 3; ++c) q[c] = p[c];
+					q[3] = 255;
+				}
+			for (int y = 0; y < 32; ++y)
+				for (int x = 0; x < 32; ++x)
+					for (int c = 0; c < 4; ++c) {
+						const unsigned char v = fx[((size_t)(y / 4) * 8 + x / 4) * 4 + c];
+						fxMas[((size_t)y * 32 + x) * 4 + c] = c == 3 ? v : (unsigned char)(2 * v / 2 + v / 2); // 1.5x
+					}
+			GLuint fxTex = 0, solidTex = 0;
+			glGenTextures(1, &fxTex);
+			glGenTextures(1, &solidTex);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, fxTex);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, fx.data());
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glBindTexture(GL_TEXTURE_2D, solidTex);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, solid.data());
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glBindTexture(GL_TEXTURE_2D, keep);
+			glfn.glActiveTexture(GL_TEXTURE2);
+			BldMaster mf;
+			const bool built = makeBuildingMaster("fx_test", fx.data(), 8, 8, fxMas.data(), 32, 32, mf) &&
+				mf.relief.empty();
+			names[0] = solidTex;
+			names[1] = fxTex;
+			*(int*)(cache + 0x08) = 2;
+			gBldMasters.assign(1, mf);
+			gMode = 5;
+			generation = 20;
+			tickBuildings();
+			int ws = 0;
+			levelOf(solidTex, 0, ws);
+			const std::vector<unsigned char> f2 = levelOf(fxTex, 2, w); // 8x8 level of the swapped 32x32
+			int alphaDiff = 255, colourDiff = 255;
+			if (w == 8) {
+				alphaDiff = colourDiff = 0;
+				for (int i = 0; i < 64; ++i) {
+					alphaDiff = (std::max)(alphaDiff, abs((int)f2[i * 4 + 3] - (int)fx[i * 4 + 3]));
+					if (fx[i * 4 + 3] >= 128) // the colour fit, weighted by alpha, scales the 1.5x master back
+						for (int c = 0; c < 3; ++c) colourDiff = (std::max)(colourDiff, abs((int)f2[i * 4 + c] - (int)fx[i * 4 + c]));
+				}
+			}
+			check(built && gBldSwaps.size() == 1 && gBldSwaps[0].name == fxTex && ws == 8 && alphaDiff <= 1 &&
+				colourDiff <= 2 && gBldMasters[0].layer < 0 && unitsKept() && glGetError() == GL_NO_ERROR,
+				"Buildings: a see-through effect frame is swapped with its own alpha; its opaque look-alike stays stock");
+			gMode = 0;
+			tickBuildings();
+			glDeleteTextures(1, &fxTex);
+			glDeleteTextures(1, &solidTex);
+		}
+
+		// Object lights: blink frames are separate textures. The scan finds each stock frame, swaps nothing, and gives it
+		// a strength from its brightness where it covers: the bright frame near 1, the dim one less, the clear "off"
+		// frame and a texture of another colour none.
+		{
+			auto frame = [](int r, int g, int bl, bool on) {
+				std::vector<unsigned char> px(4 * 4 * 4, 0);
+				for (int i = 0; i < 16; ++i) {
+					const bool in = on && (i % 4) > 0 && (i % 4) < 3; // a cutout bar, clear around it
+					px[i * 4] = (unsigned char)r; px[i * 4 + 1] = (unsigned char)g; px[i * 4 + 2] = (unsigned char)bl;
+					px[i * 4 + 3] = in ? 255 : 0;
+				}
+				return px;
+			};
+			const std::vector<unsigned char> bright = frame(10, 240, 250, true), dim = frame(5, 90, 95, true),
+				off = frame(10, 240, 250, false), other = frame(250, 40, 10, true);
+			GLuint tex[4] = {};
+			glGenTextures(4, tex);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			const std::vector<unsigned char>* px[4] = { &bright, &dim, &off, &other };
+			for (int i = 0; i < 4; ++i) {
+				glBindTexture(GL_TEXTURE_2D, tex[i]);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px[i]->data());
+				names[i] = tex[i];
+			}
+			glBindTexture(GL_TEXTURE_2D, keep);
+			glfn.glActiveTexture(GL_TEXTURE2);
+			gBldLights.clear();
+			const char* lightNames[3] = { "blink1", "blink4", "blink0" };
+			for (int i = 0; i < 3; ++i) {
+				BldLight l;
+				l.name = lightNames[i]; l.w = l.h = 4; l.rgba = *px[i];
+				double lit = 0.0, cover = 0.0;
+				for (int k = 0; k < 16; ++k) {
+					lit += l.rgba[k * 4 + 3] * (std::max)({ l.rgba[k * 4], l.rgba[k * 4 + 1], l.rgba[k * 4 + 2] });
+					cover += l.rgba[k * 4 + 3];
+				}
+				l.bright = cover > 0.0 ? (float)(lit / cover / 255.0) : 0.0f;
+				gBldLights.push_back(l);
+			}
+			*(int*)(cache + 0x08) = 4;
+			*(int*)(cache + 0x0c) = 4;
+			gBldMasters.clear();
+			gMode = 5;
+			generation = 21;
+			for (int t = 0; t < 2; ++t) tickBuildings();
+			const float kb = lightBloom(tex[0]), kd = lightBloom(tex[1]), ko = lightBloom(tex[2]), kx = lightBloom(tex[3]);
+			int wb = 0;
+			levelOf(tex[0], 0, wb);
+			printf("  lights: bright %.2f dim %.2f off %.2f other %.2f\n", kb, kd, ko, kx);
+			check(fabsf(kb - 250.0f / 255.0f) < 0.01f && fabsf(kd - 95.0f / 255.0f) < 0.01f && ko == 0.0f && kx == 0.0f &&
+				gBldSwaps.empty() && wb == 4 && unitsKept() && glGetError() == GL_NO_ERROR,
+				"Lights: each blink frame is found unswapped with its own bloom strength; the off frame and another "
+				"colour get none");
+			gMode = 0;
+			tickBuildings();
+			const bool cleared = lightBloom(tex[0]) == 0.0f;
+			check(cleared, "Lights: leaving Mode 5 forgets them, so nothing blooms in stock");
+			gBldLights.clear();
+			glDeleteTextures(4, tex);
+			*(int*)(cache + 0x08) = 2;
+			*(int*)(cache + 0x0c) = 2;
 		}
 
 		// Only the reference is loaded: the first match queues the master's decode, the swap follows when the worker
@@ -1608,7 +1884,10 @@ static void testOpenGL() {
 		glfn.glUseProgram(gTerrainProg);
 		while (glGetError() != GL_NO_ERROR) {}
 
+		const float sharpenWas = gSharpen;
+		gSharpen = 0.0f; // FXAA alone here; sharpening has its own check below
 		applyFxaa(0, 0, 128, 128);
+		gSharpen = sharpenWas;
 		const GLenum err = glGetError();
 		GLint prog = 0, act = 0, tex7 = 0, vp[4] = {}, depthMask = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
@@ -1633,6 +1912,263 @@ static void testOpenGL() {
 		check(prog == (GLint)gTerrainProg && act == GL_TEXTURE3 && tex7 == (GLint)sentinel && enables && depthMask &&
 			vp[0] == 0 && vp[2] == 128 && vp[3] == 128, "FXAA: program, texture unit, binding, enables and viewport restored");
 		glDeleteTextures(1, &sentinel);
+
+		// Sharpening: a faint one-pixel line (153 on 128) gains contrast on both sides; flat grey stays exact; strength 0
+		// draws nothing. Then FXAA and sharpening together keep the edge's intermediate pixels and restore state.
+		const bool fxaaWas = gFxaa;
+		static uint8_t line[128 * 128 * 4];
+		auto drawLine = [&]() {
+			glClearColor(128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT);
+			glEnable(GL_SCISSOR_TEST);
+			glScissor(64, 0, 1, 128);
+			glClearColor(153.0f / 255.0f, 153.0f / 255.0f, 153.0f / 255.0f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT);
+			glDisable(GL_SCISSOR_TEST);
+		};
+		gFxaa = false;
+		gSharpen = 0.0f;
+		drawLine();
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, line);
+		const int offLine = line[(64 * 128 + 64) * 4], offSide = line[(64 * 128 + 63) * 4];
+		gSharpen = 0.5f;
+		drawLine();
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, line);
+		const int onLine = line[(64 * 128 + 64) * 4], onLeft = line[(64 * 128 + 63) * 4], onRight = line[(64 * 128 + 65) * 4];
+		const int onFlat = line[(64 * 128 + 20) * 4];
+		printf("  sharpen 0.5: line %d (off %d), sides %d/%d (off %d), flat %d\n", onLine, offLine, onLeft, onRight, offSide, onFlat);
+		check(offLine == 153 && offSide == 128 && onLine >= 160 && onLeft <= 124 && onRight <= 124 && onFlat == 128 &&
+			glGetError() == GL_NO_ERROR, "Sharpen: faint detail gains contrast, flat areas exact, strength 0 unchanged");
+
+		gFxaa = true;
+		gSharpen = 0.3f;
+		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glColor3f(1.0f, 1.0f, 1.0f);
+		glBegin(GL_QUADS);
+		glVertex2f(-1.0f, -1.0f); glVertex2f(1.0f, -1.0f); glVertex2f(1.0f, 0.13f); glVertex2f(-1.0f, -0.17f);
+		glEnd();
+		glfn.glActiveTexture(GL_TEXTURE3);
+		glfn.glUseProgram(gTerrainProg);
+		applyFxaa(0, 0, 128, 128);
+		GLint prog2 = 0, act2 = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog2);
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &act2);
+		glfn.glUseProgram(0);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, after);
+		printf("  FXAA + sharpen 0.3: edge pixels between black and white %d\n", mids(after));
+		check(gSharpProg != 0 && mids(after) >= 64 && after[(2 * 128 + 2) * 4] == 255 && after[(125 * 128 + 125) * 4] == 0 &&
+			prog2 == (GLint)gTerrainProg && act2 == GL_TEXTURE3 && glGetError() == GL_NO_ERROR,
+			"FXAA + sharpen: the edge stays smoothed, flat areas exact, program and texture unit restored");
+
+		// Bloom: a 4x4 glow patch (alpha 0, the building shader's mark) on grey spills its colour onto the grey around it.
+		// A shape-like patch written with alpha 0.82 and a translucent quad blended over the grey (alpha 0.75) add
+		// nothing; far grey stays exact; moving the patch by a pixel keeps the spilled light's total.
+		const float bloomWas = gBloom;
+		gFxaa = false;
+		gSharpen = 0.0f;
+		static uint8_t bl[128 * 128 * 4];
+		GLint fieldSrcA = 0, fieldDstA = 0;
+		uint8_t fieldPre[4] = {};
+		auto bloomScene = [&](int gx) {
+			auto rect = [](int x, int y, int w, int h, float r, float g, float b, float a) {
+				glEnable(GL_SCISSOR_TEST);
+				glScissor(x, y, w, h);
+				glClearColor(r, g, b, a);
+				glClear(GL_COLOR_BUFFER_BIT);
+				glDisable(GL_SCISSOR_TEST);
+			};
+			rect(0, 0, 128, 128, 128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, 1.0f);
+			rect(gx, 64, 4, 4, 0.1f, 0.4f, 1.0f, 0.0f);
+			rect(100, 100, 8, 8, 0.9f, 0.9f, 0.9f, 0.82f);
+			glEnable(GL_BLEND);
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+			glColor4f(1.0f, 1.0f, 1.0f, 0.5f);
+			glBegin(GL_QUADS); // pixels 100..119 x 20..39
+			glVertex2f(100.0f / 64.0f - 1.0f, 20.0f / 64.0f - 1.0f); glVertex2f(120.0f / 64.0f - 1.0f, 20.0f / 64.0f - 1.0f);
+			glVertex2f(120.0f / 64.0f - 1.0f, 40.0f / 64.0f - 1.0f); glVertex2f(100.0f / 64.0f - 1.0f, 40.0f / 64.0f - 1.0f);
+			glEnd();
+			// A force field: translucent like the quad above, but marked while it draws (pixels 20..39 x 90..109).
+			FieldMarkState fm;
+			const bool marked = beginFieldMark(fm);
+			glColor4f(1.0f, 0.8f, 0.2f, 0.5f);
+			glBegin(GL_QUADS);
+			glVertex2f(20.0f / 64.0f - 1.0f, 90.0f / 64.0f - 1.0f); glVertex2f(40.0f / 64.0f - 1.0f, 90.0f / 64.0f - 1.0f);
+			glVertex2f(40.0f / 64.0f - 1.0f, 110.0f / 64.0f - 1.0f); glVertex2f(20.0f / 64.0f - 1.0f, 110.0f / 64.0f - 1.0f);
+			glEnd();
+			if (marked) endFieldMark(fm);
+			glGetIntegerv(GL_BLEND_SRC_ALPHA, &fieldSrcA);
+			glGetIntegerv(GL_BLEND_DST_ALPHA, &fieldDstA);
+			glReadPixels(30, 100, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, fieldPre);
+			glDisable(GL_BLEND);
+			glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+		};
+		auto greenSum = [](const uint8_t* p) { long s = 0; for (int i = 0; i < 128 * 128; ++i) s += p[i * 4 + 1]; return s; };
+		gBloom = 0.0f;
+		bloomScene(40);
+		const uint8_t fieldStock[4] = { fieldPre[0], fieldPre[1], fieldPre[2], fieldPre[3] };
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, line);
+		gBloom = 1.0f;
+		bloomScene(40);
+		const bool fieldRestored = fieldSrcA == GL_SRC_ALPHA && fieldDstA == GL_ONE_MINUS_SRC_ALPHA;
+		const uint8_t fieldMarked[4] = { fieldPre[0], fieldPre[1], fieldPre[2], fieldPre[3] };
+		applyFxaa(0, 0, 128, 128);
+		GLint drawFbo = -1;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, bl);
+		auto at = [](const uint8_t* p, int x, int y, int c) { return (int)p[(y * 128 + x) * 4 + c]; };
+		const int nearOff = at(line, 47, 65, 2), nearOn = at(bl, 47, 65, 2);
+		const int shapeNear = at(bl, 104, 98, 0), shapeIn = at(bl, 104, 104, 0), blendIn = at(bl, 110, 30, 0);
+		const int blendOff = at(line, 110, 30, 0), farOn = at(bl, 10, 10, 0);
+		const long spill40 = greenSum(bl) - greenSum(line);
+		bloomScene(41);
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, bl);
+		gBloom = 0.0f;
+		bloomScene(41);
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, line);
+		const long spill41 = greenSum(bl) - greenSum(line);
+		const int shapeOff = at(line, 104, 104, 0);
+		const int fieldNearOff = at(line, 43, 100, 0), fieldNearOn = at(bl, 43, 100, 0);
+		printf("  force field: pixel before the post pass %d,%d,%d alpha %d (unmarked %d,%d,%d alpha %d); 3 px outside "
+			"%d (off %d); blend factors restored %d\n", fieldMarked[0], fieldMarked[1], fieldMarked[2], fieldMarked[3],
+			fieldStock[0], fieldStock[1], fieldStock[2], fieldStock[3], fieldNearOn, fieldNearOff, fieldRestored);
+		check(fieldMarked[3] == 0 && fieldStock[3] >= 180 && memcmp(fieldMarked, fieldStock, 3) == 0 &&
+			fieldNearOn >= fieldNearOff + 8 && fieldRestored,
+			"Force field: its draw marks alpha with its colour unchanged, spills light around it, blend factors restored");
+		printf("  bloom 1: blue 4 px from the glow %d (off %d); shape patch %d, next to it %d; blended quad %d (off %d); "
+			"far %d; spilled green %ld, moved a pixel %ld\n", nearOn, nearOff, shapeIn, shapeNear, blendIn, blendOff, farOn,
+			spill40, spill41);
+		check(nearOn >= nearOff + 8 && shapeNear == 128 && shapeIn == shapeOff && blendIn == blendOff && farOn == 128 &&
+			spill40 > 0 && labs(spill41 - spill40) * 20 <= spill40 && drawFbo == 0 && glGetError() == GL_NO_ERROR,
+			"Bloom: only marked glow spills, smoothly as it moves; shapes and translucent draws add nothing; draw FBO restored");
+
+		// Effects mark by coverage: on grey (alpha 1) an additive beam at source alpha 0.5 leaves alpha 0.5 and its
+		// colour as stock; a darkening effect is not marked; an unblended one marks fully and is unblended again after.
+		auto fxQuad = [&](int x, bool cover, bool blend, GLenum s, GLenum d, float r, float g, float b, float a,
+				uint8_t out[4], GLint after[5], float k = 1.0f) {
+			if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+			glBlendFunc(s, d);
+			FieldMarkState fm;
+			const bool marked = cover && beginFieldMark(fm, true, k);
+			glColor4f(r, g, b, a);
+			glBegin(GL_QUADS);
+			glVertex2f(x / 64.0f - 1.0f, 0.0f); glVertex2f((x + 8) / 64.0f - 1.0f, 0.0f);
+			glVertex2f((x + 8) / 64.0f - 1.0f, 8.0f / 64.0f); glVertex2f(x / 64.0f - 1.0f, 8.0f / 64.0f);
+			glEnd();
+			if (marked) endFieldMark(fm);
+			glReadPixels(x + 4, 68, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+			glGetIntegerv(GL_BLEND_SRC_RGB, &after[0]);
+			glGetIntegerv(GL_BLEND_DST_RGB, &after[1]);
+			glGetIntegerv(GL_BLEND_SRC_ALPHA, &after[2]);
+			glGetIntegerv(GL_BLEND_DST_ALPHA, &after[3]);
+			after[4] = glIsEnabled(GL_BLEND);
+			glDisable(GL_BLEND);
+			glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+		};
+		gBloom = 1.0f;
+		glClearColor(128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		uint8_t beamOff[4], beamOn[4], darkOff[4], darkOn[4], solidOn[4];
+		GLint beamAfter[5], darkAfter[5], solidAfter[5], skip[5];
+		fxQuad(0, false, true, GL_SRC_ALPHA, GL_ONE, 0.4f, 0.3f, 0.1f, 0.5f, beamOff, skip);
+		fxQuad(16, true, true, GL_SRC_ALPHA, GL_ONE, 0.4f, 0.3f, 0.1f, 0.5f, beamOn, beamAfter);
+		fxQuad(32, false, true, GL_ZERO, GL_ONE_MINUS_SRC_COLOR, 0.5f, 0.5f, 0.5f, 0.5f, darkOff, skip);
+		fxQuad(64, true, true, GL_ZERO, GL_ONE_MINUS_SRC_COLOR, 0.5f, 0.5f, 0.5f, 0.5f, darkOn, darkAfter);
+		fxQuad(48, true, false, GL_ONE, GL_ZERO, 0.9f, 0.6f, 0.2f, 1.0f, solidOn, solidAfter);
+		printf("  effects: beam %d,%d,%d alpha %d (unmarked %d,%d,%d alpha %d); darkening alpha %d (unmarked %d); "
+			"unblended %d,%d,%d alpha %d, blend on after %d\n", beamOn[0], beamOn[1], beamOn[2], beamOn[3], beamOff[0],
+			beamOff[1], beamOff[2], beamOff[3], darkOn[3], darkOff[3], solidOn[0], solidOn[1], solidOn[2], solidOn[3],
+			solidAfter[4]);
+		check(memcmp(beamOn, beamOff, 3) == 0 && beamOff[3] == 255 && abs(beamOn[3] - 128) <= 2 &&
+			beamAfter[0] == GL_SRC_ALPHA && beamAfter[1] == GL_ONE && beamAfter[2] == GL_SRC_ALPHA &&
+			beamAfter[3] == GL_ONE && beamAfter[4] == GL_TRUE && memcmp(darkOn, darkOff, 4) == 0 && darkAfter[2] == GL_ZERO &&
+			solidOn[3] == 0 && abs(solidOn[0] - 230) <= 1 && solidAfter[0] == GL_ONE && solidAfter[3] == GL_ZERO &&
+			solidAfter[4] == GL_FALSE && glGetError() == GL_NO_ERROR,
+			"Effects: a beam marks bloom by its coverage with its colour as stock, darkening is unmarked, an unblended "
+			"model marks fully; blend state restored");
+		// Model screens: a swapped whole-screen master (layer 4, so its texels carry alpha 250) at bloom strength 0.5
+		// leaves alpha 0.35 and its colour, blended or not (shapes draw blended); a texture that is not one is not marked.
+		{
+			BldMaster scr;
+			scr.layer = 4; scr.glow = scr.glowWhole = true; scr.bloomDim = 50;
+			gBldMasters.push_back(scr);
+			BldSwap sw;
+			sw.name = 0x4D534401u; sw.master = (int)gBldMasters.size() - 1;
+			gBldSwaps.push_back(sw);
+			auto screenQuad = [&](int x, GLuint tex, bool blend, uint8_t out[4], GLint after[2], GLfloat color[4]) {
+				if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+				glBlendFunc(GL_ONE, GL_ZERO);
+				glfn.glBlendColor(0.1f, 0.2f, 0.3f, 0.4f);
+				ScreenMarkState sm;
+				const bool marked = beginScreenMark(sm, tex) == SCREEN_MARKED;
+				glColor4f(0.9f, 0.6f, 0.2f, 250.0f / 255.0f);
+				glBegin(GL_QUADS);
+				glVertex2f(x / 64.0f - 1.0f, 0.0f); glVertex2f((x + 8) / 64.0f - 1.0f, 0.0f);
+				glVertex2f((x + 8) / 64.0f - 1.0f, 8.0f / 64.0f); glVertex2f(x / 64.0f - 1.0f, 8.0f / 64.0f);
+				glEnd();
+				if (marked) endScreenMark(sm);
+				glReadPixels(x + 4, 68, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+				after[0] = glIsEnabled(GL_BLEND);
+				glGetIntegerv(GL_BLEND_DST_ALPHA, &after[1]);
+				glGetFloatv(GL_BLEND_COLOR, color);
+				glDisable(GL_BLEND);
+				glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+			};
+			glClear(GL_COLOR_BUFFER_BIT);
+			uint8_t on[4], other[4], blended[4];
+			GLint onAfter[2], otherAfter[2], blendedAfter[2];
+			GLfloat onColor[4], c2[4], c3[4];
+			screenQuad(0, sw.name, false, on, onAfter, onColor);
+			screenQuad(16, sw.name + 1, false, other, otherAfter, c2);
+			screenQuad(32, sw.name, true, blended, blendedAfter, c3);
+			printf("  screens: marked %d,%d,%d alpha %d (blend on after %d, colour alpha %.2f); other texture alpha %d; "
+				"blended alpha %d\n", on[0], on[1], on[2], on[3], onAfter[0], onColor[3], other[3], blended[3]);
+			check(abs(on[3] - 89) <= 2 && abs(on[0] - 230) <= 1 && abs(on[1] - 153) <= 1 && onAfter[0] == GL_FALSE &&
+				onAfter[1] == GL_ZERO && fabsf(onColor[3] - 0.4f) < 0.01f && fabsf(onColor[0] - 0.1f) < 0.01f &&
+				other[3] == 250 && abs(blended[3] - 89) <= 2 && blendedAfter[0] == GL_TRUE && glGetError() == GL_NO_ERROR,
+				"Screens: a model screen marks bloom at its bloom.csv strength with its colour as stock, blended or not; "
+				"other textures are not marked; blend state and colour restored");
+			gBldSwaps.pop_back();
+			gBldMasters.pop_back();
+		}
+		// bloom.csv strength 0.5: the beam leaves 0.5 * 0.35 + 0.5 (alpha 172), the unblended model 0.35 (89); 0 marks
+		// nothing; the blend colour is put back.
+		{
+			glfn.glBlendColor(0.1f, 0.2f, 0.3f, 0.4f);
+			uint8_t halfBeam[4], halfSolid[4], zeroSolid[4];
+			GLint a1[5], a2[5], a3[5];
+			fxQuad(80, true, true, GL_SRC_ALPHA, GL_ONE, 0.4f, 0.3f, 0.1f, 0.5f, halfBeam, a1, 0.5f);
+			fxQuad(96, true, false, GL_ONE, GL_ZERO, 0.9f, 0.6f, 0.2f, 1.0f, halfSolid, a2, 0.5f);
+			fxQuad(112, true, false, GL_ONE, GL_ZERO, 0.9f, 0.6f, 0.2f, 1.0f, zeroSolid, a3, 0.0f);
+			GLfloat color[4];
+			glGetFloatv(GL_BLEND_COLOR, color);
+			gFxBloom = { {"lflame", 0.5f}, {"beam", 0.25f} };
+			const char* base;
+			size_t n;
+			shapeBaseName("shapes\\LFlame.dts", base, n);
+			printf("  effect strength 0.5: beam alpha %d (colour %d,%d,%d), unblended alpha %d; strength 0 alpha %d; "
+				"blend colour alpha after %.2f\n", halfBeam[3], halfBeam[0], halfBeam[1], halfBeam[2], halfSolid[3],
+				zeroSolid[3], color[3]);
+			check(abs(halfBeam[3] - 172) <= 2 && memcmp(halfBeam, beamOff, 3) == 0 && abs(halfSolid[3] - 89) <= 2 &&
+				zeroSolid[3] == 255 && a1[2] == GL_SRC_ALPHA && a2[4] == GL_FALSE && fabsf(color[3] - 0.4f) < 0.01f &&
+				fxBloomStrength(base, n) == 0.5f && fxBloomStrength("beam", 4) == 0.25f &&
+				fxBloomStrength("plasmabolt", 10) == 1.0f && glGetError() == GL_NO_ERROR,
+				"Effects: bloom.csv strength scales an effect's mark by model or effect name; 0 marks nothing; "
+				"blend state and colour restored");
+			gFxBloom.clear();
+		}
+		check(glowShapeName("shapes\\lflame.dts") && glowShapeName("PlasmaEx.DTS") && glowShapeName("zap_5") &&
+			!glowShapeName("smoke.dts") && !glowShapeName("flash") && !glowShapeName("grenade.dts"),
+			"Effects: explosion, projectile and jet models glow by file name; smoke and shells do not");
+		gBloom = bloomWas;
+		gFxaa = fxaaWas;
+		gSharpen = sharpenWas;
 	}
 
 	// Terrain drop: ground rising through a building floor as at the Raindance bridge's south end (measured from the map:
