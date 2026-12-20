@@ -1958,10 +1958,10 @@ static void testOpenGL() {
 			"Effects: a beam marks bloom by its coverage with its colour as stock, darkening is unmarked, an unblended "
 			"model marks fully; blend state restored");
 		// Model screens: a swapped whole-screen master (layer 4, so its texels carry alpha 250) at bloom strength 0.5
-		// leaves alpha 0.35 and its colour; a texture that is not one, or a blended batch, is not marked.
+		// leaves alpha 0.35 and its colour, blended or not (shapes draw blended); a texture that is not one is not marked.
 		{
 			BldMaster scr;
-			scr.layer = 4; scr.glowWhole = true; scr.bloomDim = 50;
+			scr.layer = 4; scr.glow = scr.glowWhole = true; scr.bloomDim = 50;
 			gBldMasters.push_back(scr);
 			BldSwap sw;
 			sw.name = 0x4D534401u; sw.master = (int)gBldMasters.size() - 1;
@@ -1971,7 +1971,7 @@ static void testOpenGL() {
 				glBlendFunc(GL_ONE, GL_ZERO);
 				glfn.glBlendColor(0.1f, 0.2f, 0.3f, 0.4f);
 				ScreenMarkState sm;
-				const bool marked = beginScreenMark(sm, tex);
+				const bool marked = beginScreenMark(sm, tex) == SCREEN_MARKED;
 				glColor4f(0.9f, 0.6f, 0.2f, 250.0f / 255.0f);
 				glBegin(GL_QUADS);
 				glVertex2f(x / 64.0f - 1.0f, 0.0f); glVertex2f((x + 8) / 64.0f - 1.0f, 0.0f);
@@ -1996,9 +1996,9 @@ static void testOpenGL() {
 				"blended alpha %d\n", on[0], on[1], on[2], on[3], onAfter[0], onColor[3], other[3], blended[3]);
 			check(abs(on[3] - 89) <= 2 && abs(on[0] - 230) <= 1 && abs(on[1] - 153) <= 1 && onAfter[0] == GL_FALSE &&
 				onAfter[1] == GL_ZERO && fabsf(onColor[3] - 0.4f) < 0.01f && fabsf(onColor[0] - 0.1f) < 0.01f &&
-				other[3] == 250 && blended[3] == 250 && glGetError() == GL_NO_ERROR,
-				"Screens: a model screen marks bloom at its bloom.csv strength with its colour as stock; other textures "
-				"and blended batches are not marked; blend state and colour restored");
+				other[3] == 250 && abs(blended[3] - 89) <= 2 && blendedAfter[0] == GL_TRUE && glGetError() == GL_NO_ERROR,
+				"Screens: a model screen marks bloom at its bloom.csv strength with its colour as stock, blended or not; "
+				"other textures are not marked; blend state and colour restored");
 			gBldSwaps.pop_back();
 			gBldMasters.pop_back();
 		}

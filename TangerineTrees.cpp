@@ -5876,31 +5876,41 @@ static void tickBuildings() {
 // Screens on models (display stands, pads) are drawn by the stock shape code, which the building shader's glow never
 // reaches. A batch whose texture is a swapped master with a whole-screen glow mask is marked for bloom at its bloom.csv
 // strength k: alpha factors (CONSTANT_ALPHA, ZERO), the blend colour's alpha set so the batch leaves 0.7 * (1 - k).
-// The swapped texture's own alpha is its relief layer code, 254 - layer, so the constant divides that out. Only
-// opaque batches are marked; endFieldMark and the saved blend colour put everything back.
-static unsigned gScreenDraws = 0; // model screen batches marked for bloom, since the last Info
+// The swapped texture's own alpha is its relief layer code, 254 - layer, so the constant divides that out. Shapes
+// draw with blending on (Info's counts showed every screen batch blended), so the colour factors stay as they are; a
+// darkening batch (source factor ZERO) is not marked. endFieldMark and the saved blend colour put everything back.
+// Info counts, since the last Info, the batches drawn with a whole-screen master, by outcome: SCREEN_* below.
+enum { SCREEN_MARKED, SCREEN_BLOOM_OFF, SCREEN_NOT_WHOLE, SCREEN_NO_ALPHA, SCREEN_DARKENS, SCREEN_LAYERS, SCREEN_HAZED,
+	SCREEN_IN_BUILDING, SCREEN_OUTCOMES, SCREEN_NONE = SCREEN_OUTCOMES };
+static unsigned gScreenSeen[SCREEN_OUTCOMES] = {};
 struct ScreenMarkState { FieldMarkState fm; GLfloat color[4]; };
-static bool beginScreenMark(ScreenMarkState& st, GLuint tex) {
-	if (gBloom <= 0.0f || !tex || !glfn.hasSeparateBlend || !glfn.glBlendColor) return false;
-	const BldMaster* m = NULL;
+static const BldMaster* screenMaster(GLuint tex) {
+	if (!tex) return NULL;
 	for (const BldSwap& s : gBldSwaps) // ponytail: linear scan of the swaps (dozens); a map if it ever shows in a profile
-		if (s.name == tex) { m = &gBldMasters[s.master]; break; }
-	if (!m || !m->glowWhole || m->layer < 0 || m->bloomDim >= 100) return false;
+		if (s.name == tex) return gBldMasters[s.master].glow ? &gBldMasters[s.master] : NULL;
+	return NULL;
+}
+// Returns SCREEN_MARKED when the mark is set (endScreenMark puts it back), else why not.
+static int beginScreenMark(ScreenMarkState& st, GLuint tex) {
+	const BldMaster* m = screenMaster(tex);
+	if (!m) return SCREEN_NONE;
+	if (gBloom <= 0.0f || !glfn.hasSeparateBlend || !glfn.glBlendColor) return SCREEN_BLOOM_OFF;
+	if (!m->glowWhole || m->layer < 0 || m->bloomDim >= 100) return SCREEN_NOT_WHOLE;
 	GLboolean mask[4] = {};
 	glGetBooleanv(GL_COLOR_WRITEMASK, mask);
-	if (!mask[3] || glIsEnabled(GL_BLEND)) return false;
-	st.fm.blend = GL_FALSE;
+	if (!mask[3]) return SCREEN_NO_ALPHA;
+	st.fm.blend = glIsEnabled(GL_BLEND);
 	glGetIntegerv(GL_BLEND_SRC_RGB, &st.fm.src);
 	glGetIntegerv(GL_BLEND_DST_RGB, &st.fm.dst);
 	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st.fm.srcA);
 	glGetIntegerv(GL_BLEND_DST_ALPHA, &st.fm.dstA);
+	if (st.fm.blend && st.fm.src == GL_ZERO) return SCREEN_DARKENS;
 	glGetFloatv(GL_BLEND_COLOR, st.color);
 	const float target = 0.7f * m->bloomDim / 100.0f;
-	glEnable(GL_BLEND);
-	glfn.glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_CONSTANT_ALPHA, GL_ZERO);
+	if (!st.fm.blend) glEnable(GL_BLEND);
+	glfn.glBlendFuncSeparate(st.fm.blend ? st.fm.src : GL_ONE, st.fm.blend ? st.fm.dst : GL_ZERO, GL_CONSTANT_ALPHA, GL_ZERO);
 	glfn.glBlendColor(0.0f, 0.0f, 0.0f, (std::min)(1.0f, target * 255.0f / (254 - m->layer)));
-	++gScreenDraws;
-	return true;
+	return SCREEN_MARKED;
 }
 static void endScreenMark(const ScreenMarkState& st) {
 	endFieldMark(st.fm);
@@ -6062,8 +6072,12 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	// Model screens: one texture layer, at +0x244 (drawSurfaceToBitmap binds it from there), and no haze pass, so
 	// the flush changes no blend state of its own while the mark is set.
 	ScreenMarkState sm;
-	const bool screen = !marked && !gInStructure && layers == 1 && !hazed &&
-		beginScreenMark(sm, *(const GLuint*)(s + 0x244));
+	int why = SCREEN_NONE;
+	if (!marked && screenMaster(*(const GLuint*)(s + 0x244)))
+		why = gInStructure ? SCREEN_IN_BUILDING : layers != 1 ? SCREEN_LAYERS : hazed ? SCREEN_HAZED :
+			beginScreenMark(sm, *(const GLuint*)(s + 0x244));
+	if (why != SCREEN_NONE) ++gScreenSeen[why];
+	const bool screen = why == SCREEN_MARKED;
 	if (!gInMoveable) {
 		((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
 		if (marked) endFieldMark(fm);
@@ -7405,9 +7419,12 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		n += snprintf(line + n, sizeof(line) - n, " %s%s", gFxSeen[i][0] == '*' ? "*" : "", gFxSeen[i] + 1);
 	print("%s", line);
 	gFxDraws = 0;
-	snprintf(line, sizeof(line), "  Model screen batches marked for bloom: %u", gScreenDraws);
+	snprintf(line, sizeof(line), "  Model screen batches: marked %u | not marked: bloom off %u, mask not whole %u, "
+		"no alpha %u, darkening %u, layers %u, hazed %u, in a building %u", gScreenSeen[SCREEN_MARKED],
+		gScreenSeen[SCREEN_BLOOM_OFF], gScreenSeen[SCREEN_NOT_WHOLE], gScreenSeen[SCREEN_NO_ALPHA],
+		gScreenSeen[SCREEN_DARKENS], gScreenSeen[SCREEN_LAYERS], gScreenSeen[SCREEN_HAZED], gScreenSeen[SCREEN_IN_BUILDING]);
 	print("%s", line);
-	gScreenDraws = 0;
+	memset(gScreenSeen, 0, sizeof(gScreenSeen));
 	if (!gBldLoaded) {
 		if (gBldLoad)
 			snprintf(line, sizeof(line), "  Buildings loading: %ld decoded in %lu ms", gBldLoad->decoded,
