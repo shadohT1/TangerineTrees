@@ -72,6 +72,8 @@ TerrainPicker::Row(4, "Sunlit relief", "buildingnormals", 1, 0, 1, "SetBuildingN
 TerrainPicker::Row(4, "Anti-tiling", "antitile", 1, 0, 1, "SetAntiTile", "toggle");
 TerrainPicker::Row(4, "Detail range", "buildingdetail", 1, 1, 64, "SetBuildingDetail", "slider");
 TerrainPicker::Row(5, "Bloom", "bloom", 0.1, 0, 4, "SetBloom", "slider");
+TerrainPicker::Row(5, "Bloom per effect", "fxopen", 1, 0, 0, "", "open");
+$TerrainPicker::FxOpenRow = $TerrainPicker::Rows - 1;
 TerrainPicker::Row(5, "Building glow", "buildingglow", 0.05, 0, 4, "SetBuildingGlow", "slider");
 TerrainPicker::Row(5, "Smoothing (FXAA)", "fxaa", 1, 0, 1, "SetFxaa", "toggle");
 TerrainPicker::Row(5, "Sharpen", "sharpen", 0.05, 0, 1, "SetSharpen", "slider");
@@ -84,6 +86,31 @@ TerrainPicker::Row(6, "Colour grade", "grade", 1, 0, 0, "", "cycle");
 TerrainPicker::Row(6, "Grade strength", "gradestrength", 0.05, 0, 1, "SetGradeStrength", "slider");
 TerrainPicker::Row(5, "Bloom debug", "bloomdebug", 1, 0, 2, "SetBloomDebug", "slider");
 TerrainPicker::Row(5, "Building debug", "buildingdebug", 1, 0, 3, "SetBuildingDebug", "slider");
+
+// The effect bloom screen, opened from the Screen tab (it has no tab of its own): one section of the plugin's list
+// (TangerineTrees::BloomSection, BloomEntry) at a time, eight sliders a page. The plugin saves each change to the
+// player's own file, plugins\TangerineTrees_bloom.csv, so nothing waits for the menu to close.
+$TerrainPicker::FxTab = 7;
+$TerrainPicker::FxPerPage = 8;
+function TerrainPicker::FxRows() {
+	TerrainPicker::Row($TerrainPicker::FxTab, "Show", "fxsection", 1, 0, 0, "", "cycle");
+	TerrainPicker::Row($TerrainPicker::FxTab, "Page", "fxpage", 1, 0, 0, "", "cycle");
+	for (%s = 1; %s <= $TerrainPicker::FxPerPage; %s++) {
+		TerrainPicker::Row($TerrainPicker::FxTab, "", "fx" @ %s, 0.05, 0, 1, "", "slider");
+		$TerrainPicker::Slot[$TerrainPicker::Rows - 1] = %s;
+		$TerrainPicker::Unit[$TerrainPicker::Rows - 1] = 100;
+	}
+	TerrainPicker::Row($TerrainPicker::FxTab, "Defaults", "fxreset", 1, 0, 0, "", "open");
+	TerrainPicker::Row($TerrainPicker::FxTab, "Back", "fxback", 1, 0, 0, "", "open");
+}
+TerrainPicker::FxRows();
+// What a slider does, by section (the order of TangerineTrees::BloomSection).
+$TerrainPicker::FxHelp[0] = "Glowing effects drawn this game, newest first. 0 no glow, 100 full; saved at once.";
+$TerrainPicker::FxHelp[1] = "Every glowing part of a weapon together. Each effect part sets them one by one.";
+$TerrainPicker::FxHelp[2] = "Jet flames, by armour. 0 no glow, 100 full; saved at once.";
+$TerrainPicker::FxHelp[3] = "One effect model or beam at a time. 0 no glow, 100 full; saved at once.";
+$TerrainPicker::FxHelp[4] = "Blinking lights on bases and vehicles. 0 no glow, 100 full; saved at once.";
+$TerrainPicker::FxHelp[5] = "Glowing building textures: screens, panels, painted lights. Saved at once.";
 
 // key, the unit a typed value is in (100: percent, so 100 means 1), and the line's explanation
 function TerrainPicker::About(%key, %unit, %help) {
@@ -120,7 +147,12 @@ TerrainPicker::About("buildinglamps", 1, "Indoor highlights from the lamps nearb
 TerrainPicker::About("buildingnormals", 1, "Lights the relief from the map's sun; off lights it from the top left.");
 TerrainPicker::About("antitile", 1, "Breaks up the visible repeat of large building textures.");
 TerrainPicker::About("buildingdetail", 1, "Keeps building detail further out, so indoor light does not flip as you move.");
-TerrainPicker::About("bloom", 100, "Glow of lights, screens, fields and weapons. Per item: buildings\\bloom.csv");
+TerrainPicker::About("bloom", 100, "Glow of lights, screens, fields and weapons, all together.");
+TerrainPicker::About("fxopen", 1, "How strongly each weapon, jet, light and screen glows, one by one.");
+TerrainPicker::About("fxsection", 1, "Fire a weapon, then Seen this game lists what it drew.");
+TerrainPicker::About("fxpage", 1, "More of this section.");
+TerrainPicker::About("fxreset", 1, "Puts every line of this section, on all its pages, back to its default.");
+TerrainPicker::About("fxback", 1, "Back to the Screen tab.");
 TerrainPicker::About("buildingglow", 100, "Glow of the lights painted into the building textures.");
 TerrainPicker::About("fxaa", 1, "Smooths jagged edges in the 3D view; the HUD stays sharp.");
 TerrainPicker::About("sharpen", 100, "Brings back texture detail after the smoothing.");
@@ -134,9 +166,104 @@ TerrainPicker::About("aodebug", 1, "1 shows the occlusion alone (white is none),
 TerrainPicker::About("bloomdebug", 1, "1 shows what blooms, 2 the bloom alone, to tune it.");
 TerrainPicker::About("buildingdebug", 1, "1 shows remastered textures green, 2 the relief's light, 3 the shine.");
 
+// ---- the effect bloom screen's list ----
+
+// Counts the sections and the open section's lines. The first time, Seen this game opens if something has glowed.
+function TerrainPicker::CountItems() {
+	%s = 0;
+	while (TangerineTrees::BloomSection(%s) != "")
+		%s++;
+	$TerrainPicker::FxSections = %s;
+	if (!$TerrainPicker::FxChosen) {
+		$TerrainPicker::FxChosen = true;
+		$TerrainPicker::FxSection = 1;
+		if (TangerineTrees::BloomEntry(0, 0) != "")
+			$TerrainPicker::FxSection = 0;
+	}
+	// kept as read, so an effect first seen while the screen is open does not move the lines under the mouse
+	%n = 0;
+	%key = TangerineTrees::BloomEntry($TerrainPicker::FxSection, 0);
+	while (%key != "") {
+		$TerrainPicker::FxKey[%n] = %key;
+		%n++;
+		%key = TangerineTrees::BloomEntry($TerrainPicker::FxSection, %n);
+	}
+	$TerrainPicker::FxCount = %n;
+	if ($TerrainPicker::FxPage >= TerrainPicker::FxPages())
+		$TerrainPicker::FxPage = 0;
+}
+
+function TerrainPicker::FxPages() {
+	%pages = floor(($TerrainPicker::FxCount + $TerrainPicker::FxPerPage - 1) / $TerrainPicker::FxPerPage);
+	if (%pages < 1)
+		return 1;
+	return %pages;
+}
+
+// The key of the item line %i shows on this page (a name, or "#disc" for a weapon), or "" when it is not an effect
+// line or the section ends first.
+function TerrainPicker::Item(%i) {
+	%slot = $TerrainPicker::Slot[%i];
+	if (!%slot)
+		return "";
+	%n = $TerrainPicker::FxPage * $TerrainPicker::FxPerPage + %slot - 1;
+	if (%n >= $TerrainPicker::FxCount)
+		return "";
+	return $TerrainPicker::FxKey[%n];
+}
+
+// Whether line %i belongs on the screen open now. The plain list (no t1-script-libs) has no effect screen.
+function TerrainPicker::Shown(%i) {
+	%fx = $TerrainPicker::RowTab[%i] == $TerrainPicker::FxTab;
+	if (!$TerrainPicker::Window)
+		return !%fx && $TerrainPicker::Kind[%i] != "open";
+	if (%fx != ($TerrainPicker::CurTab == $TerrainPicker::FxTab))
+		return false;
+	if ($TerrainPicker::Get[%i] == "fxpage")
+		return TerrainPicker::FxPages() > 1;
+	return !$TerrainPicker::Slot[%i] || TerrainPicker::Item(%i) != "";
+}
+
+function TerrainPicker::LabelOf(%i) {
+	if ($TerrainPicker::Slot[%i])
+		return TangerineTrees::BloomEntryLabel(TerrainPicker::Item(%i));
+	return $TerrainPicker::Label[%i];
+}
+
+// Line %i's value: a plugin setting, or an effect line's bloom strength.
+function TerrainPicker::Value(%i) {
+	if (!$TerrainPicker::Slot[%i])
+		return TangerineTrees::Get($TerrainPicker::Get[%i]);
+	%item = TerrainPicker::Item(%i);
+	if (%item == "")
+		return 0;
+	return TangerineTrees::GetBloomItem(%item);
+}
+
 function TerrainPicker::Text(%i) {
 	%key = $TerrainPicker::Get[%i];
-	%v = TangerineTrees::Get(%key);
+	if (%key == "fxsection") {
+		%name = TangerineTrees::BloomSection($TerrainPicker::FxSection);
+		if ($TerrainPicker::FxCount == 0 && $TerrainPicker::FxSection == 0)
+			return %name @ "  (nothing yet: fire a weapon)";
+		if ($TerrainPicker::FxCount == 0)
+			return %name @ "  (none here yet)";
+		%s = $TerrainPicker::FxSection + 1;
+		return %name @ "  (" @ %s @ " of " @ $TerrainPicker::FxSections @ ")";
+	}
+	if (%key == "fxpage") {
+		%page = $TerrainPicker::FxPage + 1;
+		return %page @ " of " @ TerrainPicker::FxPages();
+	}
+	if (%key == "fxopen")
+		return "weapons, jets, lights, screens  >";
+	if (%key == "fxreset")
+		return "put this section back to its defaults";
+	if (%key == "fxback")
+		return "<  Screen tab";
+	if ($TerrainPicker::Slot[%i])
+		return TangerineTrees::BloomItemText(TerrainPicker::Item(%i));
+	%v = TerrainPicker::Value(%i);
 	if ($TerrainPicker::Kind[%i] == "toggle") {
 		if (%v == 1)
 			return "on";
@@ -187,22 +314,31 @@ function TerrainPicker::Draw() {
 	%labels = "";
 	%values = "";
 	for (%i = 0; %i < $TerrainPicker::Rows; %i++) {
-		%font = "<f1>";
-		if (%i == $TerrainPicker::Line)
-			%font = "<f2>";
-		%labels = %labels @ %font @ $TerrainPicker::Label[%i] @ "\n";
-		%values = %values @ %font @ TerrainPicker::Text(%i) @ "\n";
+		if (TerrainPicker::Shown(%i)) {
+			%font = "<f1>";
+			if (%i == $TerrainPicker::Line)
+				%font = "<f2>";
+			%labels = %labels @ %font @ $TerrainPicker::Label[%i] @ "\n";
+			%values = %values @ %font @ TerrainPicker::Text(%i) @ "\n";
+		}
 	}
 	Control::setValue("TerrainPicker::Labels", %labels);
 	Control::setValue("TerrainPicker::Values", %values);
 }
 
+// To the next line shown: the effect screen's lines while it is open, every other line otherwise.
 function TerrainPicker::Move(%by) {
-	$TerrainPicker::Line += %by;
-	if ($TerrainPicker::Line < 0)
-		$TerrainPicker::Line = $TerrainPicker::Rows - 1;
-	if ($TerrainPicker::Line >= $TerrainPicker::Rows)
-		$TerrainPicker::Line = 0;
+	%i = $TerrainPicker::Line;
+	for (%n = 0; %n < $TerrainPicker::Rows; %n++) {
+		%i += %by;
+		if (%i < 0)
+			%i = $TerrainPicker::Rows - 1;
+		if (%i >= $TerrainPicker::Rows)
+			%i = 0;
+		if (TerrainPicker::Shown(%i))
+			%n = $TerrainPicker::Rows;
+	}
+	$TerrainPicker::Line = %i;
 	if ($TerrainPicker::Window)
 		TerrainPicker::ShowTab($TerrainPicker::RowTab[$TerrainPicker::Line]); // moving past a tab's last line opens the next
 	$TerrainPicker::Fresh = false;
@@ -213,11 +349,54 @@ function TerrainPicker::Change(%by) {
 	TerrainPicker::ChangeRow($TerrainPicker::Line, %by);
 }
 
+// Opens section %s of the effect screen (wrapping round) at its first page.
+function TerrainPicker::ShowSection(%s) {
+	if (!$TerrainPicker::FxSections)
+		TerrainPicker::CountItems();
+	if (%s < 0)
+		%s = $TerrainPicker::FxSections - 1;
+	if (%s >= $TerrainPicker::FxSections)
+		%s = 0;
+	$TerrainPicker::FxChosen = true;
+	$TerrainPicker::FxSection = %s;
+	$TerrainPicker::FxPage = 0;
+	TerrainPicker::ShowTab($TerrainPicker::FxTab);
+}
+
 function TerrainPicker::ChangeRow(%i, %by) {
 	$TerrainPicker::Fresh = false;
 	$TerrainPicker::Line = %i;
 	%key = $TerrainPicker::Get[%i];
-	%v = TangerineTrees::Get(%key);
+	if (%key == "fxopen") {
+		TerrainPicker::ShowTab($TerrainPicker::FxTab);
+		return;
+	}
+	if (%key == "fxback") {
+		TerrainPicker::ShowTab($TerrainPicker::RowTab[$TerrainPicker::FxOpenRow]);
+		$TerrainPicker::Line = $TerrainPicker::FxOpenRow;
+		TerrainPicker::Draw();
+		return;
+	}
+	if (%key == "fxsection") {
+		TerrainPicker::ShowSection($TerrainPicker::FxSection + %by);
+		return;
+	}
+	if (%key == "fxreset") {
+		for (%n = 0; %n < $TerrainPicker::FxCount; %n++)
+			TangerineTrees::ResetBloomItem($TerrainPicker::FxKey[%n]);
+		TerrainPicker::ShowTab($TerrainPicker::FxTab); // the sliders, at their defaults
+		return;
+	}
+	if (%key == "fxpage") {
+		$TerrainPicker::FxPage += %by;
+		if ($TerrainPicker::FxPage < 0)
+			$TerrainPicker::FxPage = TerrainPicker::FxPages() - 1;
+		if ($TerrainPicker::FxPage >= TerrainPicker::FxPages())
+			$TerrainPicker::FxPage = 0;
+		TerrainPicker::ShowTab($TerrainPicker::FxTab); // the lines of the new page
+		return;
+	}
+	%v = TerrainPicker::Value(%i);
 	if (%key == "enabled") {
 		TangerineTrees::Toggle();
 	} else if (%key == "preset") {
@@ -261,14 +440,20 @@ function TerrainPicker::Set(%i, %v) {
 		%v = $TerrainPicker::Min[%i];
 	if (%v > $TerrainPicker::Max[%i])
 		%v = $TerrainPicker::Max[%i];
-	eval("TangerineTrees::" @ $TerrainPicker::Set[%i] @ "(" @ %v @ ");");
+	if ($TerrainPicker::Slot[%i]) {
+		%item = TerrainPicker::Item(%i);
+		if (%item != "")
+			TangerineTrees::SetBloomItem(%item, %v);
+	}
+	else
+		eval("TangerineTrees::" @ $TerrainPicker::Set[%i] @ "(" @ %v @ ");");
 	TerrainPicker::Draw();
 }
 
 // ---- the window (t1-script-libs) ----
 
 $TerrainPicker::WinW = 784; // seven tabs
-$TerrainPicker::WinH = 436; // the longest tab (10 rows), the hint and a margin
+$TerrainPicker::WinH = 500; // the longest screen (the effect screen, 12 rows), the hint and a margin
 
 // One row of controls per line, made once; a tab shows its own lines.
 function TerrainPicker::MakeWindow() {
@@ -310,7 +495,7 @@ function TerrainPicker::MakeWindow() {
 			HudButton::onClick(%b, "TerrainPicker::Next", %i);
 			Obj::named("TerrainPickerV" @ %i, "HudLabel", %p, 242, %y, %w - 296, 18);
 		}
-		else if (%kind == "toggle") {
+		else if (%kind == "toggle" || %kind == "open") {
 			%b = Obj::named("TerrainPickerBox" @ %i, "HudButton", %p, 210, %y - 3, %w - 234, 22);
 			HudButton::onClick(%b, "TerrainPicker::Next", %i);
 		}
@@ -360,7 +545,7 @@ function TerrainPicker::RowControls(%i) {
 	%kind = $TerrainPicker::Kind[%i];
 	if (%kind == "cycle")
 		return "TerrainPickerL" @ %i @ " TerrainPickerV" @ %i @ " TerrainPickerPrev" @ %i @ " TerrainPickerPrev" @ %i @ "T TerrainPickerNext" @ %i @ " TerrainPickerNext" @ %i @ "T";
-	if (%kind == "toggle")
+	if (%kind == "toggle" || %kind == "open")
 		return "TerrainPickerL" @ %i @ " TerrainPickerBox" @ %i @ " TerrainPickerBox" @ %i @ "T";
 	return "TerrainPickerL" @ %i @ " TerrainPickerSB" @ %i @ " TerrainPickerS" @ %i @ " TerrainPickerV" @ %i;
 }
@@ -369,9 +554,15 @@ function TerrainPicker::ShowTab(%t) {
 	if (%t != $TerrainPicker::CurTab)
 		$TerrainPicker::Fresh = true;
 	$TerrainPicker::CurTab = %t;
+	%title = "TangerineTrees";
+	if (%t == $TerrainPicker::FxTab) {
+		TerrainPicker::CountItems();
+		%title = "TangerineTrees: bloom per effect";
+	}
+	HudPanel::setTitle($TerrainPicker::Panel, %title);
 	%first = -1;
 	for (%i = 0; %i < $TerrainPicker::Rows; %i++) {
-		%on = $TerrainPicker::RowTab[%i] == %t;
+		%on = $TerrainPicker::RowTab[%i] == %t && TerrainPicker::Shown(%i);
 		if (%on && %first == -1)
 			%first = %i;
 		%names = TerrainPicker::RowControls(%i);
@@ -379,7 +570,7 @@ function TerrainPicker::ShowTab(%t) {
 			Control::setVisible(getWord(%names, %k), %on);
 	}
 	TerrainPicker::PlaceSliders();
-	if ($TerrainPicker::RowTab[$TerrainPicker::Line] != %t)
+	if ($TerrainPicker::RowTab[$TerrainPicker::Line] != %t || !TerrainPicker::Shown($TerrainPicker::Line))
 		$TerrainPicker::Line = %first;
 	TerrainPicker::Draw();
 }
@@ -402,7 +593,7 @@ function TerrainPicker::DrawWindow() {
 		Control::setValue("TerrainPickerTab" @ %t @ "T", %font @ "  " @ $TerrainPicker::TabLabel[%t]);
 	}
 	for (%i = 0; %i < $TerrainPicker::Rows; %i++) {
-		if ($TerrainPicker::RowTab[%i] == $TerrainPicker::CurTab)
+		if ($TerrainPicker::RowTab[%i] == $TerrainPicker::CurTab && TerrainPicker::Shown(%i))
 			TerrainPicker::DrawRow(%i);
 	}
 	TerrainPicker::DrawHint();
@@ -425,6 +616,8 @@ function TerrainPicker::DrawHint() {
 	if (!$TerrainPicker::Window)
 		return;
 	%text = "<f1>" @ $TerrainPicker::Help[$TerrainPicker::Line];
+	if ($TerrainPicker::Slot[$TerrainPicker::Line])
+		%text = "<f1>" @ $TerrainPicker::FxHelp[$TerrainPicker::FxSection];
 	if ($TerrainPicker::Fresh)
 		%text = "<f0>arrows or the mouse     type a number and Enter     alt t closes and saves";
 	if (String::len($TerrainPicker::Entry) > 0)
@@ -451,6 +644,16 @@ function TerrainPicker::Enter() {
 		TangerineTrees::SetGrade(floor(%v));
 	} else if (%key == "aniso") {
 		TangerineTrees::SetAniso(floor(%v));
+	} else if (%key == "fxsection") {
+		if (%v >= 1 && %v <= $TerrainPicker::FxSections)
+			TerrainPicker::ShowSection(floor(%v) - 1);
+	} else if (%key == "fxpage") {
+		if (%v >= 1 && %v <= TerrainPicker::FxPages()) {
+			$TerrainPicker::FxPage = floor(%v) - 1;
+			TerrainPicker::ShowTab($TerrainPicker::FxTab);
+		}
+	} else if ($TerrainPicker::Kind[%i] == "open") {
+		return;
 	} else if ($TerrainPicker::Kind[%i] == "toggle") {
 		if (%v != 0)
 			%v = 1;
@@ -466,20 +669,22 @@ function TerrainPicker::DrawRow(%i) {
 	%font = "<f1>";
 	if (%i == $TerrainPicker::Line)
 		%font = "<f2>";
-	Control::setValue("TerrainPickerL" @ %i, %font @ $TerrainPicker::Label[%i]);
+	Control::setValue("TerrainPickerL" @ %i, %font @ TerrainPicker::LabelOf(%i));
 	if ($TerrainPicker::Kind[%i] == "toggle") {
 		%box = "[  ]  ";
 		if (TangerineTrees::Get($TerrainPicker::Get[%i]) == 1)
 			%box = "[x]  ";
 		Control::setValue("TerrainPickerBox" @ %i @ "T", %font @ %box @ TerrainPicker::Text(%i));
 	}
+	else if ($TerrainPicker::Kind[%i] == "open")
+		Control::setValue("TerrainPickerBox" @ %i @ "T", %font @ TerrainPicker::Text(%i));
 	else
 		Control::setValue("TerrainPickerV" @ %i, %font @ TerrainPicker::Text(%i));
 }
 
 // Sliders are only placed here (opening, a tab, the keys, a preset), never by a redraw, so a drag is not fought.
 function TerrainPicker::PlaceSlider(%i) {
-	%v = TangerineTrees::Get($TerrainPicker::Get[%i]);
+	%v = TerrainPicker::Value(%i);
 	Control::setValue("TerrainPickerS" @ %i, (%v - $TerrainPicker::Min[%i]) / ($TerrainPicker::Max[%i] - $TerrainPicker::Min[%i]));
 }
 
@@ -496,7 +701,7 @@ function TerrainPicker::Slide(%i) {
 	%step = $TerrainPicker::Step[%i];
 	%v = %min + floor(Control::getValue("TerrainPickerS" @ %i) * ($TerrainPicker::Max[%i] - %min) / %step + 0.5) * %step;
 	$TerrainPicker::Line = %i;
-	if (%v != TangerineTrees::Get($TerrainPicker::Get[%i]))
+	if (%v != TerrainPicker::Value(%i))
 		TerrainPicker::Set(%i, %v);
 	else
 		TerrainPicker::Draw();

@@ -1760,6 +1760,107 @@ static void testOpenGL() {
 				gBldSwaps.empty() && wb == 4 && unitsKept() && glGetError() == GL_NO_ERROR,
 				"Lights: each blink frame is found unswapped with its own bloom strength; the off frame and another "
 				"colour get none");
+			{ // Bloom items: the player's file over bloom.csv's defaults, weapons set all parts, every change saved, reset
+				char tmpDir[MAX_PATH];
+				GetTempPathA(MAX_PATH, tmpDir);
+				gBloomUserPath = std::string(tmpDir) + "tt_bloom_user.csv";
+				if (FILE* fp = fopen(gBloomUserPath.c_str(), "w")) { fputs("name,strength\nlflame,0.2\n", fp); fclose(fp); }
+				auto userFile = [&]() {
+					std::string text;
+					if (FILE* fp = fopen(gBloomUserPath.c_str(), "r")) {
+						char buf[512] = {};
+						text.assign(buf, fread(buf, 1, sizeof(buf) - 1, fp));
+						fclose(fp);
+					}
+					return text;
+				};
+				auto approx = [](float a, float b) { return fabsf(a - b) < 1e-4f; };
+				gBloomUserRead = false;
+				gBloomUser.clear();
+				gBloomDefaults = { { "dsply_x", 0.3f }, { "bluex", 0.5f } };
+				gFxBloom = gBloomDefaults;
+				gBldMasters.resize(1);
+				gBldMasters[0].name = "dsply_x";
+				gBldMasters[0].glow = true;
+				gBldMasters[0].bloomDim = 70;
+				ensureUserBloom();
+				const bool userRead = approx(fxBloomStrength("lflame", 6), 0.2f);
+				// before the building list has loaded, a value that may equal its default is kept, not dropped
+				const BloomRows defaults = gBloomDefaults;
+				gBloomDefaults.clear();
+				gBloomDefaultsRead = false;
+				const char* early[3] = { "", "dsply_x", "1" };
+				const bool keptEarly = strcmp(cmdSetBloomItem(0, 0, 3, early), "True") == 0 &&
+					userFile() == "name,strength\ndsply_x,1\nlflame,0.2\n";
+				gBloomDefaults = defaults;
+				gBloomDefaultsRead = true;
+				const char* setDisc[3] = { "", "#disc", "0.4" };
+				const char* setLight[3] = { "", "blink1", "0.5" };
+				const char* setTex[3] = { "", "DSPLY_X", "0.25" };
+				const char* setJet[3] = { "", "lflame", "1" };
+				const char* badGroup[3] = { "", "#nope", "0.5" };
+				const char* badK[3] = { "", "plasmabolt", "2" };
+				const bool set = strcmp(cmdSetBloomItem(0, 0, 3, setDisc), "True") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, setLight), "True") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, setTex), "True") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, setJet), "True") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, badGroup), "False") == 0 &&
+					strcmp(cmdSetBloomItem(0, 0, 3, badK), "False") == 0;
+				const float kl = lightBloom(tex[0]);
+				const bool live = approx(kl, kb * 0.5f) && gBldMasters[0].bloomDim == 75 &&
+					approx(fxBloomStrength("discb", 5), 0.4f) && approx(fxBloomStrength("bluex", 5), 0.4f) &&
+					approx(fxBloomStrength("lflame", 6), 1.0f);
+				const std::string saved = userFile();
+				const bool texts = bloomText("#disc") == "40 percent  (default 100)" &&
+					bloomText("dsply_x") == "25 percent  (default 30)" && bloomText("lflame") == "100 percent";
+				const char* setPart[3] = { "", "discb", "0.6" };
+				cmdSetBloomItem(0, 0, 3, setPart);
+				const bool mixed = bloomText("#disc") == "60 percent  (parts differ)";
+				const char* resetDisc[2] = { "", "#disc" };
+				const bool reset = strcmp(cmdResetBloomItem(0, 0, 2, resetDisc), "True") == 0 &&
+					approx(fxBloomStrength("discb", 5), 1.0f) && approx(fxBloomStrength("bluex", 5), 0.5f) &&
+					userFile() == "name,strength\nblink1,0.5\ndsply_x,0.25\n";
+				noteSeenEffect("plasmabolt", 10);
+				noteSeenEffect("beam", 4);
+				noteSeenEffect("plasmabolt", 10);
+				const char* sec1[2] = { "", "1" };
+				const char* weapon0[3] = { "", "1", "0" };
+				const char* seen0[3] = { "", "0", "0" };
+				const char* seen2[3] = { "", "0", "2" };
+				const char* labelDisc[2] = { "", "#disc" };
+				std::vector<std::string> lights, screens;
+				bloomSection(4, lights);
+				bloomSection(5, screens);
+				const bool sections = strcmp(cmdBloomSection(0, 0, 2, sec1), "Weapons") == 0 &&
+					strcmp(cmdBloomEntry(0, 0, 3, weapon0), "#disc") == 0 &&
+					strcmp(cmdBloomEntryLabel(0, 0, 2, labelDisc), "Disc launcher") == 0 &&
+					strcmp(cmdBloomEntry(0, 0, 3, seen0), "beam") == 0 && strcmp(cmdBloomEntry(0, 0, 3, seen2), "") == 0 &&
+					bloomLabel("plasmabolt") == "Plasma: bolt" &&
+					std::find(lights.begin(), lights.end(), "blink4") != lights.end() &&
+					std::find(screens.begin(), screens.end(), "dsply_x") != screens.end() &&
+					std::find(screens.begin(), screens.end(), "blink1") == screens.end();
+				bool labelled = true; // every effect that can glow has a menu label
+				for (const char* n : GLOW_SHAPES) labelled &= bloomPart(n) != NULL;
+				for (const char* n : FX_NAMES) labelled &= bloomPart(n) != NULL;
+				printf("  bloom items: light %.3f (was %.3f), texture dim %d, disc %s; saved:\n%s", kl, kb,
+					gBldMasters[0].bloomDim, bloomText("#disc").c_str(), saved.c_str());
+				printf("  read %d early %d set %d live %d texts %d mixed %d reset %d sections %d labelled %d\n", userRead,
+					keptEarly, set, live, texts, mixed, reset, sections, labelled);
+				check(userRead && keptEarly && set && live && texts && mixed && reset && sections && labelled &&
+					saved == "name,strength\nblink1,0.5\nbluex,0.4\ndiscb,0.4\ndsply_x,0.25\n",
+					"Bloom items: the player's file is laid over bloom.csv; a weapon sets all its parts; a light, a "
+					"texture and an effect change live and are saved at once, a default value drops its row; texts show "
+					"the default or mixed parts; reset puts defaults back; sections and seen list; every effect labelled");
+				DeleteFileA(gBloomUserPath.c_str());
+				gBloomUserPath.clear();
+				gBloomUserRead = false;
+				gBloomUser.clear();
+				gBloomDefaults.clear();
+				gBloomDefaultsRead = false;
+				gFxBloom.clear();
+				gFxSeenGlow.clear();
+				gBldMasters.clear();
+			}
 			gMode = 0;
 			tickBuildings();
 			const bool cleared = lightBloom(tex[0]) == 0.0f;
