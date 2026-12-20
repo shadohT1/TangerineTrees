@@ -602,13 +602,15 @@ function TerrainPicker::MakeWindow() {
 		Obj::named("TerrainPickerL" @ %i, "HudLabel", %p, 24, %y, 180, 18);
 		%kind = $TerrainPicker::Kind[%i];
 		if (%kind == "cycle") {
+			// Before the buttons: setting a label's text widens it to the window, and a label made later lies
+			// over the > button and takes its clicks.
+			Obj::named("TerrainPickerV" @ %i, "HudLabel", %p, 242, %y, %w - 296, 18);
 			%b = Obj::named("TerrainPickerPrev" @ %i, "HudButton", %p, 210, %y - 3, 24, 22);
 			HudButton::setLabel(%b, "<");
 			HudButton::onClick(%b, "TerrainPicker::Prev", %i);
 			%b = Obj::named("TerrainPickerNext" @ %i, "HudButton", %p, %w - 48, %y - 3, 24, 22);
 			HudButton::setLabel(%b, ">");
 			HudButton::onClick(%b, "TerrainPicker::Next", %i);
-			Obj::named("TerrainPickerV" @ %i, "HudLabel", %p, 242, %y, %w - 296, 18);
 		}
 		else if (%kind == "toggle" || %kind == "open")
 			HudButton::onClick(Obj::named("TerrainPickerBox" @ %i, "HudButton", %p, 210, %y - 3, %w - 234, 22), "TerrainPicker::Next", %i);
@@ -624,7 +626,9 @@ function TerrainPicker::MakeWindow() {
 			%s.maxVal = "1";
 			%s.numDiscreteValues = "0";
 			%s.consoleCommand = "TerrainPicker::Slide(" @ %i @ ");";
-			%s.active = "True";
+			// Inactive: the game lets the arrow keys move keyboard focus between the active controls on screen,
+			// like Tab, and a control with the focus takes every key, so no key map, the menu's included, sees one.
+			%s.active = "False";
 			FGSlider::setDiscretePositions("TerrainPickerS" @ %i, 0);
 			Obj::named("TerrainPickerV" @ %i, "HudLabel", %p, 526, %y, %w - 546, 18);
 		}
