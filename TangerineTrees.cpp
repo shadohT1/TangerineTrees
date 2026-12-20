@@ -5145,27 +5145,66 @@ static unsigned gStructDraws[2] = {};  // interior draws without / with the stru
 static unsigned gShapeDraws[2] = {};   // elevator batches without / with the shape shader, since the last Info
 static unsigned gFieldDraws = 0;       // force field batches marked for bloom, since the last Info
 static GLint gFieldBlend[2] = {};      // the last marked batch's colour blend factors
+static unsigned gFxDraws = 0;          // effect batches marked for bloom, since the last Info
+static char gFxSeen[24][24] = {};      // effect model names met, for Info; first character '*' when it glows
+static int gFxSeenCount = 0;
 
 // Force fields glow: while one draws, only the alpha blend factors change, to ZERO, ZERO, so every pixel it covers
 // leaves alpha 0, the bloom pass's full mark; its colour blends as stock. Nothing changes when bloom is off or alpha
 // is not written. endFieldMark puts back the factors read here.
-struct FieldMarkState { GLint src, dst, srcA, dstA; };
-static bool beginFieldMark(FieldMarkState& st) {
+// cover (effects: beams, trails, explosions, jets): a blended batch marks by its coverage instead, alpha times
+// (1 - source alpha), so a quad's clear texels leave the mark as it was; an unblended one is blended ONE, ZERO and marks
+// fully; one that darkens (source factor ZERO) is not marked.
+struct FieldMarkState { GLint src, dst, srcA, dstA; GLboolean blend; };
+static bool beginFieldMark(FieldMarkState& st, bool cover = false) {
 	GLboolean mask[4] = {};
 	glGetBooleanv(GL_COLOR_WRITEMASK, mask);
-	if (gBloom <= 0.0f || !glfn.hasSeparateBlend || !mask[3] || !glIsEnabled(GL_BLEND)) return false;
+	if (gBloom <= 0.0f || !glfn.hasSeparateBlend || !mask[3]) return false;
+	st.blend = glIsEnabled(GL_BLEND);
+	if (!st.blend && !cover) return false;
 	glGetIntegerv(GL_BLEND_SRC_RGB, &st.src);
 	glGetIntegerv(GL_BLEND_DST_RGB, &st.dst);
 	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st.srcA);
 	glGetIntegerv(GL_BLEND_DST_ALPHA, &st.dstA);
-	glfn.glBlendFuncSeparate(st.src, st.dst, GL_ZERO, GL_ZERO);
-	gFieldBlend[0] = st.src;
-	gFieldBlend[1] = st.dst;
-	++gFieldDraws;
+	if (!st.blend) {
+		glEnable(GL_BLEND);
+		glfn.glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ZERO);
+	} else if (cover && st.src == GL_ZERO) {
+		return false;
+	} else {
+		glfn.glBlendFuncSeparate(st.src, st.dst, GL_ZERO, cover ? GL_ONE_MINUS_SRC_ALPHA : GL_ZERO);
+	}
+	if (cover) {
+		++gFxDraws;
+	} else {
+		gFieldBlend[0] = st.src;
+		gFieldBlend[1] = st.dst;
+		++gFieldDraws;
+	}
 	return true;
 }
 static void endFieldMark(const FieldMarkState& st) {
 	glfn.glBlendFuncSeparate(st.src, st.dst, st.srcA, st.dstA);
+	if (!st.blend) glDisable(GL_BLEND);
+}
+
+// The stock models drawn whole as glowing effects: explosions, projectiles and their trails, jet flames, shield hits.
+// Smoke, dust, steam, shells and grenades are left out. Matched on the model's file name, without folder or ".dts".
+static const char* const GLOW_SHAPES[] = {
+	"bluex", "chainspk", "discb", "enbolt", "enex", "fiery", "flash_large", "flash_medium", "flash_small", "fusionbolt",
+	"fusionex", "hflame", "laserhit", "lflame", "mflame", "mortarex", "plasmabolt", "plasmaex", "plasmatrail",
+	"plastrail", "pulse", "shield", "shield_large", "shield_medium", "shockwave", "shockwave_large", "shotgunbolt",
+	"shotgunex", "tumult_large", "tumult_medium", "tumult_small", "zap", "zap_5",
+};
+static bool glowShapeName(const char* path) {
+	const char* base = path;
+	for (const char* p = path; *p; ++p)
+		if (*p == '/' || *p == '\\') base = p + 1;
+	size_t n = strlen(base);
+	if (n > 4 && _stricmp(base + n - 4, ".dts") == 0) n -= 4;
+	for (const char* g : GLOW_SHAPES)
+		if (strlen(g) == n && _strnicmp(base, g, n) == 0) return true;
+	return false;
 }
 
 // Only the references of every master stay loaded. Tribes has a 2 GB address space and all 170 decoded masters took
@@ -5889,6 +5928,64 @@ static void __fastcall hookShapeRender(void* self, void* /*edx*/, void* rc) {
 	gInMoveable = gInForceField = false;
 }
 
+// Effects glow: each of these render images flushes its batches through drawSurfaceToBitmap before it returns, and
+// while one renders they are marked for bloom by coverage (beginFieldMark). 0-4 always glow: laser and repair beams,
+// lightning, swoosh trails, tracers (they draw through TS::PointArray). 5: fxRenderImage, the model of every explosion
+// and projectile (shape instance at +0x74); 6: TribesShadowRenderImage, which draws the jet flame (Player+0xd84, shape
+// instance at +0x88) and every shape's shadow. 5 and 6 glow only when the model is in GLOW_SHAPES.
+struct FxHook { void** slot; const BYTE* orig; BYTE head[8]; int shapeAt; };
+static const FxHook FX_HOOKS[] = {
+	{ (void**)0x0065e244, (const BYTE*)0x004c59e0, { 0x83, 0xec, 0x4c, 0x8b, 0x44, 0x24, 0x50, 0x53 }, -1 }, // beam
+	{ (void**)0x0065e47c, (const BYTE*)0x004c8910, { 0x81, 0xec, 0xcc, 0x00, 0x00, 0x00, 0x53, 0x8b }, -1 }, // lightning
+	{ (void**)0x0065e71c, (const BYTE*)0x004c9ee0, { 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00, 0x53, 0x8b }, -1 }, // repair
+	{ (void**)0x0065db90, (const BYTE*)0x004bdab0, { 0x83, 0xec, 0x44, 0x56, 0x8b, 0xf1, 0x80, 0x7e }, -1 }, // swoosh trail
+	{ (void**)0x0065dbd0, (const BYTE*)0x004c02c0, { 0x83, 0xec, 0x54, 0x53, 0x56, 0x8b, 0xf1, 0xd9 }, -1 }, // tracer
+	{ (void**)0x0064bcc8, (const BYTE*)0x00558b20, { 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0x53, 0x55 }, 0x74 }, // fx model
+	{ (void**)0x00660328, (const BYTE*)0x00402150, { 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0x83, 0x49 }, 0x88 }, // jet
+};
+static const int FX_HOOK_COUNT = sizeof(FX_HOOKS) / sizeof(FX_HOOKS[0]);
+static void* gOrigFxRender[FX_HOOK_COUNT] = {};
+static bool gInGlowFx = false;
+
+// The model file a shape instance draws: its resource (+0x94), whose name ResourceManager::lock reads at +0x28.
+static bool readShapeName(const char* inst, char* out, size_t len) {
+	__try {
+		const char* res = inst ? *(const char* const*)(inst + 0x94) : NULL;
+		const char* name = res ? *(const char* const*)(res + 0x28) : NULL;
+		if (!name) return false;
+		size_t i = 0;
+		for (; i + 1 < len && name[i]; ++i) out[i] = name[i];
+		out[i] = 0;
+		return i > 0;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
+static bool glowFxModel(const char* image, int shapeAt) {
+	char name[64];
+	if (!image || !readShapeName(*(const char* const*)(image + shapeAt), name, sizeof(name))) return false;
+	const bool glow = glowShapeName(name);
+	bool seen = false;
+	for (int i = 0; i < gFxSeenCount && !seen; ++i) seen = strcmp(gFxSeen[i] + 1, name) == 0;
+	if (!seen && gFxSeenCount < 24 && strlen(name) < 23) {
+		gFxSeen[gFxSeenCount][0] = glow ? '*' : ' ';
+		strcpy_s(gFxSeen[gFxSeenCount++] + 1, 23, name);
+	}
+	return glow;
+}
+
+template <int I> static void __fastcall hookFxRender(void* self, void* /*edx*/, void* rc) {
+	const bool was = gInGlowFx;
+	gInGlowFx = gMode > 0 && gBloom > 0.0f &&
+		(FX_HOOKS[I].shapeAt < 0 || glowFxModel((const char*)self, FX_HOOKS[I].shapeAt));
+	((TerrainRenderFn)gOrigFxRender[I])(self, rc);
+	gInGlowFx = was;
+}
+static void* const FX_HOOK_FNS[FX_HOOK_COUNT] = { (void*)hookFxRender<0>, (void*)hookFxRender<1>,
+	(void*)hookFxRender<2>, (void*)hookFxRender<3>, (void*)hookFxRender<4>, (void*)hookFxRender<5>,
+	(void*)hookFxRender<6> };
+
 // OpenGL::Surface::drawSurfaceToBitmap (0x00424790): uvs = four texcoord arrays {count, cap, -, -, data}, haze = the
 // per-vertex haze amounts (1 = none). Its layer count and haze test are repeated here exactly.
 static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int* idx, int* verts, int* normals,
@@ -5896,7 +5993,7 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	// Buildings: ITRRender::renderSurfacesOGLSP (0x004f8840) sets each material's state, then flushes here.
 	if (gInStructure) updateStructBloomMark();
 	FieldMarkState fm;
-	const bool marked = gInForceField && beginFieldMark(fm);
+	const bool marked = gInForceField ? beginFieldMark(fm) : gInGlowFx && beginFieldMark(fm, true);
 	if (!gInMoveable) {
 		((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
 		if (marked) endFieldMark(fm);
@@ -7236,6 +7333,11 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		(unsigned)gFieldBlend[0], (unsigned)gFieldBlend[1]);
 	print("%s", line);
 	gFieldDraws = 0;
+	int n = snprintf(line, sizeof(line), "  Effect batches marked for bloom: %u | models met (* glows):", gFxDraws);
+	for (int i = 0; i < gFxSeenCount && n > 0 && n < (int)sizeof(line) - 30; ++i)
+		n += snprintf(line + n, sizeof(line) - n, " %s%s", gFxSeen[i][0] == '*' ? "*" : "", gFxSeen[i] + 1);
+	print("%s", line);
+	gFxDraws = 0;
 	if (!gBldLoaded) {
 		if (gBldLoad)
 			snprintf(line, sizeof(line), "  Buildings loading: %ld decoded in %lu ms", gBldLoad->decoded,
@@ -7371,6 +7473,16 @@ static void setup() {
 		installHook(SURFACE_FLUSH_SLOT, (void*)hookSurfaceFlush, gOrigSurfaceFlush) == HookFailed ||
 		installHook(SHAPE_RENDER_SLOT, (void*)hookShapeRender, gOrigShapeRender) == HookFailed)
 		print("TangerineTrees: elevator shading unavailable; elevators draw stock.");
+	int fxHooked = 0;
+	for (int i = 0; gOrigSurfaceFlush && i < FX_HOOK_COUNT; ++i)
+		fxHooked += isReadableMemoryRange(FX_HOOKS[i].orig, 8) && isReadableMemoryRange(FX_HOOKS[i].slot, sizeof(void*)) &&
+			*FX_HOOKS[i].slot == FX_HOOKS[i].orig && memcmp(FX_HOOKS[i].orig, FX_HOOKS[i].head, 8) == 0 &&
+			installHook(FX_HOOKS[i].slot, FX_HOOK_FNS[i], gOrigFxRender[i]) != HookFailed;
+	if (fxHooked < FX_HOOK_COUNT) {
+		char msg[96];
+		snprintf(msg, sizeof(msg), "TangerineTrees: %d of %d effect types glow with bloom.", fxHooked, FX_HOOK_COUNT);
+		print("%s", msg);
+	}
 	gBldDetailPatched = patchDetailCall();
 	if (!gBldDetailPatched) print("TangerineTrees: building detail range unavailable on this Tribes.exe.");
 	if (!patchTsHudCall()) print("TangerineTrees: FXAA unavailable on this Tribes.exe.");

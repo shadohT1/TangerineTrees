@@ -1900,6 +1900,54 @@ static void testOpenGL() {
 		check(nearOn >= nearOff + 8 && shapeNear == 128 && shapeIn == shapeOff && blendIn == blendOff && farOn == 128 &&
 			spill40 > 0 && labs(spill41 - spill40) * 20 <= spill40 && drawFbo == 0 && glGetError() == GL_NO_ERROR,
 			"Bloom: only marked glow spills, smoothly as it moves; shapes and translucent draws add nothing; draw FBO restored");
+
+		// Effects mark by coverage: on grey (alpha 1) an additive beam at source alpha 0.5 leaves alpha 0.5 and its
+		// colour as stock; a darkening effect is not marked; an unblended one marks fully and is unblended again after.
+		auto fxQuad = [&](int x, bool cover, bool blend, GLenum s, GLenum d, float r, float g, float b, float a,
+				uint8_t out[4], GLint after[5]) {
+			if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+			glBlendFunc(s, d);
+			FieldMarkState fm;
+			const bool marked = cover && beginFieldMark(fm, true);
+			glColor4f(r, g, b, a);
+			glBegin(GL_QUADS);
+			glVertex2f(x / 64.0f - 1.0f, 0.0f); glVertex2f((x + 8) / 64.0f - 1.0f, 0.0f);
+			glVertex2f((x + 8) / 64.0f - 1.0f, 8.0f / 64.0f); glVertex2f(x / 64.0f - 1.0f, 8.0f / 64.0f);
+			glEnd();
+			if (marked) endFieldMark(fm);
+			glReadPixels(x + 4, 68, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+			glGetIntegerv(GL_BLEND_SRC_RGB, &after[0]);
+			glGetIntegerv(GL_BLEND_DST_RGB, &after[1]);
+			glGetIntegerv(GL_BLEND_SRC_ALPHA, &after[2]);
+			glGetIntegerv(GL_BLEND_DST_ALPHA, &after[3]);
+			after[4] = glIsEnabled(GL_BLEND);
+			glDisable(GL_BLEND);
+			glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+		};
+		gBloom = 1.0f;
+		glClearColor(128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		uint8_t beamOff[4], beamOn[4], darkOff[4], darkOn[4], solidOn[4];
+		GLint beamAfter[5], darkAfter[5], solidAfter[5], skip[5];
+		fxQuad(0, false, true, GL_SRC_ALPHA, GL_ONE, 0.4f, 0.3f, 0.1f, 0.5f, beamOff, skip);
+		fxQuad(16, true, true, GL_SRC_ALPHA, GL_ONE, 0.4f, 0.3f, 0.1f, 0.5f, beamOn, beamAfter);
+		fxQuad(32, false, true, GL_ZERO, GL_ONE_MINUS_SRC_COLOR, 0.5f, 0.5f, 0.5f, 0.5f, darkOff, skip);
+		fxQuad(64, true, true, GL_ZERO, GL_ONE_MINUS_SRC_COLOR, 0.5f, 0.5f, 0.5f, 0.5f, darkOn, darkAfter);
+		fxQuad(48, true, false, GL_ONE, GL_ZERO, 0.9f, 0.6f, 0.2f, 1.0f, solidOn, solidAfter);
+		printf("  effects: beam %d,%d,%d alpha %d (unmarked %d,%d,%d alpha %d); darkening alpha %d (unmarked %d); "
+			"unblended %d,%d,%d alpha %d, blend on after %d\n", beamOn[0], beamOn[1], beamOn[2], beamOn[3], beamOff[0],
+			beamOff[1], beamOff[2], beamOff[3], darkOn[3], darkOff[3], solidOn[0], solidOn[1], solidOn[2], solidOn[3],
+			solidAfter[4]);
+		check(memcmp(beamOn, beamOff, 3) == 0 && beamOff[3] == 255 && abs(beamOn[3] - 128) <= 2 &&
+			beamAfter[0] == GL_SRC_ALPHA && beamAfter[1] == GL_ONE && beamAfter[2] == GL_SRC_ALPHA &&
+			beamAfter[3] == GL_ONE && beamAfter[4] == GL_TRUE && memcmp(darkOn, darkOff, 4) == 0 && darkAfter[2] == GL_ZERO &&
+			solidOn[3] == 0 && abs(solidOn[0] - 230) <= 1 && solidAfter[0] == GL_ONE && solidAfter[3] == GL_ZERO &&
+			solidAfter[4] == GL_FALSE && glGetError() == GL_NO_ERROR,
+			"Effects: a beam marks bloom by its coverage with its colour as stock, darkening is unmarked, an unblended "
+			"model marks fully; blend state restored");
+		check(glowShapeName("shapes\\lflame.dts") && glowShapeName("PlasmaEx.DTS") && glowShapeName("zap_5") &&
+			!glowShapeName("smoke.dts") && !glowShapeName("flash") && !glowShapeName("grenade.dts"),
+			"Effects: explosion, projectile and jet models glow by file name; smoke and shells do not");
 		gBloom = bloomWas;
 		gFxaa = fxaaWas;
 		gSharpen = sharpenWas;
