@@ -7104,9 +7104,23 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "picmip") v = gPicmip;
 	else if (key == "saturation") v = gSaturation;
 	else if (key == "shadowlift") v = gShadowLift;
+	else if (key == "skyambient") v = gSkyAmbient;
+	else if (key == "edges") v = gEdgeStrength;
+	else if (key == "worldhaze") v = gWorldHazeSync ? 1.0f : 0.0f;
+	else if (key == "skyclamp") v = gSkyClamp ? 1.0f : 0.0f;
+	else if (key == "bloomdebug") v = (float)gBloomDebug;
+	else if (key == "buildings") v = gBldEnabled ? 1.0f : 0.0f;
+	else if (key == "buildingrelief") v = gBldRelief;
+	else if (key == "buildingglow") v = gBldGlow;
+	else if (key == "buildingshine") v = gBldShine;
+	else if (key == "buildinglamps") v = gBldLamps ? 1.0f : 0.0f;
+	else if (key == "buildingdetail") v = gBldDetailRange;
+	else if (key == "buildingdebug") v = (float)gBldDebug;
 	else {
 		print("TangerineTrees::Get(enabled | preset | presetname | presetcount | aniso | detail | normals | lighting | "
-			"occlusion | skyblend | atmofog | mist | facets | polygrid | picmip | saturation | shadowlift)");
+			"occlusion | skyblend | atmofog | mist | fxaa | sharpen | bloom | bloomdebug | antitile | terraindrop | facets | "
+			"edges | polygrid | picmip | saturation | shadowlift | skyambient | worldhaze | skyclamp | buildings | "
+			"buildingrelief | buildingglow | buildingshine | buildinglamps | buildingnormals | buildingdetail | buildingdebug)");
 		return "";
 	}
 	snprintf(result, sizeof(result), "%g", v);
@@ -7156,6 +7170,13 @@ static void resetToDefaults() {
 	gTerrainDrop = kTerrainDropDefault;
 	gShowGrid = true;
 	gSkyClamp = false;
+	gBldEnabled = true;
+	gBldRelief = 1.0f;
+	gBldGlow = 1.0f;
+	gBldShine = 0.2f;
+	gBldLamps = true;
+	gBldNormals = true;
+	gBldDetailRange = 6.0f;
 	gSunDir[0] = -0.6124f;
 	gSunDir[1] = 0.3536f;
 	gSunDir[2] = 0.7071f;
@@ -7254,6 +7275,14 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryBool("fxaa", gFxaa);
 	tryBool("antitile", gAntiTile);
 	tryBool("grid", gShowGrid);
+	tryBool("skyclamp", gSkyClamp);
+	tryBool("buildings", gBldEnabled);
+	tryFloat("buildingrelief", gBldRelief, 0.0f, 4.0f);
+	tryFloat("buildingglow", gBldGlow, 0.0f, 4.0f);
+	tryFloat("buildingshine", gBldShine, 0.0f, 4.0f);
+	tryBool("buildinglamps", gBldLamps);
+	tryBool("buildingnormals", gBldNormals);
+	tryFloat("buildingdetail", gBldDetailRange, 1.0f, 64.0f);
 
 	auto itSun = kv.find("sundir");
 	if (itSun != kv.end()) {
@@ -7345,6 +7374,14 @@ static bool savePrefsToFile(const std::string& path) {
 	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
 	if (fabsf(gTerrainDrop - kTerrainDropDefault) > 1e-5f) fprintf(fp, "TerrainDrop=%g\n", gTerrainDrop);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
+	if (gSkyClamp) fprintf(fp, "SkyClamp=true\n");
+	if (!gBldEnabled) fprintf(fp, "Buildings=false\n");
+	if (fabsf(gBldRelief - 1.0f) > 1e-3f) fprintf(fp, "BuildingRelief=%.2f\n", gBldRelief);
+	if (fabsf(gBldGlow - 1.0f) > 1e-3f) fprintf(fp, "BuildingGlow=%.2f\n", gBldGlow);
+	if (fabsf(gBldShine - 0.2f) > 1e-3f) fprintf(fp, "BuildingShine=%.2f\n", gBldShine);
+	if (!gBldLamps) fprintf(fp, "BuildingLamps=false\n");
+	if (!gBldNormals) fprintf(fp, "BuildingNormals=false\n");
+	if (fabsf(gBldDetailRange - 6.0f) > 1e-3f) fprintf(fp, "BuildingDetail=%.2f\n", gBldDetailRange);
 	if (fabsf(gSunDir[0] - (-0.6124f)) > 1e-3f || fabsf(gSunDir[1] - 0.3536f) > 1e-3f || fabsf(gSunDir[2] - 0.7071f) > 1e-3f)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
 	fclose(fp);

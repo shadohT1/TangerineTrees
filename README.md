@@ -16,7 +16,18 @@ Copy `config\Modules\TerrainPicker.acs.cs` into your Tribes `config\Modules\` fo
 - Up and down choose a line; left and right change it while you watch the terrain behind it.
 - Under the binds in Options you can set your own keys for **Terrain menu**, **Terrain remaster on/off** and **Next terrain preset**.
 
-The menu shows the remaster on/off switch, the preset, picmip, saturation, shadow lift, valley shading, sky colour fog, near mist, the haze bank, anisotropy, ground detail, normal maps, lighting, slope facets and the square grid. Only one of this menu and the MarmaladeSkies sky menu is open at a time, since both use the arrow keys.
+With [t1-script-libs](https://github.com/tr1bes/t1-script-libs) installed (copy its `config\` folder into your Tribes `config\` folder and add `exec("libs\\lib.cs");` as the first line of `config\autoexec.cs`), the menu is a window with tabs that also works with the mouse: click a tab, the `<` `>` arrows or a `[x]` box, or drag a slider. Without it, the menu is a plain list worked by the arrow keys.
+
+| Tab | Settings |
+|---|---|
+| Terrain | remaster on/off, preset, picmip, saturation, shadow lift, anisotropy |
+| Ground | ground detail, normal maps, lighting, valley shading, sky fill, ground drop |
+| Lines | slope facets, fold lines, square grid |
+| Fog | sky colour fog, near mist, haze bank, fog follows sky, old horizon clamp |
+| Buildings | building remaster, relief, shine, lamp highlights, sunlit relief, anti-tiling, detail range |
+| Screen | bloom, building glow, smoothing (FXAA), sharpen, bloom and building debug views |
+
+Bloom for single textures and effects is set in `buildings\bloom.csv` (see `SetBloom` below). Only one of this menu and the MarmaladeSkies sky menu is open at a time, since both use the arrow keys.
 
 ### Recommended: xLoader
 
@@ -143,7 +154,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::Bench([frames], [label]);` | Profile wall-clock FPS, P50/P95/P99/max frame time, and terrain pass time over `N` frames (default `240`) |
 | `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |
-| `TangerineTrees::Get(name);` | Return one setting for scripts such as the menu: `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `facets`, `polygrid`, `picmip`, `saturation` or `shadowlift` |
+| `TangerineTrees::Get(name);` | Return one setting for scripts such as the menu: `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `fxaa`, `sharpen`, `bloom`, `bloomdebug`, `antitile`, `terraindrop`, `facets`, `edges`, `polygrid`, `picmip`, `saturation`, `shadowlift`, `skyambient`, `worldhaze`, `skyclamp`, `buildings`, `buildingrelief`, `buildingglow`, `buildingshine`, `buildinglamps`, `buildingnormals`, `buildingdetail` or `buildingdebug` |
 | `TangerineTrees::Info();` | Show GL version, active mode/tunables, array status, triangle/LOD counts, and pass timing |
 
 ## Saving settings (`plugins\TangerineTrees.ini`)

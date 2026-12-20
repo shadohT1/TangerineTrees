@@ -144,17 +144,26 @@ static void testLogic() {
 		applyPresetInternal(6, false, true); // picmip
 		gSkyBlend = 0.62f;                   // custom override on top of preset
 		gAtmoFog = 1.25f;
+		gBldEnabled = false;                 // building and horizon settings the menu sets are kept too
+		gBldShine = 0.75f;
+		gBldDetailRange = 12.0f;
+		gBldLamps = false;
+		gSkyClamp = true;
 		const std::string iniPath = "Release\\test_tangerine_prefs.ini";
 		check(savePrefsToFile(iniPath), "savePrefsToFile writes clean .ini");
 
 		resetToDefaults();
 		check(gMode == 5 && gCurrentPreset == 0 && fabsf(gPicmip) < 1e-4f && fabsf(gAtmoFog - 1.0f) < 1e-3f,
 			"resetToDefaults restores balanced");
+		check(gBldEnabled && fabsf(gBldShine - 0.2f) < 1e-3f && gBldDetailRange == 6.0f && gBldLamps && !gSkyClamp,
+			"resetToDefaults restores the building and horizon settings");
 
 		check(loadPrefsFromFile(iniPath), "loadPrefsFromFile reads saved .ini");
 		check(gMode == 5 && gCurrentPreset == 6 && fabsf(gPicmip - 4.5f) < 1e-3f &&
 			fabsf(gSkyBlend - 0.62f) < 1e-3f && fabsf(gAtmoFog - 1.25f) < 1e-3f && fabsf(gSaturation - 0.52f) < 1e-3f,
 			"ini round-trip restores preset and fine-tune override");
+		check(!gBldEnabled && fabsf(gBldShine - 0.75f) < 1e-3f && gBldDetailRange == 12.0f && !gBldLamps && gSkyClamp,
+			"ini round-trip restores the building and horizon settings");
 
 		// Verify switching preset in .ini clears stale knobs cleanly
 		std::map<std::string, std::string> nextEntries;
