@@ -2266,6 +2266,91 @@ static void testOpenGL() {
 		gFxaa = fxaaWas; gSharpen = sharpenWas; gBloom = bloomWas;
 	}
 
+	// Colour grade: a dark and a bright half. The tone curve darkens the dark one and brightens the bright one with their
+	// hue kept; an identity table changes nothing; an inverting table inverts, and at strength 0.5 lands half way. Alpha
+	// and the units 6 and 7 bindings are kept; with the curve at 0 and no table the frame is untouched.
+	{
+		const bool fxaaWas = gFxaa;
+		const float sharpenWas = gSharpen, bloomWas = gBloom;
+		gFxaa = false; gSharpen = 0.0f; gBloom = 0.0f; gAo = 0.0f; gAoDebug = 0;
+		if (glfn.glUseProgram) glfn.glUseProgram(0);
+		glViewport(0, 0, 128, 128);
+		glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
+		auto scene = [&]() {
+			glEnable(GL_SCISSOR_TEST);
+			glScissor(0, 0, 64, 128); glClearColor(0.2f, 0.1f, 0.05f, 0.5f); glClear(GL_COLOR_BUFFER_BIT);
+			glScissor(64, 0, 64, 128); glClearColor(0.8f, 0.6f, 0.5f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
+			glDisable(GL_SCISSOR_TEST);
+		};
+		auto lutOf = [&](bool invert) {
+			gLutN = 16;
+			gLutRgba.assign(256 * 16 * 4, 255);
+			for (int g = 0; g < 16; ++g)
+				for (int b = 0; b < 16; ++b)
+					for (int r = 0; r < 16; ++r) {
+						uint8_t* px = &gLutRgba[((size_t)g * 256 + b * 16 + r) * 4];
+						const int c[3] = { r * 17, g * 17, b * 17 };
+						for (int k = 0; k < 3; ++k) px[k] = (uint8_t)(invert ? 255 - c[k] : c[k]);
+					}
+			gLutDirty = true;
+		};
+		static uint8_t base[128 * 128 * 4], px[128 * 128 * 4];
+		auto run = [&](uint8_t* out) { scene(); applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, out); };
+		auto at = [](const uint8_t* p, int x, int c) { return (int)p[(64 * 128 + x) * 4 + c]; };
+		gToneCurve = 0.0f; gGrade = 0;
+		run(base);
+		run(px);
+		const bool offSame = memcmp(base, px, sizeof(px)) == 0;
+		gToneCurve = 1.0f;
+		run(px);
+		const int dk[3] = { at(px, 10, 0), at(px, 10, 1), at(px, 10, 2) }, br[3] = { at(px, 100, 0), at(px, 100, 1), at(px, 100, 2) };
+		const bool curve = dk[0] < at(base, 10, 0) - 5 && br[0] > at(base, 100, 0) + 5 &&
+			abs(dk[0] * at(base, 10, 1) - dk[1] * at(base, 10, 0)) <= 2 * (dk[0] + at(base, 10, 0)) &&
+			abs(br[0] * at(base, 100, 1) - br[1] * at(base, 100, 0)) <= 2 * (br[0] + at(base, 100, 0));
+		gToneCurve = 0.0f;
+		gGrade = 1; gGradeStrength = 1.0f;
+		lutOf(false);
+		// sentinels on units 6 and 7
+		const GLuint s6 = 0x5454FFF2u, s7 = 0x5454FFF3u;
+		const uint8_t one[4] = { 1, 2, 3, 4 };
+		glfn.glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, s6);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
+		glfn.glActiveTexture(GL_TEXTURE7); glBindTexture(GL_TEXTURE_2D, s7);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
+		glfn.glActiveTexture(GL_TEXTURE2);
+		while (glGetError() != GL_NO_ERROR) {}
+		run(px);
+		const GLenum err = glGetError();
+		GLint act = 0, t6 = 0, t7 = 0;
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+		glfn.glActiveTexture(GL_TEXTURE6); glGetIntegerv(GL_TEXTURE_BINDING_2D, &t6);
+		glfn.glActiveTexture(GL_TEXTURE7); glGetIntegerv(GL_TEXTURE_BINDING_2D, &t7);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		int idDiff = 0;
+		bool alphaSame = true;
+		for (int i = 0; i < 128 * 128 * 4; ++i)
+			if (i % 4 == 3) alphaSame = alphaSame && px[i] == base[i];
+			else idDiff = (std::max)(idDiff, abs((int)px[i] - (int)base[i]));
+		lutOf(true);
+		run(px);
+		const int inv[2] = { at(px, 10, 0), at(px, 100, 1) };
+		gGradeStrength = 0.5f;
+		run(px);
+		const int half[2] = { at(px, 10, 0), at(px, 100, 1) };
+		gGrade = 0; gGradeStrength = 1.0f; gLutN = 0; gLutRgba.clear();
+		glDeleteTextures(1, &s6); glDeleteTextures(1, &s7);
+		printf("  grade: curve dark %d,%d,%d (was %d,%d,%d) bright %d,%d,%d (was %d,%d,%d); identity max change %d; inverted %d %d "
+			"(was %d %d); half %d %d\n", dk[0], dk[1], dk[2], at(base, 10, 0), at(base, 10, 1), at(base, 10, 2), br[0], br[1], br[2],
+			at(base, 100, 0), at(base, 100, 1), at(base, 100, 2), idDiff, inv[0], inv[1], at(base, 10, 0), at(base, 100, 1), half[0], half[1]);
+		check(gGradeProg != 0 && err == GL_NO_ERROR && offSame, "Grade: shader builds, no GL error; with nothing on the frame is untouched");
+		check(curve, "Grade: the tone curve darkens dark and brightens bright, hue kept");
+		check(idDiff <= 2 && alphaSame, "Grade: an identity table changes nothing, alpha kept");
+		check(abs(inv[0] - (255 - at(base, 10, 0))) <= 3 && abs(inv[1] - (255 - at(base, 100, 1))) <= 3 &&
+			abs(half[0] - 128) <= 3 && abs(half[1] - 128) <= 3, "Grade: an inverting table inverts; strength 0.5 mixes half");
+		check(act == GL_TEXTURE2 && t6 == (GLint)s6 && t7 == (GLint)s7, "Grade: active unit and units 6 and 7 bindings restored");
+		gFxaa = fxaaWas; gSharpen = sharpenWas; gBloom = bloomWas;
+	}
+
 	// Terrain drop: ground rising through a building floor as at the Raindance bridge's south end (measured from the map:
 	// up to 14 cm over a shallow patch), drawn the way 1.40 draws them (camera matrix loaded, terrain in grid coordinates
 	// under a large transform, floor in local coordinates under its own; terrain first, both LEQUAL). The ground is a

@@ -2103,6 +2103,7 @@ static const GLuint TEX_ID_BLOOM_B = 0x5454000Du;   // bloom's half-blurred step
 static const GLuint TEX_ID_AO_DEPTH = 0x5454000Eu;  // copy of the 3D view's depth for ambient occlusion
 static const GLuint TEX_ID_AO_A = 0x5454000Fu;      // ambient occlusion (r) and its distance (g, b), then blurred
 static const GLuint TEX_ID_AO_B = 0x54540010u;      // ambient occlusion's half-blurred step
+static const GLuint TEX_ID_LUT = 0x54540011u;       // the colour grade's look-up table, as its strip image
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -2623,6 +2624,18 @@ static GLint gLocAoTex = -1, gLocAoMode = -1, gLocAoProj = -1, gLocAoProjOff = -
 static float gAoProj[16] = {};          // the 3D view's projection, taken at the terrain pass
 static GLint gAoVp[4] = {};             // and its viewport (window pixels)
 static bool gAoProjValid = false;       // set by this frame's terrain pass when it is a perspective view
+static float gToneCurve = 0.0f;        // S-shaped tone curve on brightness, 0..1 (0 = off)
+static int gGrade = 0;                 // colour grade: 0 off, else 1 + index into gLutNames
+static float gGradeStrength = 1.0f;    // how much of the grade is mixed in, 0..1
+static std::vector<std::string> gLutNames;   // plugins\TangerineTrees\luts\*.png stems, sorted
+static bool gLutScanned = false;
+static std::vector<uint8_t> gLutRgba;  // the chosen grade's strip, gLutN * gLutN wide and gLutN high
+static int gLutN = 0;
+static bool gLutDirty = false;         // gLutRgba waits to be uploaded (commands do not call OpenGL)
+static GLuint gGradeProg = 0;
+static bool gGradeFailed = false;
+static GLint gLocGradeTex = -1, gLocGradeLut = -1, gLocGradeRcp = -1, gLocGradeOrigin = -1, gLocGradeCurve = -1,
+	gLocGradeAmount = -1, gLocGradeN = -1;
 static GLuint gSceneFbo = 0;          // sky + haze bank: what far terrain and buildings dissolve into
 static bool gSceneValid = false;      // TEX_ID_SCENE holds this frame's view
 static float gMistDist = 0.0f;        // set by the last terrain pass: visibleDistance, or 0 = draw no haze bank
@@ -4428,15 +4441,68 @@ static bool ensureAo() {
 	return true;
 }
 
+// Colour grading, last of the screen passes: an S-shaped tone curve on brightness (colour kept), then a look-up table in
+// the common strip layout (ReShade's: N*N by N, x = blue * N + red, y = green, row 0 the darkest green) mixed in by
+// uAmount. Unit 7 is the view's copy, unit 6 the table.
+static const char* kGradeFS =
+"#version 330 compatibility\n"
+"uniform sampler2D uTex;\n"
+"uniform sampler2D uLut;\n"
+"uniform vec2 uRcp;\n"
+"uniform vec2 uOrigin;\n"
+"uniform float uCurve;\n"
+"uniform float uAmount;\n"
+"uniform float uN;\n"     // table size, 0 = no table
+"out vec4 fragColor;\n"
+"vec3 lut(vec3 c) {\n"
+"    float b = c.b * (uN - 1.0), b0 = floor(b);\n"
+"    vec2 size = vec2(uN * uN, uN), at = c.rg * (uN - 1.0) + 0.5;\n"
+"    vec3 lo = texture(uLut, (at + vec2(b0 * uN, 0.0)) / size).rgb;\n"
+"    vec3 hi = texture(uLut, (at + vec2(min(b0 + 1.0, uN - 1.0) * uN, 0.0)) / size).rgb;\n"
+"    return mix(lo, hi, b - b0);\n"
+"}\n"
+"void main() {\n"
+"    vec3 c = texture(uTex, (gl_FragCoord.xy - uOrigin) * uRcp).rgb;\n"
+"    if (uCurve > 0.0) {\n"
+"        float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+"        float s = mix(l, l * l * (3.0 - 2.0 * l), uCurve);\n"
+"        c = clamp(c * (s / max(l, 1e-4)), 0.0, 1.0);\n"
+"    }\n"
+"    if (uN > 0.0) c = mix(c, lut(c), uAmount);\n"
+"    fragColor = vec4(c, 1.0);\n"
+"}\n";
+
+static bool ensureGrade() {
+	if (gGradeFailed) return false;
+	if (gGradeProg) return true;
+	gGradeProg = buildProgram(kFxaaVS, kGradeFS);
+	if (!gGradeProg) {
+		gGradeFailed = true;
+		print("TangerineTrees: colour grading unavailable on this driver.");
+		return false;
+	}
+	gLocGradeTex = glfn.glGetUniformLocation(gGradeProg, "uTex");
+	gLocGradeLut = glfn.glGetUniformLocation(gGradeProg, "uLut");
+	gLocGradeRcp = glfn.glGetUniformLocation(gGradeProg, "uRcp");
+	gLocGradeOrigin = glfn.glGetUniformLocation(gGradeProg, "uOrigin");
+	gLocGradeCurve = glfn.glGetUniformLocation(gGradeProg, "uCurve");
+	gLocGradeAmount = glfn.glGetUniformLocation(gGradeProg, "uAmount");
+	gLocGradeN = glfn.glGetUniformLocation(gGradeProg, "uN");
+	return true;
+}
+
+static bool gradeActive() { return gToneCurve > 0.0f || (gGrade > 0 && gLutN > 0 && gGradeStrength > 0.0f); }
+
 // Filters the window rectangle x, y, w, h (GL window coordinates, origin bottom left) of the current draw buffer:
 // ambient occlusion (gAo > 0) first, then FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then bloom
-// (gBloom > 0) added over it. Restores every state it touches.
+// (gBloom > 0) added over it, then the colour grade (tone curve, look-up table). Restores every state it touches.
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	const bool ao = (gAo > 0.0f || gAoDebug) && gAoProjValid && ensureAo();
 	gAoProjValid = false; // the next frame's terrain pass sets it again
 	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
 	const bool bloom = gBloom > 0.0f && ensureBloom();
-	if (w < 16 || h < 16 || !(ao || fxaa || sharpen || bloom)) return;
+	const bool grade = gradeActive() && ensureGrade();
+	if (w < 16 || h < 16 || !(ao || fxaa || sharpen || bloom || grade)) return;
 	GLint prevProgram = 0, prevVao = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevSampler = 0;
 	GLint prevReadFbo = 0, prevDrawFbo = 0, prevReadBuf = GL_BACK, prevDrawBuf = GL_BACK;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
@@ -4448,6 +4514,14 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	glGetIntegerv(GL_DRAW_BUFFER, &prevDrawBuf);
 	glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_POLYGON_BIT | GL_TEXTURE_BIT |
 		GL_CURRENT_BIT | GL_VIEWPORT_BIT | GL_SCISSOR_BIT | GL_STENCIL_BUFFER_BIT);
+	GLint prevSampler6 = 0; // the units' bindings come back with glPopAttrib (GL_TEXTURE_BIT); samplers do not
+	if (grade) {
+		glfn.glActiveTexture(GL_TEXTURE6);
+		if (glfn.hasSamplers) {
+			glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler6);
+			if (prevSampler6) glfn.glBindSampler(6, 0);
+		}
+	}
 	glfn.glActiveTexture(GL_TEXTURE7);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
 	if (glfn.hasSamplers) {
@@ -4671,6 +4745,44 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			}
 			fullScreen();
 		}
+	}
+	if (grade) {
+		glDisable(GL_BLEND);
+		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+		glViewport(x, y, w, h);
+		glfn.glActiveTexture(GL_TEXTURE6);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_LUT);
+		if (gLutDirty) {
+			{
+				ScopedGlUploadState glGuard;
+				glfn.glActiveTexture(GL_TEXTURE6);
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_LUT);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, gLutN * gLutN, gLutN, 0, GL_RGBA, GL_UNSIGNED_BYTE, gLutRgba.data());
+			}
+			glfn.glActiveTexture(GL_TEXTURE6);
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_LUT);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+			gLutDirty = false;
+		}
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		glfn.glUseProgram(gGradeProg);
+		glfn.glUniform1i(gLocGradeTex, 7);
+		glfn.glUniform1i(gLocGradeLut, 6);
+		glfn.glUniform2f(gLocGradeRcp, 1.0f / (float)w, 1.0f / (float)h);
+		glfn.glUniform2f(gLocGradeOrigin, (float)x, (float)y);
+		glfn.glUniform1f(gLocGradeCurve, gToneCurve);
+		glfn.glUniform1f(gLocGradeAmount, gGradeStrength);
+		glfn.glUniform1f(gLocGradeN, gGrade > 0 && gLutN > 0 ? (float)gLutN : 0.0f);
+		fullScreen();
+		if (prevSampler6) glfn.glBindSampler(6, (GLuint)prevSampler6);
+		glfn.glActiveTexture(GL_TEXTURE7);
 	}
 
 	glfn.glUseProgram((GLuint)prevProgram);
@@ -6471,7 +6583,7 @@ static BYTE* const TS_HUD_CALL = (BYTE*)0x00557cb3;       // e8 rel32, after pus
 typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, int a, int* b, int* c);
 
 static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
-	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f || gAo > 0.0f || gAoDebug) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
+	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f || gAo > 0.0f || gAoDebug || gradeActive()) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
 		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
 		// The top control (the canvas content) spans the window, so its extent is the window's size.
 		const char* p = (const char*)ctl;
@@ -6896,6 +7008,76 @@ static const char* __cdecl cmdSetBloom(void*, int, int argc, const char** argv) 
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 4.0f) return "False";
 	gBloom = v;
 	print("TangerineTrees: bloom = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+// The colour grades: plugins\TangerineTrees\luts\*.png, listed once.
+static void scanLuts() {
+	if (gLutScanned) return;
+	gLutScanned = true;
+	WIN32_FIND_DATAA fd;
+	HANDLE f = FindFirstFileA((getPluginSubdir("TangerineTrees\\luts") + "\\*.png").c_str(), &fd);
+	if (f == INVALID_HANDLE_VALUE) return;
+	do {
+		std::string stem = fd.cFileName;
+		stem.resize(stem.size() - 4);
+		for (char& c : stem) c = (char)tolower((unsigned char)c);
+		gLutNames.push_back(stem);
+	} while (FindNextFileA(f, &fd));
+	FindClose(f);
+	std::sort(gLutNames.begin(), gLutNames.end());
+}
+
+// Chooses grade g (0 off, else 1 + index in gLutNames) and reads its table; the next frame uploads it.
+static bool chooseGrade(int g) {
+	scanLuts();
+	if (g < 0 || g > (int)gLutNames.size()) return false;
+	if (g == 0) {
+		gGrade = 0;
+		return true;
+	}
+	const std::string path = getPluginSubdir("TangerineTrees\\luts") + "\\" + gLutNames[g - 1] + ".png";
+	WicSession wic;
+	CachedImage img;
+	if (!decodeImageRgbaWic(wic, path, img) || !((img.h == 16 || img.h == 32) && img.w == img.h * img.h)) {
+		print("TangerineTrees: %s is not a colour grade (a 256x16 or 1024x32 strip).", path.c_str());
+		return false;
+	}
+	gLutRgba = std::move(img.rgba);
+	gLutN = img.h;
+	gLutDirty = true;
+	gGrade = g;
+	return true;
+}
+
+static const char* __cdecl cmdSetToneCurve(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1.0f) return "False";
+	gToneCurve = v;
+	print("TangerineTrees: tone curve = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+// SetGrade(index or name): 0 or "off" turns it off; 1.. are the luts folder's files in name order.
+static const char* __cdecl cmdSetGrade(void*, int, int argc, const char** argv) {
+	if (argc < 2 || !argv[1]) return "False";
+	scanLuts();
+	int g = -1;
+	std::string name = argv[1];
+	for (char& c : name) c = (char)tolower((unsigned char)c);
+	if (name == "off" || name.empty()) g = 0;
+	else if (!parseStrictInt(argv[1], g))
+		for (size_t i = 0; i < gLutNames.size(); ++i) if (gLutNames[i] == name) g = (int)i + 1;
+	if (!chooseGrade(g)) return "False";
+	print("TangerineTrees: colour grade = %s", g == 0 ? "off" : gLutNames[g - 1].c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetGradeStrength(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1.0f) return "False";
+	gGradeStrength = v;
+	print("TangerineTrees: colour grade strength = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
 	return "True";
 }
 
@@ -7423,7 +7605,15 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	for (char& c : key) c = (char)tolower((unsigned char)c);
 	float v;
 	if (key == "presetname") return kPresets[gCurrentPreset].name;
-	if (key == "enabled") v = gMode > 0 ? 1.0f : 0.0f;
+	if (key == "gradename") {
+		scanLuts();
+		return gGrade > 0 && gGrade <= (int)gLutNames.size() ? gLutNames[gGrade - 1].c_str() : "off";
+	}
+	if (key == "gradecount") { scanLuts(); v = (float)gLutNames.size(); }
+	else if (key == "grade") v = (float)gGrade;
+	else if (key == "gradestrength") v = gGradeStrength;
+	else if (key == "tonecurve") v = gToneCurve;
+	else if (key == "enabled") v = gMode > 0 ? 1.0f : 0.0f;
 	else if (key == "preset") v = (float)(gCurrentPreset + 1);
 	else if (key == "presetcount") v = (float)kPresetCount;
 	else if (key == "aniso") v = gAniso;
@@ -7514,6 +7704,9 @@ static void resetToDefaults() {
 	gAoRadius = 1.5f;
 	gAoBias = 0.5f;
 	gAoDebug = 0;
+	gToneCurve = 0.0f;
+	gGrade = 0;
+	gGradeStrength = 1.0f;
 	gAntiTile = true;
 	gTerrainDrop = kTerrainDropDefault;
 	gShowGrid = true;
@@ -7607,6 +7800,18 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("bloom", gBloom, 0.0f, 4.0f);
 	tryFloat("ao", gAo, 0.0f, 2.0f);
 	tryFloat("aoradius", gAoRadius, 0.25f, 5.0f);
+	tryFloat("tonecurve", gToneCurve, 0.0f, 1.0f);
+	tryFloat("gradestrength", gGradeStrength, 0.0f, 1.0f);
+	{
+		auto it = kv.find("grade");
+		if (it != kv.end()) {
+			scanLuts();
+			std::string name = it->second;
+			for (char& c : name) c = (char)tolower((unsigned char)c);
+			for (size_t i = 0; i < gLutNames.size(); ++i)
+				if (gLutNames[i] == name && chooseGrade((int)i + 1)) anyApplied = true;
+		}
+	}
 	tryFloat("normals", gNormalStrength, 0.0f, 2.0f);
 	tryFloat("lighting", gLightingStrength, 0.0f, 2.0f);
 	tryFloat("occlusion", gOcclusionStrength, 0.0f, 2.0f);
@@ -7723,6 +7928,9 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gBloom - 1.0f) > 1e-3f) fprintf(fp, "Bloom=%.2f\n", gBloom);
 	if (gAo > 0.0f) fprintf(fp, "Ao=%.2f\n", gAo);
 	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.2f\n", gAoRadius);
+	if (gToneCurve > 0.0f) fprintf(fp, "ToneCurve=%.2f\n", gToneCurve);
+	if (gGrade > 0 && gGrade <= (int)gLutNames.size()) fprintf(fp, "Grade=%s\n", gLutNames[gGrade - 1].c_str());
+	if (fabsf(gGradeStrength - 1.0f) > 1e-3f) fprintf(fp, "GradeStrength=%.2f\n", gGradeStrength);
 	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
 	if (fabsf(gTerrainDrop - kTerrainDropDefault) > 1e-5f) fprintf(fp, "TerrainDrop=%g\n", gTerrainDrop);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
@@ -7904,6 +8112,9 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetAoRadius", cmdSetAoRadius, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoDebug", cmdSetAoDebug, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoBias", cmdSetAoBias, 0);
+	addCommand(console, 0, "TangerineTrees::SetToneCurve", cmdSetToneCurve, 0);
+	addCommand(console, 0, "TangerineTrees::SetGrade", cmdSetGrade, 0);
+	addCommand(console, 0, "TangerineTrees::SetGradeStrength", cmdSetGradeStrength, 0);
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);

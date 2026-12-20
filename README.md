@@ -5,7 +5,7 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 ## Install
 
 1. Download `TangerineTrees-v0.6.5.zip` from [Releases](https://github.com/shadoh420/TangerineTrees/releases) (or download `TangerineTrees.dll` alone to upgrade an existing install).
-2. Extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\` and `detail\`) into your Tribes `plugins\` folder.
+2. Extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\`, `detail\` and `luts\`) into your Tribes `plugins\` folder.
 3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
 
 ### In-game menu
@@ -26,6 +26,7 @@ With the zip's `config\libs\` folder copied to your Tribes `config\libs\`, the m
 | Fog | sky colour fog, near mist, haze bank, fog follows sky, old horizon clamp |
 | Buildings | building remaster, relief, shine, lamp highlights, sunlit relief, anti-tiling, detail range |
 | Screen | bloom, building glow, smoothing (FXAA), sharpen, ambient occlusion and its radius, AO, bloom and building debug views |
+| Colour | tone curve, colour grade (a look from `plugins\TangerineTrees\luts`), grade strength |
 
 Bloom for single textures and effects is set in `buildings\bloom.csv` (see `SetBloom` below). Only one of this menu and the MarmaladeSkies sky menu is open at a time, since both use the arrow keys.
 
@@ -142,6 +143,9 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetAoRadius(0.25..5);` | How far, in metres, a surface shades what is beside it (default `1.5`) |
 | `TangerineTrees::SetAoDebug(0..2);` | `1` shows the occlusion alone (white is none), `2` the surface facing it rebuilds from depth (default `0`) |
 | `TangerineTrees::SetAoBias(0..0.9);` | The sine of the smallest rise that shades (default `0.5`, 30 degrees, so the terrain mesh's gentle folds between triangles do not show as lines) |
+| `TangerineTrees::SetToneCurve(0..1);` | An S-shaped tone curve on brightness: darker darks and brighter lights, colours kept (default `0` = off; `0.3` is gentle) |
+| `TangerineTrees::SetGrade(n or "name");` | A colour grade for the whole 3D view (not the HUD), applied last: `0` or `"off"`, or a file in `plugins\TangerineTrees\luts` by number (name order) or name, such as `"warm_film"`, `"cool_clear"`, `"vivid"` or `"bleach_bypass"`. Any 1024x32 or 256x16 look-up strip works, the layout ReShade uses, so you can add your own (default off) |
+| `TangerineTrees::SetGradeStrength(0..1);` | How much of the colour grade is mixed in (default `1`) |
 | `TangerineTrees::SetSharpen(0..1);` | Contrast-adaptive sharpening of the 3D view after FXAA (AMD FidelityFX CAS's kernel): restores texture detail without halos on strong edges; the HUD is untouched (default `0.3`, `0` = off) |
 | `TangerineTrees::SetTerrainDrop(0..0.5);` | Lowers the ground by this many metres while it is drawn, so a building floor that the ground rises slightly through, as at the Raindance bridge's south end (14 cm), stops flickering against it. Things standing on the ground are drawn that much above it (default `0.15`, `0` = stock) |
 | `TangerineTrees::SetAntiTile(0\|1);` | Breaks up the visible repeat of the remastered building textures listed in `buildings\antitile.csv` (default `1`) |
@@ -159,7 +163,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::Bench([frames], [label]);` | Profile wall-clock FPS, P50/P95/P99/max frame time, and terrain pass time over `N` frames (default `240`) |
 | `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |
-| `TangerineTrees::Get(name);` | Return one setting for scripts such as the menu: `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `fxaa`, `sharpen`, `bloom`, `bloomdebug`, `ao`, `aoradius`, `aodebug`, `antitile`, `terraindrop`, `facets`, `edges`, `polygrid`, `picmip`, `saturation`, `shadowlift`, `skyambient`, `worldhaze`, `skyclamp`, `buildings`, `buildingrelief`, `buildingglow`, `buildingshine`, `buildinglamps`, `buildingnormals`, `buildingdetail` or `buildingdebug` |
+| `TangerineTrees::Get(name);` | Return one setting for scripts such as the menu: `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `fxaa`, `sharpen`, `bloom`, `bloomdebug`, `ao`, `aoradius`, `aodebug`, `tonecurve`, `grade`, `gradename`, `gradecount`, `gradestrength`, `antitile`, `terraindrop`, `facets`, `edges`, `polygrid`, `picmip`, `saturation`, `shadowlift`, `skyambient`, `worldhaze`, `skyclamp`, `buildings`, `buildingrelief`, `buildingglow`, `buildingshine`, `buildinglamps`, `buildingnormals`, `buildingdetail` or `buildingdebug` |
 | `TangerineTrees::Info();` | Show GL version, active mode/tunables, array status, triangle/LOD counts, and pass timing |
 
 ## Saving settings (`plugins\TangerineTrees.ini`)

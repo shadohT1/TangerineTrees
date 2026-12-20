@@ -28,6 +28,7 @@ TerrainPicker::Tab("Lines");
 TerrainPicker::Tab("Fog");
 TerrainPicker::Tab("Buildings");
 TerrainPicker::Tab("Screen");
+TerrainPicker::Tab("Colour");
 
 // tab, label, TangerineTrees::Get key, step, lowest, highest, setter, kind (toggle, cycle or slider)
 $TerrainPicker::Rows = 0;
@@ -77,6 +78,9 @@ TerrainPicker::Row(5, "Sharpen", "sharpen", 0.05, 0, 1, "SetSharpen", "slider");
 TerrainPicker::Row(5, "Ambient occlusion", "ao", 0.1, 0, 2, "SetAo", "slider");
 TerrainPicker::Row(5, "AO radius", "aoradius", 0.25, 0.25, 5, "SetAoRadius", "slider");
 TerrainPicker::Row(5, "AO debug", "aodebug", 1, 0, 2, "SetAoDebug", "slider");
+TerrainPicker::Row(6, "Tone curve", "tonecurve", 0.05, 0, 1, "SetToneCurve", "slider");
+TerrainPicker::Row(6, "Colour grade", "grade", 1, 0, 0, "", "cycle");
+TerrainPicker::Row(6, "Grade strength", "gradestrength", 0.05, 0, 1, "SetGradeStrength", "slider");
 TerrainPicker::Row(5, "Bloom debug", "bloomdebug", 1, 0, 2, "SetBloomDebug", "slider");
 TerrainPicker::Row(5, "Building debug", "buildingdebug", 1, 0, 3, "SetBuildingDebug", "slider");
 
@@ -119,6 +123,9 @@ TerrainPicker::About("bloom", 100, "Glow of lights, screens, fields and weapons.
 TerrainPicker::About("buildingglow", 100, "Glow of the lights painted into the building textures.");
 TerrainPicker::About("fxaa", 1, "Smooths jagged edges in the 3D view; the HUD stays sharp.");
 TerrainPicker::About("sharpen", 100, "Brings back texture detail after the smoothing.");
+TerrainPicker::About("tonecurve", 100, "More contrast in the middle tones, colours kept.");
+TerrainPicker::About("grade", 1, "A look for the whole view. Add your own: plugins\\TangerineTrees\\luts");
+TerrainPicker::About("gradestrength", 100, "How much of the colour grade is used.");
 TerrainPicker::About("ao", 100, "Soft shadow in corners, under ledges and where things meet the ground.");
 TerrainPicker::About("aoradius", 1, "How far, in metres, a surface shades what is beside it.");
 TerrainPicker::About("aodebug", 1, "1 shows the occlusion alone (white is none), 2 the surface facing it uses.");
@@ -135,6 +142,8 @@ function TerrainPicker::Text(%i) {
 	}
 	if (%key == "preset")
 		return TangerineTrees::Get("presetname") @ "  (" @ %v @ " of " @ TangerineTrees::Get("presetcount") @ ")";
+	if (%key == "grade")
+		return TangerineTrees::Get("gradename") @ "  (" @ %v @ " of " @ TangerineTrees::Get("gradecount") @ ")";
 	if (%key == "picmip") {
 		if (%v == 0)
 			return "off";
@@ -219,6 +228,14 @@ function TerrainPicker::ChangeRow(%i, %by) {
 		TangerineTrees::Preset(%v);
 		if ($TerrainPicker::Window)
 			TerrainPicker::PlaceSliders(); // a preset sets most of the lines
+	} else if (%key == "grade") {
+		%count = TangerineTrees::Get("gradecount");
+		%v += %by;
+		if (%v < 0)
+			%v = %count;
+		if (%v > %count)
+			%v = 0;
+		TangerineTrees::SetGrade(%v);
 	} else if (%key == "aniso") {
 		// 1, 2, 4, 8, 16
 		if (%by > 0 && %v < 16)
@@ -248,7 +265,7 @@ function TerrainPicker::Set(%i, %v) {
 
 // ---- the window (t1-script-libs) ----
 
-$TerrainPicker::WinW = 680;
+$TerrainPicker::WinW = 784; // seven tabs
 $TerrainPicker::WinH = 404; // the longest tab (9 rows), the hint and a margin
 
 // One row of controls per line, made once; a tab shows its own lines.
@@ -428,6 +445,8 @@ function TerrainPicker::Enter() {
 		if (%v >= 1 && %v <= TangerineTrees::Get("presetcount"))
 			TangerineTrees::Preset(floor(%v));
 		TerrainPicker::PlaceSliders();
+	} else if (%key == "grade") {
+		TangerineTrees::SetGrade(floor(%v));
 	} else if (%key == "aniso") {
 		TangerineTrees::SetAniso(floor(%v));
 	} else if ($TerrainPicker::Kind[%i] == "toggle") {
