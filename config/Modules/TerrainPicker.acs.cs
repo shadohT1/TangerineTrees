@@ -74,6 +74,9 @@ TerrainPicker::Row(5, "Bloom", "bloom", 0.1, 0, 4, "SetBloom", "slider");
 TerrainPicker::Row(5, "Building glow", "buildingglow", 0.05, 0, 4, "SetBuildingGlow", "slider");
 TerrainPicker::Row(5, "Smoothing (FXAA)", "fxaa", 1, 0, 1, "SetFxaa", "toggle");
 TerrainPicker::Row(5, "Sharpen", "sharpen", 0.05, 0, 1, "SetSharpen", "slider");
+TerrainPicker::Row(5, "Ambient occlusion", "ao", 0.1, 0, 2, "SetAo", "slider");
+TerrainPicker::Row(5, "AO radius", "aoradius", 0.25, 0.25, 5, "SetAoRadius", "slider");
+TerrainPicker::Row(5, "AO debug", "aodebug", 1, 0, 2, "SetAoDebug", "slider");
 TerrainPicker::Row(5, "Bloom debug", "bloomdebug", 1, 0, 2, "SetBloomDebug", "slider");
 TerrainPicker::Row(5, "Building debug", "buildingdebug", 1, 0, 3, "SetBuildingDebug", "slider");
 
@@ -116,6 +119,9 @@ TerrainPicker::About("bloom", 100, "Glow of lights, screens, fields and weapons.
 TerrainPicker::About("buildingglow", 100, "Glow of the lights painted into the building textures.");
 TerrainPicker::About("fxaa", 1, "Smooths jagged edges in the 3D view; the HUD stays sharp.");
 TerrainPicker::About("sharpen", 100, "Brings back texture detail after the smoothing.");
+TerrainPicker::About("ao", 100, "Soft shadow in corners, under ledges and where things meet the ground.");
+TerrainPicker::About("aoradius", 1, "How far, in metres, a surface shades what is beside it.");
+TerrainPicker::About("aodebug", 1, "1 shows the occlusion alone (white is none), 2 the surface facing it uses.");
 TerrainPicker::About("bloomdebug", 1, "1 shows what blooms, 2 the bloom alone, to tune it.");
 TerrainPicker::About("buildingdebug", 1, "1 shows remastered textures green, 2 the relief's light, 3 the shine.");
 
@@ -243,7 +249,7 @@ function TerrainPicker::Set(%i, %v) {
 // ---- the window (t1-script-libs) ----
 
 $TerrainPicker::WinW = 680;
-$TerrainPicker::WinH = 340;
+$TerrainPicker::WinH = 404; // the longest tab (9 rows), the hint and a margin
 
 // One row of controls per line, made once; a tab shows its own lines.
 function TerrainPicker::MakeWindow() {

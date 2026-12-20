@@ -242,6 +242,8 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_READ_ONLY                        0x88B8
 #define GL_TEXTURE_BASE_LEVEL               0x813C
 #define GL_TEXTURE_MAX_LEVEL                0x813D
+#define GL_DEPTH_COMPONENT24                0x81A6
+#define GL_TEXTURE_COMPARE_MODE             0x884C
 #define GL_VERTEX_ARRAY_BINDING             0x85B5
 #define GL_SAMPLER_BINDING                  0x8919
 #define GL_BLEND_DST_RGB                    0x80C8
@@ -2098,6 +2100,9 @@ static const GLuint TEX_ID_BLDRELIEF = 0x5454000Au; // building remaster relief,
 static const GLuint TEX_ID_FXAA = 0x5454000Bu;      // copy of the 3D view for the FXAA pass
 static const GLuint TEX_ID_BLOOM_A = 0x5454000Cu;   // bloom, a quarter of the view: glow, then blurred
 static const GLuint TEX_ID_BLOOM_B = 0x5454000Du;   // bloom's half-blurred step
+static const GLuint TEX_ID_AO_DEPTH = 0x5454000Eu;  // copy of the 3D view's depth for ambient occlusion
+static const GLuint TEX_ID_AO_A = 0x5454000Fu;      // ambient occlusion (r) and its distance (g, b), then blurred
+static const GLuint TEX_ID_AO_B = 0x54540010u;      // ambient occlusion's half-blurred step
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -2605,6 +2610,19 @@ static bool gBloomFailed = false;
 static GLint gBloomW = 0, gBloomH = 0; // TEX_ID_BLOOM_A/B's allocated size (a quarter of the view)
 static GLint gLocBloomTex = -1, gLocBloomMode = -1, gLocBloomDir = -1, gLocBloomSigma = -1, gLocBloomRcp = -1,
 	gLocBloomOrigin = -1, gLocBloomAmount = -1;
+static float gAo = 0.0f;               // ambient occlusion strength, 0..2 (0 = off)
+static float gAoRadius = 1.5f;         // how far occlusion reaches, metres
+static float gAoBias = 0.5f;           // TangerineTrees::SetAoBias: sine of the smallest rise that occludes (30 degrees:
+                                       // the terrain mesh folds less, so its triangles do not outline themselves)
+static int gAoDebug = 0;               // TangerineTrees::SetAoDebug: 1 the occlusion alone (white: none), 2 the facing
+static GLuint gAoProg = 0, gAoFbo = 0;
+static bool gAoFailed = false;
+static GLint gAoW = 0, gAoH = 0;       // TEX_ID_AO_* allocated size (the view's)
+static GLint gLocAoTex = -1, gLocAoMode = -1, gLocAoProj = -1, gLocAoProjOff = -1, gLocAoVp = -1, gLocAoOrigin = -1, gLocAoWin = -1,
+	gLocAoRadius = -1, gLocAoStrength = -1, gLocAoBias = -1, gLocAoFade = -1, gLocAoDir = -1;
+static float gAoProj[16] = {};          // the 3D view's projection, taken at the terrain pass
+static GLint gAoVp[4] = {};             // and its viewport (window pixels)
+static bool gAoProjValid = false;       // set by this frame's terrain pass when it is a perspective view
 static GLuint gSceneFbo = 0;          // sky + haze bank: what far terrain and buildings dissolve into
 static bool gSceneValid = false;      // TEX_ID_SCENE holds this frame's view
 static float gMistDist = 0.0f;        // set by the last terrain pass: visibleDistance, or 0 = draw no haze bank
@@ -4290,13 +4308,135 @@ static bool ensureFxaa() {
 	return true;
 }
 
+// Ambient occlusion, horizon based (HBAO): each pixel's position and facing are rebuilt from the depth buffer and the
+// 3D view's projection, and nearby surfaces that rise above its tangent plane within uRadius metres darken it.
+// Mode 0 works it out from the depth copy into r, with the distance (over uFade.y) in g and b for the blur; mode 1 blurs
+// it along uDir, not across a jump in distance; mode 2 is the result, multiplied into the view (or shown alone).
+// Debug view 2: mode 3 writes the rebuilt facing (view space, 0.5 + 0.5 * normal) and mode 4 shows it.
+static const char* kAoFS =
+"#version 330 compatibility\n"
+"uniform sampler2D uTex;\n"
+"uniform int uMode;\n"
+"uniform vec4 uProj;\n"    // projection [0], [5], [10], [14]
+"uniform vec2 uProjOff;\n" // projection [8], [9]
+"uniform vec4 uVp;\n"      // the 3D viewport, window pixels
+"uniform vec2 uOrigin;\n"  // subtracted from gl_FragCoord to give the texel
+"uniform vec2 uWin;\n"     // window position of the copy's first pixel
+"uniform float uRadius;\n"
+"uniform float uStrength;\n"
+"uniform float uBias;\n"   // sine of the smallest rise that occludes: the terrain mesh's shallow folds do not
+"uniform vec2 uFade;\n"    // occlusion fades out over this distance range (the haze)
+"uniform vec2 uDir;\n"
+"out vec4 fragColor;\n"
+"ivec2 size;\n"
+"float depthAt(ivec2 p) { return texelFetch(uTex, clamp(p, ivec2(0), size - 1), 0).r; }\n"
+"vec3 viewPos(ivec2 p, float d) {\n"
+"    vec2 ndc = (vec2(p) + uWin + 0.5 - uVp.xy) / uVp.zw * 2.0 - 1.0;\n"
+"    float dist = uProj.w / (d * 2.0 - 1.0 + uProj.z);\n"
+"    return vec3((ndc + uProjOff) * dist / uProj.xy, -dist);\n"
+"}\n"
+"vec3 posAt(ivec2 p) { return viewPos(p, depthAt(p)); }\n"
+"uint hash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }\n"
+"float decode(vec2 gb) { return (gb.x * 255.0 + gb.y) / 256.0 * uFade.y; }\n"
+"void main() {\n"
+"    size = textureSize(uTex, 0);\n"
+"    ivec2 p = ivec2(gl_FragCoord.xy - uOrigin);\n"
+"    if (uMode == 0 || uMode == 3) {\n"
+"        float d = depthAt(p);\n"
+"        if (d >= 1.0) { fragColor = vec4(1.0); return; }\n"
+"        vec3 P = viewPos(p, d);\n"
+"        float dist = -P.z;\n"
+"        float x = clamp(dist / uFade.y, 0.0, 1.0) * 255.0;\n"
+"        vec2 enc = vec2(floor(x) / 255.0, fract(x));\n"
+"        float rPx = min(uRadius * uProj.x * uVp.z * 0.5 / dist, 64.0);\n"
+"        if (rPx < 1.0 || dist >= uFade.y) { fragColor = vec4(1.0, enc, 1.0); return; }\n"
+"        vec3 R = posAt(p + ivec2(1, 0)), L = posAt(p - ivec2(1, 0)), U = posAt(p + ivec2(0, 1)), D = posAt(p - ivec2(0, 1));\n"
+"        vec3 dx = abs(R.z - P.z) < abs(P.z - L.z) ? R - P : P - L;\n"
+"        vec3 dy = abs(U.z - P.z) < abs(P.z - D.z) ? U - P : P - D;\n"
+"        vec3 N = normalize(cross(dx, dy));\n"
+"        if (dot(N, P) > 0.0) N = -N;\n"
+"        if (uMode == 3) { fragColor = vec4(N * 0.5 + 0.5, 1.0); return; }\n"
+"        uint h = hash(uint(p.x) * 1973u + uint(p.y) * 9277u);\n"
+"        float turn = float(h & 1023u) / 1024.0, jitter = float((h >> 10) & 1023u) / 1024.0;\n"
+"        const int DIRS = 8, STEPS = 4;\n"
+"        float stepPx = rPx / float(STEPS), r2 = uRadius * uRadius, occ = 0.0;\n"
+"        for (int i = 0; i < DIRS; ++i) {\n"
+"            float a = (float(i) + turn) * 6.2831853 / float(DIRS);\n"
+"            vec2 dir = vec2(cos(a), sin(a));\n"
+"            float horizon = 0.0;\n"
+"            for (int s = 0; s < STEPS; ++s) {\n"
+"                ivec2 q = p + ivec2(round(dir * (1.0 + (float(s) + jitter) * stepPx)));\n"
+"                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) break;\n"
+"                float dq = depthAt(q);\n"
+"                if (dq >= 1.0) continue;\n"
+"                vec3 V = viewPos(q, dq) - P;\n"
+"                float vv = dot(V, V);\n"
+"                horizon = max(horizon, clamp(dot(N, V) * inversesqrt(vv + 1e-6) - uBias, 0.0, 1.0) / (1.0 - uBias) * clamp(1.0 - vv / r2, 0.0, 1.0));\n"
+"            }\n"
+"            occ += horizon;\n"
+"        }\n"
+"        float ao = clamp(1.0 - occ / float(DIRS) * uStrength, 0.0, 1.0);\n"
+"        fragColor = vec4(mix(ao, 1.0, smoothstep(uFade.x, uFade.y, dist)), enc, 1.0);\n"
+"    } else if (uMode == 1) {\n"
+"        vec4 c = texelFetch(uTex, p, 0);\n"
+"        float z = decode(c.gb), sum = c.r, wsum = 1.0;\n"
+"        for (int k = -4; k <= 4; ++k) {\n"
+"            if (k == 0) continue;\n"
+"            vec4 t = texelFetch(uTex, clamp(p + ivec2(uDir) * k, ivec2(0), size - 1), 0);\n"
+"            float w = exp(-float(k * k) / 18.0) * clamp(1.0 - abs(decode(t.gb) - z) / max(z, 0.01) * 20.0, 0.0, 1.0);\n"
+"            sum += t.r * w;\n"
+"            wsum += w;\n"
+"        }\n"
+"        fragColor = vec4(sum / wsum, c.gb, 1.0);\n"
+"    } else if (uMode == 4) {\n"
+"        fragColor = vec4(texelFetch(uTex, p, 0).rgb, 1.0);\n"
+"    } else {\n"
+"        fragColor = vec4(vec3(texelFetch(uTex, p, 0).r), 1.0);\n"
+"    }\n"
+"}\n";
+
+// Ambient occlusion rebuilds positions from the depth buffer with the 3D view's own projection, taken while the view is
+// drawn (a perspective one: the commander map's is orthographic).
+static void captureAoView() {
+	glGetFloatv(GL_PROJECTION_MATRIX, gAoProj);
+	glGetIntegerv(GL_VIEWPORT, gAoVp);
+	gAoProjValid = gAoProj[11] == -1.0f && gAoProj[15] == 0.0f && gAoProj[0] > 0.0f && gAoVp[2] > 0 && gAoVp[3] > 0;
+}
+
+static bool ensureAo() {
+	if (gAoFailed) return false;
+	if (gAoProg) return true;
+	gAoProg = glfn.glUniform4fv ? buildProgram(kFxaaVS, kAoFS) : 0;
+	if (gAoProg) glfn.glGenFramebuffers(1, &gAoFbo);
+	if (!gAoProg || !gAoFbo) {
+		gAoFailed = true;
+		print("TangerineTrees: ambient occlusion unavailable on this driver.");
+		return false;
+	}
+	gLocAoTex = glfn.glGetUniformLocation(gAoProg, "uTex");
+	gLocAoMode = glfn.glGetUniformLocation(gAoProg, "uMode");
+	gLocAoProj = glfn.glGetUniformLocation(gAoProg, "uProj");
+	gLocAoProjOff = glfn.glGetUniformLocation(gAoProg, "uProjOff");
+	gLocAoVp = glfn.glGetUniformLocation(gAoProg, "uVp");
+	gLocAoOrigin = glfn.glGetUniformLocation(gAoProg, "uOrigin");
+	gLocAoWin = glfn.glGetUniformLocation(gAoProg, "uWin");
+	gLocAoRadius = glfn.glGetUniformLocation(gAoProg, "uRadius");
+	gLocAoStrength = glfn.glGetUniformLocation(gAoProg, "uStrength");
+	gLocAoBias = glfn.glGetUniformLocation(gAoProg, "uBias");
+	gLocAoFade = glfn.glGetUniformLocation(gAoProg, "uFade");
+	gLocAoDir = glfn.glGetUniformLocation(gAoProg, "uDir");
+	return true;
+}
+
 // Filters the window rectangle x, y, w, h (GL window coordinates, origin bottom left) of the current draw buffer:
-// FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then bloom (gBloom > 0) added over it. Restores every
-// state it touches.
+// ambient occlusion (gAo > 0) first, then FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then bloom
+// (gBloom > 0) added over it. Restores every state it touches.
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
+	const bool ao = (gAo > 0.0f || gAoDebug) && gAoProjValid && ensureAo();
+	gAoProjValid = false; // the next frame's terrain pass sets it again
 	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
 	const bool bloom = gBloom > 0.0f && ensureBloom();
-	if (w < 16 || h < 16 || !(fxaa || sharpen || bloom)) return;
+	if (w < 16 || h < 16 || !(ao || fxaa || sharpen || bloom)) return;
 	GLint prevProgram = 0, prevVao = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevSampler = 0;
 	GLint prevReadFbo = 0, prevDrawFbo = 0, prevReadBuf = GL_BACK, prevDrawBuf = GL_BACK;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
@@ -4360,6 +4500,93 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		glEnd();
 	};
 	bool copied = false; // TEX_ID_FXAA holds the view (its alpha, the bloom mark, is never changed by these passes)
+	if (ao) {
+		bool ok = true;
+		if (gAoW != w || gAoH != h) {
+			{
+				ScopedGlUploadState glGuard;
+				glfn.glActiveTexture(GL_TEXTURE7);
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_DEPTH);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+				for (GLuint id : { TEX_ID_AO_A, TEX_ID_AO_B }) {
+					glBindTexture(GL_TEXTURE_2D, id);
+					glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+				}
+			}
+			glfn.glActiveTexture(GL_TEXTURE7);
+			for (GLuint id : { TEX_ID_AO_DEPTH, TEX_ID_AO_A, TEX_ID_AO_B }) {
+				glBindTexture(GL_TEXTURE_2D, id);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+				if (id == TEX_ID_AO_DEPTH) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+			}
+			gAoW = w;
+			gAoH = h;
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gAoFbo);
+			glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX_ID_AO_A, 0);
+			ok = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+			if (!ok) {
+				gAoFailed = true;
+				print("TangerineTrees: ambient occlusion unavailable on this driver (render target).");
+			}
+		}
+		if (ok) {
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_DEPTH);
+			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+			const float* m = gAoProj;
+			const float proj[4] = { m[0], m[5], m[10], m[14] }, vp[4] = { (float)gAoVp[0], (float)gAoVp[1],
+				(float)gAoVp[2], (float)gAoVp[3] };
+			// Occlusion fades out with the haze; with no terrain range known, over 300..600 m.
+			const float fadeFar = gLastTrsVisDist > 1.0f ? gLastTrsVisDist : 600.0f;
+			const float fadeNear = gLastTrsHazeDist > 0.0f && gLastTrsHazeDist < fadeFar ? gLastTrsHazeDist : fadeFar * 0.5f;
+			glfn.glUseProgram(gAoProg);
+			glfn.glUniform1i(gLocAoTex, 7);
+			glfn.glUniform4fv(gLocAoProj, 1, proj);
+			glfn.glUniform2f(gLocAoProjOff, m[8], m[9]);
+			glfn.glUniform4fv(gLocAoVp, 1, vp);
+			glfn.glUniform2f(gLocAoWin, (float)x, (float)y);
+			glfn.glUniform1f(gLocAoRadius, gAoRadius);
+			glfn.glUniform1f(gLocAoStrength, gAoDebug && gAo <= 0.0f ? 1.0f : gAo);
+			glfn.glUniform2f(gLocAoFade, fadeNear, fadeFar);
+			glfn.glUniform1f(gLocAoBias, gAoBias);
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gAoFbo);
+			auto pass = [&](GLuint src, GLuint dst, int mode, float dx, float dy) {
+				glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+				glBindTexture(GL_TEXTURE_2D, src);
+				glfn.glUniform1i(gLocAoMode, mode);
+				glfn.glUniform2f(gLocAoDir, dx, dy);
+				fullScreen();
+			};
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+			glViewport(0, 0, w, h);
+			glfn.glUniform2f(gLocAoOrigin, 0.0f, 0.0f);
+			if (gAoDebug == 2) {
+				pass(TEX_ID_AO_DEPTH, TEX_ID_AO_A, 3, 0.0f, 0.0f);
+			} else {
+				pass(TEX_ID_AO_DEPTH, TEX_ID_AO_A, 0, 0.0f, 0.0f);
+				pass(TEX_ID_AO_A, TEX_ID_AO_B, 1, 1.0f, 0.0f);
+				pass(TEX_ID_AO_B, TEX_ID_AO_A, 1, 0.0f, 1.0f);
+			}
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+			// Multiplied into the view, colour only (the debug view shows it alone).
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+			glViewport(x, y, w, h);
+			glfn.glUniform2f(gLocAoOrigin, (float)x, (float)y);
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_A);
+			glfn.glUniform1i(gLocAoMode, gAoDebug == 2 ? 4 : 2);
+			if (!gAoDebug) {
+				glEnable(GL_BLEND);
+				glBlendFunc(GL_ZERO, GL_SRC_COLOR);
+			}
+			fullScreen();
+			glDisable(GL_BLEND);
+		}
+	}
 	if (fxaa) {
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
 		copied = true;
@@ -6244,7 +6471,7 @@ static BYTE* const TS_HUD_CALL = (BYTE*)0x00557cb3;       // e8 rel32, after pus
 typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, int a, int* b, int* c);
 
 static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
-	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
+	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f || gAo > 0.0f || gAoDebug) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
 		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
 		// The top control (the canvas content) spans the window, so its extent is the window's size.
 		const char* p = (const char*)ctl;
@@ -6294,6 +6521,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	gHasSkyTex = gSkyBlitValid;
 	gHasFrameStockHaze = false;
 	if (gBackdrop != BackdropDone) gSceneValid = false;
+	if (gAo > 0.0f || gAoDebug) captureAoView();
 	if (rc && self) {
 		char* camPre = *((char**)rc + 1);
 		char* surfPre = *(char**)rc;
@@ -6668,6 +6896,40 @@ static const char* __cdecl cmdSetBloom(void*, int, int argc, const char** argv) 
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 4.0f) return "False";
 	gBloom = v;
 	print("TangerineTrees: bloom = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetAo(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 2.0f) return "False";
+	gAo = v;
+	print("TangerineTrees: ambient occlusion = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetAoRadius(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.25f || v > 5.0f) return "False";
+	gAoRadius = v;
+	char text[16];
+	snprintf(text, sizeof(text), "%.2f", v);
+	print("TangerineTrees: ambient occlusion radius = %s m", text);
+	return "True";
+}
+
+static const char* __cdecl cmdSetAoBias(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 0.9f) return "False";
+	gAoBias = v;
+	print("TangerineTrees: ambient occlusion bias = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetAoDebug(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v) || v < 0 || v > 2) return "False";
+	gAoDebug = v;
+	print("TangerineTrees: ambient occlusion debug view = %s", v == 1 ? "occlusion" : v == 2 ? "facing" : "off");
 	return "True";
 }
 
@@ -7188,6 +7450,9 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "worldhaze") v = gWorldHazeSync ? 1.0f : 0.0f;
 	else if (key == "skyclamp") v = gSkyClamp ? 1.0f : 0.0f;
 	else if (key == "bloomdebug") v = (float)gBloomDebug;
+	else if (key == "ao") v = gAo;
+	else if (key == "aoradius") v = gAoRadius;
+	else if (key == "aodebug") v = (float)gAoDebug;
 	else if (key == "buildings") v = gBldEnabled ? 1.0f : 0.0f;
 	else if (key == "buildingrelief") v = gBldRelief;
 	else if (key == "buildingglow") v = gBldGlow;
@@ -7245,6 +7510,10 @@ static void resetToDefaults() {
 	gFxaa = true;
 	gSharpen = 0.3f;
 	gBloom = 1.0f;
+	gAo = 0.0f;
+	gAoRadius = 1.5f;
+	gAoBias = 0.5f;
+	gAoDebug = 0;
 	gAntiTile = true;
 	gTerrainDrop = kTerrainDropDefault;
 	gShowGrid = true;
@@ -7336,6 +7605,8 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("terraindrop", gTerrainDrop, 0.0f, 0.5f);
 	tryFloat("sharpen", gSharpen, 0.0f, 1.0f);
 	tryFloat("bloom", gBloom, 0.0f, 4.0f);
+	tryFloat("ao", gAo, 0.0f, 2.0f);
+	tryFloat("aoradius", gAoRadius, 0.25f, 5.0f);
 	tryFloat("normals", gNormalStrength, 0.0f, 2.0f);
 	tryFloat("lighting", gLightingStrength, 0.0f, 2.0f);
 	tryFloat("occlusion", gOcclusionStrength, 0.0f, 2.0f);
@@ -7450,6 +7721,8 @@ static bool savePrefsToFile(const std::string& path) {
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
 	if (fabsf(gSharpen - 0.3f) > 1e-3f) fprintf(fp, "Sharpen=%.2f\n", gSharpen);
 	if (fabsf(gBloom - 1.0f) > 1e-3f) fprintf(fp, "Bloom=%.2f\n", gBloom);
+	if (gAo > 0.0f) fprintf(fp, "Ao=%.2f\n", gAo);
+	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.2f\n", gAoRadius);
 	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
 	if (fabsf(gTerrainDrop - kTerrainDropDefault) > 1e-5f) fprintf(fp, "TerrainDrop=%g\n", gTerrainDrop);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
@@ -7627,6 +7900,10 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetSharpen", cmdSetSharpen, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloom", cmdSetBloom, 0);
 	addCommand(console, 0, "TangerineTrees::SetBloomDebug", cmdSetBloomDebug, 0);
+	addCommand(console, 0, "TangerineTrees::SetAo", cmdSetAo, 0);
+	addCommand(console, 0, "TangerineTrees::SetAoRadius", cmdSetAoRadius, 0);
+	addCommand(console, 0, "TangerineTrees::SetAoDebug", cmdSetAoDebug, 0);
+	addCommand(console, 0, "TangerineTrees::SetAoBias", cmdSetAoBias, 0);
 	addCommand(console, 0, "TangerineTrees::SetFacets", cmdSetFacets, 0);
 	addCommand(console, 0, "TangerineTrees::SetEdges", cmdSetEdges, 0);
 	addCommand(console, 0, "TangerineTrees::SetPolyGrid", cmdSetPolyGrid, 0);

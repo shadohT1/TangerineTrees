@@ -2171,6 +2171,101 @@ static void testOpenGL() {
 		gSharpen = sharpenWas;
 	}
 
+	// Ambient occlusion: a floor 1 m below the eye, with a wall 2 m ahead across the left half of the view, in a 90
+	// degree glFrustum view (as 1.40 sets it), over a cleared sky. The corner darkens on both sides; the open floor on
+	// the right (seen at a grazing angle) and the sky are unchanged, as is alpha everywhere; at 0 the frame is untouched;
+	// state is restored after.
+	{
+		const bool fxaaWas = gFxaa;
+		const float sharpenWas = gSharpen, bloomWas = gBloom;
+		gFxaa = false; gSharpen = 0.0f; gBloom = 0.0f;
+		if (glfn.glUseProgram) glfn.glUseProgram(0);
+		for (int u = 7; u >= 0; --u) { glfn.glActiveTexture(GL_TEXTURE0 + u); glDisable(GL_TEXTURE_2D); }
+		glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glDisable(GL_FOG); glDisable(GL_ALPHA_TEST); glDisable(GL_CULL_FACE);
+		glViewport(0, 0, 128, 128);
+		auto scene = [&]() {
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 100.0);
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			glClearColor(0.4f, 0.5f, 0.6f, 0.5f);
+			glClearDepth(1.0);
+			glDepthMask(GL_TRUE);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glEnable(GL_DEPTH_TEST);
+			glDepthFunc(GL_LEQUAL);
+			glColor4f(0.8f, 0.8f, 0.8f, 1.0f);
+			glBegin(GL_QUADS);
+			glVertex3f(-10.0f, -1.0f, -0.5f); glVertex3f(40.0f, -1.0f, -0.5f); glVertex3f(40.0f, -1.0f, -40.0f); glVertex3f(-10.0f, -1.0f, -40.0f);
+			glVertex3f(-10.0f, -1.0f, -2.0f); glVertex3f(0.0f, -1.0f, -2.0f); glVertex3f(0.0f, 3.0f, -2.0f); glVertex3f(-10.0f, 3.0f, -2.0f);
+			glEnd();
+			captureAoView();
+			glMatrixMode(GL_PROJECTION); glLoadIdentity();
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+		};
+		static uint8_t off[128 * 128 * 4], on[128 * 128 * 4], dbg[128 * 128 * 4];
+		gAo = 0.0f;
+		scene();
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, off);
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, on);
+		const bool zeroSame = memcmp(off, on, sizeof(off)) == 0;
+		gAo = 1.0f;
+		scene();
+		const GLuint sentinel = 0x5454FFF1u;
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, sentinel);
+		const uint8_t one[4] = { 1, 2, 3, 4 };
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
+		glfn.glActiveTexture(GL_TEXTURE3);
+		glfn.glUseProgram(gTerrainProg);
+		glEnable(GL_BLEND);
+		while (glGetError() != GL_NO_ERROR) {}
+		applyFxaa(0, 0, 128, 128);
+		const GLenum err = glGetError();
+		GLint prog = 0, act = 0, tex7 = 0, vp[4] = {}, drawFbo = -1;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+		glGetIntegerv(GL_VIEWPORT, vp);
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex7);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		const bool enables = glIsEnabled(GL_BLEND) && glIsEnabled(GL_DEPTH_TEST);
+		glfn.glUseProgram(0);
+		glDisable(GL_BLEND);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, on);
+		const bool usedOnce = !gAoProjValid; // a frame's projection is used once
+		gAoDebug = 1;
+		scene();
+		applyFxaa(0, 0, 128, 128);
+		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, dbg);
+		gAoDebug = 0;
+		gAo = 0.0f;
+		glDisable(GL_DEPTH_TEST);
+		glDeleteTextures(1, &sentinel);
+		// The corner is at window row 32 (ndc -1/2). At column 32, row 24 is the floor 0.4 m from it and row 40 the wall
+		// 0.27 m above it. Column 120 rows 40 and 60 are open floor 2.5 m and more from the wall; row 100 there is sky.
+		auto r = [](const uint8_t* px, int x, int y) { return (int)px[(y * 128 + x) * 4]; };
+		bool alphaSame = true;
+		for (int i = 0; i < 128 * 128; ++i) alphaSame = alphaSame && on[i * 4 + 3] == off[i * 4 + 3];
+		const int floorNear = r(on, 32, 24), wallNear = r(on, 32, 40), floorFar = (std::min)(r(on, 120, 40), r(on, 120, 60));
+		const int sky = r(on, 120, 100), stock = r(off, 32, 24), stockFar = (std::max)(r(off, 120, 40), r(off, 120, 60));
+		printf("  ambient occlusion: floor by the wall %d, wall by the floor %d (stock %d); open floor %d (stock %d); sky %d "
+			"(stock %d); debug view corner %d, open floor %d\n", floorNear, wallNear, stock, floorFar, stockFar, sky,
+			r(off, 120, 100), r(dbg, 32, 30), (std::min)(r(dbg, 120, 40), r(dbg, 120, 60)));
+		check(gAoProg != 0 && err == GL_NO_ERROR && zeroSame, "AO: shader builds, no GL error; at 0 the frame is unchanged");
+		check(floorNear <= stock * 93 / 100 && wallNear <= stock * 93 / 100,
+			"AO: the corner where floor meets wall darkens on both sides");
+		check(floorFar >= stockFar - 3 && sky == r(off, 120, 100) && alphaSame,
+			"AO: the open floor (grazing angle), the sky and alpha are unchanged");
+		check(r(dbg, 32, 30) < 225 && (std::min)(r(dbg, 120, 40), r(dbg, 120, 60)) >= 252 && r(dbg, 120, 100) == 255,
+			"AO debug view: the occlusion alone, white away from the corner");
+		printf("  AO debug, column 32, rows 16..48: "); for (int y = 16; y <= 48; y += 2) printf("%d ", r(dbg, 32, y)); printf("\n");
+		check(prog == (GLint)gTerrainProg && act == GL_TEXTURE3 && tex7 == (GLint)sentinel && enables && drawFbo == 0 &&
+			vp[0] == 0 && vp[2] == 128 && vp[3] == 128 && usedOnce,
+			"AO: program, texture unit, binding, enables, framebuffer and viewport restored; the projection used once");
+		gFxaa = fxaaWas; gSharpen = sharpenWas; gBloom = bloomWas;
+	}
+
 	// Terrain drop: ground rising through a building floor as at the Raindance bridge's south end (measured from the map:
 	// up to 14 cm over a shallow patch), drawn the way 1.40 draws them (camera matrix loaded, terrain in grid coordinates
 	// under a large transform, floor in local coordinates under its own; terrain first, both LEQUAL). The ground is a
