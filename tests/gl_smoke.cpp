@@ -1785,6 +1785,15 @@ static void testOpenGL() {
 				gBldMasters[0].bloomDim = 70;
 				ensureUserBloom();
 				const bool userRead = approx(fxBloomStrength("lflame", 6), 0.2f);
+				// before the building list has loaded, a value that may equal its default is kept, not dropped
+				const BloomRows defaults = gBloomDefaults;
+				gBloomDefaults.clear();
+				gBloomDefaultsRead = false;
+				const char* early[3] = { "", "dsply_x", "1" };
+				const bool keptEarly = strcmp(cmdSetBloomItem(0, 0, 3, early), "True") == 0 &&
+					userFile() == "name,strength\ndsply_x,1\nlflame,0.2\n";
+				gBloomDefaults = defaults;
+				gBloomDefaultsRead = true;
 				const char* setDisc[3] = { "", "#disc", "0.4" };
 				const char* setLight[3] = { "", "blink1", "0.5" };
 				const char* setTex[3] = { "", "DSPLY_X", "0.25" };
@@ -1835,9 +1844,9 @@ static void testOpenGL() {
 				for (const char* n : FX_NAMES) labelled &= bloomPart(n) != NULL;
 				printf("  bloom items: light %.3f (was %.3f), texture dim %d, disc %s; saved:\n%s", kl, kb,
 					gBldMasters[0].bloomDim, bloomText("#disc").c_str(), saved.c_str());
-				printf("  read %d set %d live %d texts %d mixed %d reset %d sections %d labelled %d\n", userRead, set, live,
-					texts, mixed, reset, sections, labelled);
-				check(userRead && set && live && texts && mixed && reset && sections && labelled &&
+				printf("  read %d early %d set %d live %d texts %d mixed %d reset %d sections %d labelled %d\n", userRead,
+					keptEarly, set, live, texts, mixed, reset, sections, labelled);
+				check(userRead && keptEarly && set && live && texts && mixed && reset && sections && labelled &&
 					saved == "name,strength\nblink1,0.5\nbluex,0.4\ndiscb,0.4\ndsply_x,0.25\n",
 					"Bloom items: the player's file is laid over bloom.csv; a weapon sets all its parts; a light, a "
 					"texture and an effect change live and are saved at once, a default value drops its row; texts show "
@@ -1847,6 +1856,7 @@ static void testOpenGL() {
 				gBloomUserRead = false;
 				gBloomUser.clear();
 				gBloomDefaults.clear();
+				gBloomDefaultsRead = false;
 				gFxBloom.clear();
 				gFxSeenGlow.clear();
 				gBldMasters.clear();

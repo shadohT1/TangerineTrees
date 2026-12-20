@@ -5691,6 +5691,7 @@ static std::string gBldDir;
 // and lights read as they draw; the building list load replaces it, so the player's rows are laid over again then.
 typedef std::vector<std::pair<std::string, float>> BloomRows;
 static BloomRows gBloomDefaults;              // bloom.csv as loaded
+static bool gBloomDefaultsRead = false;       // the building list loads only in Mode 5 with buildings on
 static BloomRows gBloomUser;                  // the player's file
 static bool gBloomUserRead = false;
 static std::string gBloomUserPath;            // set by the smoke test; else plugins\TangerineTrees_bloom.csv
@@ -5841,13 +5842,13 @@ static bool saveUserBloom() {
 	return ok;
 }
 // Sets every name of key to k at once and saves; a value equal to the default drops the player's row, so a later
-// change of the default reaches it. reset: back to the default.
+// change of the default reaches it (kept while the defaults are unread). reset: back to the default.
 static bool setBloomItem(const std::string& key, float k, bool reset) {
 	ensureUserBloom();
 	for (const std::string& n : bloomNames(key)) {
 		const float v = reset ? bloomDefault(n) : k;
 		applyBloomItem(n, v);
-		if (fabsf(v - bloomDefault(n)) < 0.005f) eraseBloomRow(gBloomUser, n);
+		if (reset || (gBloomDefaultsRead && fabsf(v - bloomDefault(n)) < 0.005f)) eraseBloomRow(gBloomUser, n);
 		else setBloomRow(gBloomUser, n, v);
 	}
 	return saveUserBloom();
@@ -6393,6 +6394,7 @@ static void tickBuildings() {
 		gBldLights = std::move(gBldLoad->lights);
 		gFxBloom = std::move(gBldLoad->fxBloom);
 		gBloomDefaults = gFxBloom;
+		gBloomDefaultsRead = true;
 		ensureUserBloom();
 		for (const auto& r : gBloomUser) applyBloomItem(r.first, r.second); // the player's values over the defaults
 		const DWORD ms = GetTickCount() - gBldLoad->started;

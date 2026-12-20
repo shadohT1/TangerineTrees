@@ -244,8 +244,10 @@ function TerrainPicker::Text(%i) {
 	%key = $TerrainPicker::Get[%i];
 	if (%key == "fxsection") {
 		%name = TangerineTrees::BloomSection($TerrainPicker::FxSection);
-		if ($TerrainPicker::FxCount == 0)
+		if ($TerrainPicker::FxCount == 0 && $TerrainPicker::FxSection == 0)
 			return %name @ "  (nothing yet: fire a weapon)";
+		if ($TerrainPicker::FxCount == 0)
+			return %name @ "  (none here yet)";
 		%s = $TerrainPicker::FxSection + 1;
 		return %name @ "  (" @ %s @ " of " @ $TerrainPicker::FxSections @ ")";
 	}
