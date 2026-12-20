@@ -523,12 +523,19 @@ function TerrainPicker::DrawWindow() {
 		%font = "<f1>";
 		%box = Control::getId("TerrainPickerTabBox" @ %t);
 		%box.opaque = "False";
+		%box.border = "True";
 		if (%t == $TerrainPicker::CurTab) {
 			%font = "<f2>";
-			%box.opaque = "True"; // the open tab is filled
+			%box.opaque = "True"; // the open tab is filled, in the stock bevelled frame
+			%box.border = "False";
+			Control::setPosition("TerrainPickerTabOn", 20 + %t * 106, 32);
 		}
 		Control::setValue("TerrainPickerTab" @ %t @ "T", %font @ "  " @ $TerrainPicker::TabLabel[%t]);
 	}
+	// the bar behind the selected line
+	Control::setVisible("TerrainPickerBar", $TerrainPicker::Line != -1);
+	if ($TerrainPicker::Line != -1)
+		Control::setPosition("TerrainPickerBar", 16, 71 + TerrainPicker::RowInTab($TerrainPicker::Line) * 32);
 	for (%i = 0; %i < $TerrainPicker::Rows; %i++)
 		if ($TerrainPicker::RowTab[%i] == $TerrainPicker::CurTab && TerrainPicker::Shown(%i))
 			TerrainPicker::DrawRow(%i);
@@ -542,15 +549,26 @@ function TerrainPicker::DrawRow(%i) {
 	Control::setValue("TerrainPickerL" @ %i, %font @ TerrainPicker::LabelOf(%i));
 	%kind = $TerrainPicker::Kind[%i];
 	if (%kind == "toggle") {
-		%box = "[  ]  ";
+		%box = "<b0,1:BTN_Checkbox_DF.png>  ";
 		if (TerrainPicker::Value(%i) == 1)
-			%box = "[x]  ";
+			%box = "<b0,1:BTN_Checkbox_ON.png>  ";
 		Control::setValue("TerrainPickerBox" @ %i @ "T", %font @ %box @ TerrainPicker::Text(%i));
 	}
 	else if (%kind == "open")
 		Control::setValue("TerrainPickerBox" @ %i @ "T", %font @ TerrainPicker::Text(%i));
 	else {
 		Control::setValue("TerrainPickerV" @ %i, %font @ TerrainPicker::Text(%i));
+		if (%kind == "cycle") {
+			// the HUD's own scroll arrows, lit on the selected line
+			%left = "006";
+			%right = "009";
+			if (%i == $TerrainPicker::Line) {
+				%left = "007";
+				%right = "010";
+			}
+			Control::setValue("TerrainPickerPrev" @ %i @ "T", "<b0,0:HudScrollCtrl.pba." @ %left @ ".png>");
+			Control::setValue("TerrainPickerNext" @ %i @ "T", "<b0,0:HudScrollCtrl.pba." @ %right @ ".png>");
+		}
 		if (%kind == "slider" && $TerrainPicker::Window) {
 			// the slider's mark: white on the selected line, the frame's green on the others
 			%m = Control::getId("TerrainPickerM" @ %i);
@@ -595,16 +613,22 @@ function TerrainPicker::MakeWindow() {
 	for (%h = 0; %h < $Hud::Count; %h++)
 		if ($Hud::Huds[%h, name] == "TerrainPickerWin")
 			$Hud::Huds[%h, sleep] = "TerrainPicker::Close";
-	// tabs: a box with a click layer over it (the box first, so it does not take the click)
+	// Decoration goes first: a control made later lies over it and takes its clicks, wherever they overlap.
+	// tabs: boxes, the open tab's stock frame, then the click layers
 	for (%t = 0; %t < $TerrainPicker::Tabs; %t++) {
-		%x = 20 + %t * 106;
-		%box = newObject("TerrainPickerTabBox" @ %t, FearGui::FGControl, %x, 32, 100, 24);
+		%box = newObject("TerrainPickerTabBox" @ %t, FearGui::FGControl, 20 + %t * 106, 32, 100, 24);
 		HudKit::addChild("TerrainPickerWin", "TerrainPickerTabBox" @ %t);
-		%box.border = "True";
 		%box.borderColor = "0.172549 0.6 0.070588";
 		%box.fillColor = "0.06 0.24 0.03";
-		HudButton::onClick(Obj::named("TerrainPickerTab" @ %t, "HudButton", %p, %x, 32, 100, 24), "TerrainPicker::ClickTab", %t);
 	}
+	newObject("TerrainPickerTabOn", FearGui::FearGuiBox, 20, 32, 100, 24);
+	HudKit::addChild("TerrainPickerWin", "TerrainPickerTabOn");
+	for (%t = 0; %t < $TerrainPicker::Tabs; %t++)
+		HudButton::onClick(Obj::named("TerrainPickerTab" @ %t, "HudButton", %p, 20 + %t * 106, 32, 100, 24), "TerrainPicker::ClickTab", %t);
+	%bar = newObject("TerrainPickerBar", FearGui::FGControl, 16, 71, %w - 32, 26);
+	HudKit::addChild("TerrainPickerWin", "TerrainPickerBar");
+	%bar.opaque = "True";
+	%bar.fillColor = "0.06 0.24 0.03";
 	for (%i = 0; %i < $TerrainPicker::Rows; %i++) {
 		%y = 76 + TerrainPicker::RowInTab(%i) * 32;
 		Obj::named("TerrainPickerL" @ %i, "HudLabel", %p, 24, %y, 180, 18);
@@ -613,12 +637,9 @@ function TerrainPicker::MakeWindow() {
 			// Before the buttons: setting a label's text widens it to the window, and a label made later lies
 			// over the > button and takes its clicks.
 			Obj::named("TerrainPickerV" @ %i, "HudLabel", %p, 242, %y, %w - 296, 18);
-			%b = Obj::named("TerrainPickerPrev" @ %i, "HudButton", %p, 210, %y - 3, 24, 22);
-			HudButton::setLabel(%b, "<");
-			HudButton::onClick(%b, "TerrainPicker::Prev", %i);
-			%b = Obj::named("TerrainPickerNext" @ %i, "HudButton", %p, %w - 48, %y - 3, 24, 22);
-			HudButton::setLabel(%b, ">");
-			HudButton::onClick(%b, "TerrainPicker::Next", %i);
+			// arrow images are set by DrawRow
+			HudButton::onClick(Obj::named("TerrainPickerPrev" @ %i, "HudButton", %p, 210, %y - 3, 24, 22), "TerrainPicker::Prev", %i);
+			HudButton::onClick(Obj::named("TerrainPickerNext" @ %i, "HudButton", %p, %w - 48, %y - 3, 24, 22), "TerrainPicker::Next", %i);
 		}
 		else if (%kind == "toggle" || %kind == "open")
 			HudButton::onClick(Obj::named("TerrainPickerBox" @ %i, "HudButton", %p, 210, %y - 3, %w - 234, 22), "TerrainPicker::Next", %i);
@@ -628,6 +649,12 @@ function TerrainPicker::MakeWindow() {
 			HudKit::addChild("TerrainPickerWin", "TerrainPickerSB" @ %i);
 			%back.opaque = "True";
 			%back.fillColor = "0 0 0";
+			// Inactive sliders draw no knob, so a mark behind the slider shows the value: it sticks out above and
+			// below the track and shows through the track art's clear edges (behind it, not on it: a control made
+			// later takes the clicks on the part it covers).
+			%m = newObject("TerrainPickerM" @ %i, FearGui::FGControl, 236, %y - 3, 8, 23);
+			HudKit::addChild("TerrainPickerWin", "TerrainPickerM" @ %i);
+			%m.opaque = "True";
 			%s = newObject("TerrainPickerS" @ %i, FearGui::FGSlider, 210, %y, 300, 17);
 			HudKit::addChild("TerrainPickerWin", "TerrainPickerS" @ %i);
 			%s.minVal = "0";
@@ -636,13 +663,9 @@ function TerrainPicker::MakeWindow() {
 			%s.consoleCommand = "TerrainPicker::Slide(" @ %i @ ");";
 			// Inactive: the game lets the arrow keys move keyboard focus between the active controls on screen,
 			// like Tab, and a control with the focus takes every key, so no key map, the menu's included, sees one.
-			// An inactive slider still clicks and drags but draws no knob, so a mark under the track shows the value
-			// (under it, not on it: a control made later takes the clicks on the part it covers).
+			// An inactive slider still clicks and drags.
 			%s.active = "False";
 			FGSlider::setDiscretePositions("TerrainPickerS" @ %i, 0);
-			%m = newObject("TerrainPickerM" @ %i, FearGui::FGControl, 236, %y + 19, 8, 4);
-			HudKit::addChild("TerrainPickerWin", "TerrainPickerM" @ %i);
-			%m.opaque = "True";
 			Obj::named("TerrainPickerV" @ %i, "HudLabel", %p, 526, %y, %w - 546, 18);
 		}
 	}
@@ -713,7 +736,7 @@ function TerrainPicker::PlaceSlider(%i) {
 	Control::setValue("TerrainPickerS" @ %i, (%v - $TerrainPicker::Min[%i]) / ($TerrainPicker::Max[%i] - $TerrainPicker::Min[%i]));
 	TerrainPicker::PlaceMark(%i);
 }
-// The mark under slider %i at its value: where the stock knob's centre sits, 240 to 476 px along the 300 px slider.
+// The mark behind slider %i at its value: where the stock knob's centre sits, 240 to 476 px along the 300 px slider.
 function TerrainPicker::PlaceMark(%i) {
 	if (!$TerrainPicker::Window || $TerrainPicker::Kind[%i] != "slider")
 		return;
@@ -722,7 +745,7 @@ function TerrainPicker::PlaceMark(%i) {
 		%f = 0;
 	if (%f > 1)
 		%f = 1;
-	Control::setPosition("TerrainPickerM" @ %i, floor(236 + %f * 236), 76 + TerrainPicker::RowInTab(%i) * 32 + 19);
+	Control::setPosition("TerrainPickerM" @ %i, floor(236 + %f * 236), 76 + TerrainPicker::RowInTab(%i) * 32 - 3);
 }
 
 function TerrainPicker::PlaceSliders() {
