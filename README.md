@@ -16,7 +16,7 @@ Copy `config\Modules\TerrainPicker.acs.cs` into your Tribes `config\Modules\` fo
 - Up and down choose a line; left and right change it while you watch the terrain behind it.
 - Under the binds in Options you can set your own keys for **Terrain menu**, **Terrain remaster on/off** and **Next terrain preset**.
 
-With the zip's `config\libs\` folder copied to your Tribes `config\libs\`, the menu is a window with tabs that also works with the mouse: click a tab, the `<` `>` arrows or a `[x]` box, or drag a slider. That folder holds the parts of [t1-script-libs](https://github.com/tr1bes/t1-script-libs) the window uses (MIT licence, in the folder); a full t1-script-libs install works too. Without it, the menu is a plain list worked by the arrow keys.
+With the zip's `config\libs\` folder copied to your Tribes `config\libs\`, the menu is a window with tabs that also works with the mouse: click a tab, the `<` `>` arrows or a `[x]` box, or drag a slider. The line under the settings explains the selected one. To set an exact value, type it in the units the line shows (75 for 75 percent) and press Enter; while the menu is open the number keys go to it. That folder holds the parts of [t1-script-libs](https://github.com/tr1bes/t1-script-libs) the window uses (MIT licence, in the folder); a full t1-script-libs install works too. Without it, the menu is a plain list worked by the arrow keys.
 
 | Tab | Settings |
 |---|---|
