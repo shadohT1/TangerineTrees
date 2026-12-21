@@ -103,6 +103,7 @@ static const void* const MOVEABLE_VTABLE = (const void*)0x0065c5bc;
 #endif
 static void* const SET_HAZE_COLOR = (void*)0x004207c0;            // GFXSurface::setHazeColor(const float rgb[3])
 static void** const TERRAIN_RENDER_STATE_PTR = (void**)0x00753d1c; // TerrainRenderState*
+static const float* const TERRAIN_LIGHTS = (const float*)0x00753d60; // the terrain render's point lights, 9 floats each
 static const float* const DEFAULT_MAT_PROPS = (const float*)0x00756b08; // [fType*2]=friction, [fType*2+1]=elasticity
 
 typedef void(__cdecl* PrintFn)(void* console, int level, const char* format, ...);
@@ -1463,6 +1464,11 @@ static const char* TERRAIN_FRAG_SRC =
 "uniform int uMist;\n"                 // 1 = haze bank behind the terrain (drawMist)
 "uniform vec2 uMistFade;\n"            // heights above the camera, at uVisDist, where the bank starts and finishes thinning
 "uniform sampler2D uSceneTex;\n"       // what is behind the terrain: sky + haze bank (unit 7), or just the sky (unit 6)
+"uniform int uDynCount;\n"             // the engine's dynamic lights on terrain this frame (flags, shots, explosions)
+"uniform vec4 uDynPos[31];\n"          // terrain-local position, radius squared
+"uniform vec4 uDynCol[31];\n"
+"uniform float uDynBloom;\n"           // bloom strength of what those lights add (bloom.csv row \"lights\"), 0 = no mark
+
 "in vec3 vLocalPos;\n"
 "in float vHaze;\n"
 "in float vTier;\n"
@@ -1619,6 +1625,7 @@ static const char* TERRAIN_FRAG_SRC =
 "        if (uHasTileArray == 0 || uTileSliceCount <= 0) discard;\n"
 "        // The haze bank (uMist) is drawn in the fog colour alone: skip the surface it never shows.\n"
 "        vec3 col = vec3(0.0);\n"
+"        vec3 dynAdd = vec3(0.0);\n"   // what the moving lights add, for the bloom mark at the end
 "        if (uMist == 0) {\n"
 "        bool wantNrm = (uNormalStrength > 0.001 || uLightingStrength > 0.001) && (uHasNormalArray != 0);\n"
 "        vec3 albedo;\n"
@@ -1713,6 +1720,12 @@ static const char* TERRAIN_FRAG_SRC =
 "        }\n"
 "        // Exact Tribes 1.40 lightmap UV (0x005755b0: (grid + 0.5) / 256.0) + display-space base.\n"
 "        vec3 light = texture(uLightMap, (grid + 0.5) / 256.0).rgb;\n"
+"        // Dynamic lights as the engine adds them to its lightmap copy (0x005742c0): colour * (1 - d^2/r^2), clamped.\n"
+"        for (int i = 0; i < uDynCount; ++i) {\n"
+"            vec3 d = vLocalPos - uDynPos[i].xyz;\n"
+"            dynAdd += uDynCol[i].rgb * max(1.0 - dot(d, d) / uDynPos[i].w, 0.0);\n"
+"        }\n"
+"        light = min(light + dynAdd, vec3(1.0));\n"
 "        if (abs(uSaturation - 1.0) > 0.001) {\n"
 "            float aLum = dot(albedo, vec3(0.299, 0.587, 0.114));\n"
 "            albedo = clamp(mix(vec3(aLum), albedo, clamp(uSaturation, 0.0, 2.0)), 0.0, 1.0);\n"
@@ -1982,6 +1995,9 @@ static const char* TERRAIN_FRAG_SRC =
 "            mistA -= smoothstep(uMistFade.x, uMistFade.y, -vViewDirLocal.z * uVisDist / max(length(vViewDirLocal.xy), 1e-3));\n"
 "            col += (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;\n" // dither: no bands
 "        }\n"
+"        // Bloom mark (alpha below 0.7, as buildings mark glow): as strong as the light the moving lights add, fading in haze.\n"
+"        float mark = uMist == 0 ? clamp(dot(dynAdd, vec3(0.299, 0.587, 0.114)) * uDynBloom * clamp(vHaze, 0.0, 1.0), 0.0, 1.0) : 0.0;\n"
+"        if (mark > 0.0) mistA = 0.7 * (1.0 - mark);\n"
 "        fragColor = vec4(clamp(col, 0.0, 1.0), mistA);\n"
 "        return;\n"
 "    }\n"
@@ -2568,6 +2584,7 @@ static GLint gLocEdgeStrength = -1;
 static GLint gLocPolyGridStrength = -1;
 static GLint gLocPicmip = -1;
 static GLint gLocSaturation = -1;
+static GLint gLocDynCount = -1, gLocDynPos = -1, gLocDynCol = -1, gLocDynBloom = -1;
 static GLint gLocShadowLift = -1;
 static GLint gLocMist = -1;
 static GLint gLocMapNormals = -1;
@@ -2980,6 +2997,10 @@ static bool ensureGLReady() {
 	gLocPolyGridStrength = glfn.glGetUniformLocation(gTerrainProg, "uPolyGridStrength");
 	gLocPicmip = glfn.glGetUniformLocation(gTerrainProg, "uPicmip");
 	gLocSaturation = glfn.glGetUniformLocation(gTerrainProg, "uSaturation");
+	gLocDynCount = glfn.glGetUniformLocation(gTerrainProg, "uDynCount");
+	gLocDynPos = glfn.glGetUniformLocation(gTerrainProg, "uDynPos");
+	gLocDynCol = glfn.glGetUniformLocation(gTerrainProg, "uDynCol");
+	gLocDynBloom = glfn.glGetUniformLocation(gTerrainProg, "uDynBloom");
 	gLocShadowLift = glfn.glGetUniformLocation(gTerrainProg, "uShadowLift");
 	gLocMist = glfn.glGetUniformLocation(gTerrainProg, "uMist");
 	gLocMapNormals = glfn.glGetUniformLocation(gTerrainProg, "uMapNormals");
@@ -4987,6 +5008,8 @@ struct TerrainDrop {
 	TerrainDrop& operator=(const TerrainDrop&) = delete;
 };
 
+static float fxBloomStrength(const char* name, size_t n); // bloom per effect, below
+static void noteSeenEffect(const char* name, size_t n);
 static void renderTerrainPass(void* renderImage, char* surface) {
 	if (!ensureGLReady()) return;
 
@@ -5325,6 +5348,23 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	if (gLocPicmip >= 0) glfn.glUniform1f(gLocPicmip, gPicmip);
 	if (gLocSaturation >= 0) glfn.glUniform1f(gLocSaturation, gSaturation);
 	if (gLocShadowLift >= 0) glfn.glUniform1f(gLocShadowLift, gShadowLift);
+	{ // the point lights the engine's terrain render just gathered (0x00576d80): count at +0x592c, at most 31
+		int n = *(const int*)(trs + 0x592c);
+		n = glfn.glUniform4fv && n > 0 ? (std::min)(n, 31) : 0;
+		float pos[31 * 4], col[31 * 4];
+		for (int i = 0; i < n; ++i) {
+			const float* l = TERRAIN_LIGHTS + i * 9; // x, y, z, radius, radius^2, r, g, b, camera distance^2
+			pos[i * 4] = l[0]; pos[i * 4 + 1] = l[1]; pos[i * 4 + 2] = l[2]; pos[i * 4 + 3] = (std::max)(l[4], 1e-6f);
+			col[i * 4] = l[5]; col[i * 4 + 1] = l[6]; col[i * 4 + 2] = l[7]; col[i * 4 + 3] = 0.0f;
+		}
+		if (gLocDynCount >= 0) glfn.glUniform1i(gLocDynCount, n);
+		if (n > 0 && gLocDynPos >= 0) glfn.glUniform4fv(gLocDynPos, n, pos);
+		if (n > 0 && gLocDynCol >= 0) glfn.glUniform4fv(gLocDynCol, n, col);
+		// Their light on the ground blooms like an effect: bloom.csv row "lights", listed once one is seen.
+		const float k = n > 0 && gMode == 5 && gBloom > 0.0f ? fxBloomStrength("lights", 6) : 0.0f;
+		if (k > 0.0f) noteSeenEffect("lights", 6);
+		if (gLocDynBloom >= 0) glfn.glUniform1f(gLocDynBloom, k);
+	}
 
 	// Far terrain dissolves into what is behind it: the haze bank snapshot when there is one, else the sky.
 	GLint prevTex7 = 0, prevSampler7 = 0;
@@ -5806,6 +5846,7 @@ static const BloomPart BLOOM_PARTS[] = {
 	{ "lflame", "", "Jets: light armour" }, { "mflame", "", "Jets: medium armour" }, { "hflame", "", "Jets: heavy armour" },
 	{ "trail", "", "Swoosh trails" }, { "plasmatrail", "", "Plasma trail" }, { "plastrail", "", "Plasma trail 2" },
 	{ "pulse", "", "Pulse" }, { "zap", "", "Electric zap" }, { "zap_5", "", "Electric zap 5" },
+	{ "lights", "", "Moving lights on the ground" }, // flags, shots, explosions: the light they add to the terrain
 };
 struct BloomGroup { const char* key; const char* label; };
 static const BloomGroup BLOOM_GROUPS[] = {
