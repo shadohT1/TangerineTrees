@@ -3186,6 +3186,7 @@ static void resetGLHandlesForNewContext() {
 	gTerrainProg = 0;
 	gStructProg = 0;
 	gShapeProg = 0;
+	gShapeMatUploaded = 0;
 	gSoftFxProg = 0;
 	gFxDepthW = gFxDepthH = 0;
 	gFxDepthValid = false;
@@ -3214,6 +3215,15 @@ static void resetGLHandlesForNewContext() {
 	gBloomW = gBloomH = 0;
 	gShaftsProg = gShaftsFbo = 0;
 	gShaftsFailed = false;
+	gShaftsLastRan = false;
+	gShaftsLastSkip = "context reset";
+	gAoProg = gAoFbo = 0;
+	gAoFailed = false;
+	gAoW = gAoH = 0;
+	gAoProjValid = false;
+	gGradeProg = 0;
+	gGradeFailed = false;
+	gLutDirty = (gLutN > 0 && !gLutRgba.empty());
 	gSkyDepthW = gSkyDepthH = 0;
 	gFxaaTexW = gFxaaTexH = 0;
 	gMistDist = 0.0f;
@@ -3278,6 +3288,16 @@ static void releaseGLResources() {
 		if (gBloomFbo) glfn.glDeleteFramebuffers(1, &gBloomFbo);
 		if (gShaftsProg) glfn.glDeleteProgram(gShaftsProg);
 		if (gShaftsFbo) glfn.glDeleteFramebuffers(1, &gShaftsFbo);
+		if (gAoProg) glfn.glDeleteProgram(gAoProg);
+		if (gAoFbo) glfn.glDeleteFramebuffers(1, &gAoFbo);
+		if (gAoW) {
+			const GLuint ids[3] = { TEX_ID_AO_DEPTH, TEX_ID_AO_A, TEX_ID_AO_B };
+			glDeleteTextures(3, ids);
+		} else if (gSkyDepthW) {
+			glDeleteTextures(1, &TEX_ID_AO_DEPTH);
+		}
+		if (gGradeProg) glfn.glDeleteProgram(gGradeProg);
+		if (gLutN > 0 && !gLutDirty) glDeleteTextures(1, &TEX_ID_LUT);
 		if (gBloomW) {
 			const GLuint ids[2] = { TEX_ID_BLOOM_A, TEX_ID_BLOOM_B };
 			glDeleteTextures(2, ids);
@@ -3343,17 +3363,19 @@ struct ScopedGlUploadState {
 	}
 };
 
+static bool isContextObjectsLost() {
+	return (glfn.glIsProgram && !glfn.glIsProgram(gTerrainProg)) ||
+		(glfn.glIsVertexArray && !glfn.glIsVertexArray(gVao));
+}
+
 static bool ensureGLReady() {
 	HGLRC cur = wglGetCurrentContext();
 	if (!cur) return false;
 
 	// Detect both HGLRC changes AND reused HGLRC handles after Alt-Tab destruction (M10).
 	bool ctxRecreated = (cur != gLastContext);
-	if (!ctxRecreated && gGlReady) {
-		if ((glfn.glIsProgram && !glfn.glIsProgram(gTerrainProg)) ||
-			(glfn.glIsVertexArray && !glfn.glIsVertexArray(gVao))) {
-			ctxRecreated = true;
-		}
+	if (!ctxRecreated && gGlReady && isContextObjectsLost()) {
+		ctxRecreated = true;
 	}
 	if (ctxRecreated) {
 		resetGLHandlesForNewContext();
@@ -3498,10 +3520,6 @@ static bool ensureGLReady() {
 				print("TangerineTrees: shape program link error: %s", log);
 				glfn.glDeleteProgram(gShapeProg);
 				gShapeProg = 0;
-	gSoftFxProg = 0;
-	gFxDepthW = gFxDepthH = 0;
-	gFxDepthValid = false;
-	gFxDepthFailed = false;
 			}
 		}
 		if (vs) glfn.glDeleteShader(vs);
@@ -8085,6 +8103,9 @@ typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, in
 
 static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
 	gFxDepthValid = false;
+	if (gGlReady && wglGetCurrentContext() == gLastContext && isContextObjectsLost()) {
+		resetGLHandlesForNewContext(); // Alt-Tab wiped objects even if deep indoors (no terrain draw yet)
+	}
 	if ((gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f || gBloom > 0.0f || gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive()) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
 		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
 		// The top control (the canvas content) spans the window, so its extent is the window's size.

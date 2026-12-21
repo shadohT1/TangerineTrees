@@ -3459,6 +3459,105 @@ static void testOpenGL() {
 		glDeleteTextures(1, &dummy5); glDeleteTextures(1, &dummy7);
 	}
 
+	// Alt-Tab regression: AO, grade, and LUT handles must reset on context recreation (reused HGLRC),
+	// otherwise applyFxaa draws dead gAoProg/gAoFbo/gGradeProg and unallocated TEX_ID_LUT -> black screen.
+	{
+		check(ensureGLReady(), "Alt-Tab test GL ready");
+		const int W = 64, H = 64;
+		GLuint fbo = 0, colTex = 0, depTex = 0;
+		glfn.glGenFramebuffers(1, &fbo);
+		glGenTextures(1, &colTex); glGenTextures(1, &depTex);
+		glBindTexture(GL_TEXTURE_2D, colTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, depTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, W, H, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		GLint prevFbo = 0;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colTex, 0);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00 /* GL_DEPTH_ATTACHMENT */, GL_TEXTURE_2D, depTex, 0);
+
+		const float oldAo = gAo, oldShadow = gSunShadow, oldTone = gToneCurve, oldGradeStr = gGradeStrength;
+		const int oldGrade = gGrade, oldLutN = gLutN;
+		const bool oldLutDirty = gLutDirty, oldFxaa = gFxaa;
+		const float oldSharp = gSharpen, oldBloom = gBloom, oldShafts = gSunShafts;
+		const std::vector<uint8_t> oldLutRgba = gLutRgba;
+		const std::vector<std::string> oldLutNames = gLutNames;
+		gAo = 0.6f; gSunShadow = 0.4f; gToneCurve = 0.2f; gGrade = 1; gGradeStrength = 0.25f;
+		gLutNames = { "id" };
+		gLutN = 2;
+		gLutRgba.assign((size_t)4 * 2 * 4, 0);
+		for (int g = 0; g < 2; ++g)
+			for (int b = 0; b < 2; ++b)
+				for (int r = 0; r < 2; ++r) {
+					size_t idx = ((size_t)g * 4 + (b * 2 + r)) * 4;
+					gLutRgba[idx + 0] = (uint8_t)(r * 255);
+					gLutRgba[idx + 1] = (uint8_t)(g * 255);
+					gLutRgba[idx + 2] = (uint8_t)(b * 255);
+					gLutRgba[idx + 3] = 255;
+				}
+		gLutDirty = true;
+		gFxaa = true; gSharpen = 0.3f; gBloom = 1.0f; gSunShafts = 0.25f;
+
+		float proj[16] = {};
+		proj[0] = 1.0f; proj[5] = 1.0f; proj[10] = -1.004f; proj[11] = -1.0f; proj[14] = -2.004f;
+		const GLint vp[4] = { 0, 0, W, H };
+		auto drawPost = [&](unsigned char pxOut[3]) {
+			glViewport(0, 0, W, H);
+			glClearColor(0.5f, 0.5f, 0.5f, 1.0f);
+			glClearDepth(1.0);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			memcpy(gAoProj, proj, sizeof(proj));
+			memcpy(gAoVp, vp, sizeof(vp));
+			gAoProjValid = true;
+			applyFxaa(0, 0, W, H);
+			unsigned char rgba[4] = {};
+			glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+			pxOut[0] = rgba[0]; pxOut[1] = rgba[1]; pxOut[2] = rgba[2];
+		};
+
+		unsigned char before[3] = {}, after[3] = {};
+		drawPost(before);
+
+		// Simulate Alt-Tab context wipe while HGLRC handle stays identical.
+		if (gTerrainProg) glfn.glDeleteProgram(gTerrainProg);
+		if (gAoProg) glfn.glDeleteProgram(gAoProg);
+		if (gAoFbo) glfn.glDeleteFramebuffers(1, &gAoFbo);
+		if (gGradeProg) glfn.glDeleteProgram(gGradeProg);
+		if (gFxaaProg) glfn.glDeleteProgram(gFxaaProg);
+		if (gSharpProg) glfn.glDeleteProgram(gSharpProg);
+		if (gBloomProg) glfn.glDeleteProgram(gBloomProg);
+		if (gBloomFbo) glfn.glDeleteFramebuffers(1, &gBloomFbo);
+		if (gShaftsProg) glfn.glDeleteProgram(gShaftsProg);
+		if (gShaftsFbo) glfn.glDeleteFramebuffers(1, &gShaftsFbo);
+		const GLuint oldTexs[7] = { TEX_ID_AO_DEPTH, TEX_ID_AO_A, TEX_ID_AO_B, TEX_ID_BLOOM_A, TEX_ID_BLOOM_B, TEX_ID_FXAA, TEX_ID_LUT };
+		glDeleteTextures(7, oldTexs);
+
+		check(ensureGLReady() && gAoProg == 0 && gAoFbo == 0 && gAoW == 0 && gAoH == 0 &&
+			gGradeProg == 0 && gLutDirty && !gAoProjValid,
+			"Alt-Tab rebuilds context and clears stale AO, grade, and LUT handles");
+		drawPost(after);
+		const bool aoOk = gAoProg != 0 && glfn.glIsProgram(gAoProg);
+		const bool gradeOk = gGradeProg != 0 && glfn.glIsProgram(gGradeProg);
+		printf("  alt-tab post: before=(%u,%u,%u) after=(%u,%u,%u) aoOk=%d gradeOk=%d lutDirty=%d\n",
+			before[0], before[1], before[2], after[0], after[1], after[2], (int)aoOk, (int)gradeOk, (int)gLutDirty);
+		check(aoOk && gradeOk && !gLutDirty &&
+			abs((int)after[0] - (int)before[0]) <= 2 && after[0] > 80 && glGetError() == GL_NO_ERROR,
+			"Alt-Tab context recreation rebuilds AO, grade, and LUT instead of rendering black");
+
+		gAo = oldAo; gSunShadow = oldShadow; gToneCurve = oldTone; gGrade = oldGrade; gGradeStrength = oldGradeStr;
+		gLutN = oldLutN; gLutRgba = oldLutRgba; gLutNames = oldLutNames; gLutDirty = oldLutDirty;
+		gFxaa = oldFxaa; gSharpen = oldSharp; gBloom = oldBloom; gSunShafts = oldShafts;
+		gAoProjValid = false;
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+		glfn.glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &colTex); glDeleteTextures(1, &depTex);
+	}
+
 	releaseGLResources();
 	wglMakeCurrent(NULL, NULL);
 	wglDeleteContext(hglrc);
