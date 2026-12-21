@@ -2604,6 +2604,9 @@ static float gSharpen = 0.3f;          // contrast-adaptive sharpening after FXA
 static GLuint gSharpProg = 0;
 static bool gSharpFailed = false;
 static GLint gLocSharpTex = -1, gLocSharpRcp = -1, gLocSharpOrigin = -1, gLocSharpAmount = -1;
+struct SkyTestLocs { GLint depth = -1, proj = -1, projOff = -1, vp = -1, dist = -1; }; // TT_SKY_TEST's uniforms
+static SkyTestLocs gFxaaSky, gSharpSky;
+static GLsizei gSkyDepthW = 0, gSkyDepthH = 0; // TEX_ID_AO_DEPTH size allocated for the sky test
 static float gBloom = 1.0f;            // bloom from remastered buildings' glow cores, 0..4 (0 = off)
 static int gBloomDebug = 0;            // TangerineTrees::SetBloomDebug: 1 the glow marks alone, 2 the bloom alone
 static GLuint gBloomProg = 0, gBloomFbo = 0;
@@ -4151,15 +4154,35 @@ static const char* kFxaaVS =
 "#version 330 compatibility\n"
 "void main() { gl_Position = gl_Vertex; }\n";
 
+// FXAA and sharpening leave the sky alone (discard keeps the frame's pixel): it has no geometry edges, and a sky
+// plugin's drifting cloud edges flickered under them. Sky is the cleared depth, or anything past uSkyDist: the engine's
+// sky writes depth as a sphere about 0.93 x visibleDistance away (drawMist). Needs uOrigin declared first.
+#define TT_SKY_TEST \
+"uniform sampler2D uDepth;\n" \
+"uniform vec4 uSkyProj;\n"    /* the 3D view's projection [0], [5], [10], [14] */ \
+"uniform vec2 uSkyProjOff;\n" /* projection [8], [9] */ \
+"uniform vec4 uSkyVp;\n"      /* the 3D viewport, window pixels */ \
+"uniform float uSkyDist;\n"   /* metres; 0 = no sky test */ \
+"bool isSky() {\n" \
+"    if (uSkyDist <= 0.0) return false;\n" \
+"    float d = texelFetch(uDepth, ivec2(gl_FragCoord.xy - uOrigin), 0).r;\n" \
+"    if (d >= 1.0) return true;\n" \
+"    vec2 ndc = (gl_FragCoord.xy - uSkyVp.xy) / uSkyVp.zw * 2.0 - 1.0;\n" \
+"    float z = uSkyProj.w / (d * 2.0 - 1.0 + uSkyProj.z);\n" \
+"    return z * length(vec3((ndc + uSkyProjOff) / uSkyProj.xy, 1.0)) >= uSkyDist;\n" \
+"}\n"
+
 static const char* kFxaaFS =
 "#version 330 compatibility\n"
 "uniform sampler2D uTex;\n"
 "uniform vec2 uRcp;\n"    // 1 / copied size
 "uniform vec2 uOrigin;\n" // window position of the copy's first pixel
 "out vec4 fragColor;\n"
+TT_SKY_TEST
 "float luma(vec2 uv) { return dot(texture(uTex, uv).rgb, vec3(0.299, 0.587, 0.114)); }\n"
 "float lumaAt(vec2 uv, int x, int y) { return luma(uv + vec2(x, y) * uRcp); }\n"
 "void main() {\n"
+"    if (isSky()) discard;\n"
 "    vec2 uv = (gl_FragCoord.xy - uOrigin) * uRcp;\n"
 "    vec3 rgbM = texture(uTex, uv).rgb;\n"
 "    float lM = dot(rgbM, vec3(0.299, 0.587, 0.114));\n"
@@ -4213,8 +4236,10 @@ static const char* kSharpFS =
 "uniform vec2 uOrigin;\n"
 "uniform float uSharp;\n" // 0..1
 "out vec4 fragColor;\n"
+TT_SKY_TEST
 "vec3 at(vec2 uv, int x, int y) { return texture(uTex, uv + vec2(x, y) * uRcp).rgb; }\n"
 "void main() {\n"
+"    if (isSky()) discard;\n"
 "    vec2 uv = (gl_FragCoord.xy - uOrigin) * uRcp;\n"
 "    vec3 a = at(uv, -1, 1), b = at(uv, 0, 1), c = at(uv, 1, 1);\n"
 "    vec3 d = at(uv, -1, 0), e = at(uv, 0, 0), f = at(uv, 1, 0);\n"
@@ -4226,6 +4251,30 @@ static const char* kSharpFS =
 "    vec3 w = amp * (-1.0 / mix(8.0, 5.0, uSharp));\n"
 "    fragColor = vec4(clamp((e + w * (b + d + f + h)) / (1.0 + 4.0 * w), 0.0, 1.0), 1.0);\n"
 "}\n";
+
+static SkyTestLocs skyTestLocs(GLuint prog) {
+	SkyTestLocs l;
+	l.depth = glfn.glGetUniformLocation(prog, "uDepth");
+	l.proj = glfn.glGetUniformLocation(prog, "uSkyProj");
+	l.projOff = glfn.glGetUniformLocation(prog, "uSkyProjOff");
+	l.vp = glfn.glGetUniformLocation(prog, "uSkyVp");
+	l.dist = glfn.glGetUniformLocation(prog, "uSkyDist");
+	return l;
+}
+
+// skyDist 0 turns the test off; otherwise the depth copy is on unit 5 and gAoProj, gAoVp hold this frame's 3D view.
+static void setSkyTest(const SkyTestLocs& l, float skyDist) {
+	const float* m = gAoProj;
+	const float proj[4] = { m[0], m[5], m[10], m[14] };
+	const float vp[4] = { (float)gAoVp[0], (float)gAoVp[1], (float)gAoVp[2], (float)gAoVp[3] };
+	glfn.glUniform1i(l.depth, 5);
+	if (skyDist > 0.0f) { // the caller checked glUniform4fv
+		glfn.glUniform4fv(l.proj, 1, proj);
+		glfn.glUniform4fv(l.vp, 1, vp);
+	}
+	glfn.glUniform2f(l.projOff, m[8], m[9]);
+	glfn.glUniform1f(l.dist, skyDist);
+}
 
 static bool ensureSharpen() {
 	if (gSharpProg) return true;
@@ -4240,6 +4289,7 @@ static bool ensureSharpen() {
 	gLocSharpRcp = glfn.glGetUniformLocation(gSharpProg, "uRcp");
 	gLocSharpOrigin = glfn.glGetUniformLocation(gSharpProg, "uOrigin");
 	gLocSharpAmount = glfn.glGetUniformLocation(gSharpProg, "uSharp");
+	gSharpSky = skyTestLocs(gSharpProg);
 	return true;
 }
 
@@ -4319,6 +4369,7 @@ static bool ensureFxaa() {
 	gLocFxaaTex = glfn.glGetUniformLocation(gFxaaProg, "uTex");
 	gLocFxaaRcp = glfn.glGetUniformLocation(gFxaaProg, "uRcp");
 	gLocFxaaOrigin = glfn.glGetUniformLocation(gFxaaProg, "uOrigin");
+	gFxaaSky = skyTestLocs(gFxaaProg);
 	return true;
 }
 
@@ -4517,9 +4568,14 @@ static bool gradeActive() { return gToneCurve > 0.0f || (gGrade > 0 && gLutN > 0
 // ambient occlusion (gAo > 0) first, then FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then bloom
 // (gBloom > 0) added over it, then the colour grade (tone curve, look-up table). Restores every state it touches.
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
-	const bool ao = (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) && gAoProjValid && ensureAo();
+	const bool view = gAoProjValid;
+	const bool ao = (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) && view && ensureAo();
 	gAoProjValid = false; // the next frame's terrain pass sets it again
 	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
+	// FXAA and sharpening skip sky pixels (TT_SKY_TEST): past 0.85 x visibleDistance, inside the engine's sky sphere,
+	// lies only terrain already lost in the haze; with no distance known, only the cleared depth counts as sky.
+	const float skyDist = (fxaa || sharpen) && view && glfn.glUniform4fv
+		? (gLastTrsVisDist > 1.0f ? 0.85f * gLastTrsVisDist : 1e30f) : 0.0f;
 	const bool bloom = gBloom > 0.0f && ensureBloom();
 	const bool grade = gradeActive() && ensureGrade();
 	if (w < 16 || h < 16 || !(ao || fxaa || sharpen || bloom || grade)) return;
@@ -4618,8 +4674,8 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 				if (id == TEX_ID_AO_DEPTH) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
 			}
-			gAoW = w;
-			gAoH = h;
+			gAoW = gSkyDepthW = w; // TEX_ID_AO_DEPTH is shared with the sky test
+			gAoH = gSkyDepthH = h;
 			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gAoFbo);
 			glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX_ID_AO_A, 0);
 			ok = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
@@ -4695,6 +4751,34 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			glDisable(GL_BLEND);
 		}
 	}
+	GLint prevSampler5 = 0;
+	if (skyDist > 0.0f) { // the view's depth on unit 5 for the sky test
+		glfn.glActiveTexture(GL_TEXTURE5);
+		if (glfn.hasSamplers) {
+			glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler5);
+			if (prevSampler5) glfn.glBindSampler(5, 0);
+		}
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_DEPTH);
+		if (gSkyDepthW != w || gSkyDepthH != h) {
+			{
+				ScopedGlUploadState glGuard;
+				glfn.glActiveTexture(GL_TEXTURE5);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+			}
+			glfn.glActiveTexture(GL_TEXTURE5);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+			gSkyDepthW = w;
+			gSkyDepthH = h;
+		}
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		glfn.glActiveTexture(GL_TEXTURE7);
+	}
 	if (fxaa) {
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
 		copied = true;
@@ -4702,6 +4786,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		glfn.glUniform1i(gLocFxaaTex, 7);
 		glfn.glUniform2f(gLocFxaaRcp, 1.0f / (float)w, 1.0f / (float)h);
 		glfn.glUniform2f(gLocFxaaOrigin, (float)x, (float)y);
+		setSkyTest(gFxaaSky, skyDist);
 		fullScreen();
 	}
 	if (sharpen) {
@@ -4712,8 +4797,10 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		glfn.glUniform2f(gLocSharpRcp, 1.0f / (float)w, 1.0f / (float)h);
 		glfn.glUniform2f(gLocSharpOrigin, (float)x, (float)y);
 		glfn.glUniform1f(gLocSharpAmount, (std::min)(gSharpen, 1.0f));
+		setSkyTest(gSharpSky, skyDist);
 		fullScreen();
 	}
+	if (prevSampler5) glfn.glBindSampler(5, (GLuint)prevSampler5);
 	if (bloom) {
 		if (!copied) glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
 		const GLint bw = w / 4, bh = h / 4;
@@ -6845,7 +6932,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	gHasSkyTex = gSkyBlitValid;
 	gHasFrameStockHaze = false;
 	if (gBackdrop != BackdropDone) gSceneValid = false;
-	if (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) captureAoView();
+	if (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gFxaa || gSharpen > 0.0f) captureAoView(); // FXAA, sharpening: sky test
 	if (rc && self) {
 		char* camPre = *((char**)rc + 1);
 		char* surfPre = *(char**)rc;
