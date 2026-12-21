@@ -3219,6 +3219,246 @@ static void testOpenGL() {
 		gFxDepthValid = false;
 	}
 
+	// Sun shafts: default 0.25, off/sunless/behind/offscreen skip cleanly with zero delta,
+	// sky vs occluder masking (0.85*visDist cutoff), warm sunset vs day vs dim overcast tint,
+	// close-surface fade, bloom-mark alpha preservation, and full GL state restore.
+	{
+		const char* getArgs[2] = { "Get", "sunshafts" };
+		check(fabsf(gSunShafts - 0.25f) < 1e-4f && strcmp(cmdGet(NULL, 0, 2, getArgs), "0.25") == 0,
+			"Sun shafts default to 0.25 and Get(sunshafts) reports 0.25");
+		{
+			std::map<std::string, std::string> kv;
+			kv["SunShafts"] = "0.60";
+			applyPrefEntries(kv);
+			check(fabsf(gSunShafts - 0.60f) < 1e-4f, "SunShafts ini key loads and clamps cleanly");
+			resetToDefaults();
+			check(fabsf(gSunShafts - 0.25f) < 1e-4f, "resetToDefaults restores SunShafts to 0.25");
+		}
+		const int W = 128, H = 128;
+		GLuint fbo = 0, colTex = 0, depTex = 0, dummy5 = 0, dummy7 = 0;
+		glfn.glGenFramebuffers(1, &fbo);
+		glGenTextures(1, &colTex); glGenTextures(1, &depTex);
+		glGenTextures(1, &dummy5); glGenTextures(1, &dummy7);
+		glBindTexture(GL_TEXTURE_2D, colTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, depTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, W, H, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		GLint prevFbo = 0;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		const GLenum kDepthAttachment = 0x8D00;
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colTex, 0);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, kDepthAttachment, GL_TEXTURE_2D, depTex, 0);
+
+		const bool oldFxaa = gFxaa, oldCustomSun = gCustomSunDirSet, oldHasHaze = gHasFrameStockHaze, oldHasSkyAvg = gHasSkyAvg;
+		const float oldSharp = gSharpen, oldBloom = gBloom, oldAo = gAo, oldShadow = gSunShadow, oldTone = gToneCurve;
+		const int oldGrade = gGrade;
+		const float oldVis = gLastTrsVisDist;
+		const char* oldPlanetShadows = gPlanetShadows;
+		const float* oldPlanetShadowDir = gPlanetShadowDir;
+		const float oldHaze[3] = { gFrameStockHaze[0], gFrameStockHaze[1], gFrameStockHaze[2] };
+		const float oldSkyAvg[3] = { gSkyHorizAvg[0], gSkyHorizAvg[1], gSkyHorizAvg[2] };
+		gFxaa = false; gSharpen = 0.0f; gBloom = 0.0f; gAo = 0.0f; gSunShadow = 0.0f; gToneCurve = 0.0f; gGrade = 0;
+		gCustomSunDirSet = false;
+		gLastTrsVisDist = 300.0f;
+		// Projection: 90 deg vertical/horizontal FOV, near=1, far=500 -> perspective matrix.
+		float testProj[16] = {};
+		const float zn = 1.0f, zf = 500.0f;
+		testProj[0] = 1.0f; testProj[5] = 1.0f;
+		testProj[10] = -(zf + zn) / (zf - zn); testProj[11] = -1.0f;
+		testProj[14] = -2.0f * zf * zn / (zf - zn);
+		const GLint testVp[4] = { 0, 0, W, H };
+		// Camera looking along world +Y (eye -Z = world +Y, eye +X = world +X, eye +Y = world +Z).
+		gViewRot[0] = 1.0f; gViewRot[1] = 0.0f; gViewRot[2] = 0.0f;
+		gViewRot[3] = 0.0f; gViewRot[4] = 0.0f; gViewRot[5] = -1.0f;
+		gViewRot[6] = 0.0f; gViewRot[7] = 1.0f; gViewRot[8] = 0.0f;
+		QueryPerformanceCounter(&gViewTick);
+
+		const char shadowsOn = 1, shadowsOff = 0;
+		// Planet::shadowDirection points AWAY from the sun; so sun at world +Y is (0, -1, 0).
+		float dirAhead[3] = { 0.0f, -1.0f, 0.0f };
+		float dirBehind[3] = { 0.0f, 1.0f, 0.0f };
+		float dirOffscreen[3] = { -0.94f, -0.34f, 0.0f }; // ndcX ~= 2.76 >= 2.3
+		auto setSky = [&](float sr, float sg, float sb, float hr, float hg, float hb) {
+			SkyLightingInfo li = {};
+			li.size = sizeof(li); li.active = 1; li.weight = 1.0f; li.hasMapLight = 1;
+			li.sunDir[1] = 1.0f;
+			li.sunColor[0] = sr; li.sunColor[1] = sg; li.sunColor[2] = sb;
+			li.ambientColor[0] = sr * 0.3f; li.ambientColor[1] = sg * 0.3f; li.ambientColor[2] = sb * 0.3f;
+			li.mapSunColor[0] = li.mapSunColor[1] = li.mapSunColor[2] = 0.70f;
+			li.mapAmbientColor[0] = li.mapAmbientColor[1] = li.mapAmbientColor[2] = 0.20f;
+			applySkyLightingInfo(li, true);
+			gSkyHorizAvg[0] = hr; gSkyHorizAvg[1] = hg; gSkyHorizAvg[2] = hb; gHasSkyAvg = true;
+			gFrameStockHaze[0] = hr; gFrameStockHaze[1] = hg; gFrameStockHaze[2] = hb; gHasFrameStockHaze = true;
+		};
+		auto drawScene = [&](bool farWallOnly, bool occRightHalf, bool nearLeftStrip) {
+			glViewport(0, 0, W, H);
+			glMatrixMode(GL_PROJECTION); glLoadMatrixf(testProj);
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			glClearColor(0.25f, 0.25f, 0.25f, 120.0f / 255.0f); // alpha=120 simulates a bloom mark
+			glClearDepth(1.0);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glDisable(GL_LIGHTING); glDisable(GL_TEXTURE_2D); glDisable(GL_BLEND);
+			glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE);
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+			// Optional wall beyond 0.85 * visDist (at z=-270m, past 255m cutoff).
+			if (farWallOnly) {
+				glColor4f(0.25f, 0.25f, 0.25f, 120.0f / 255.0f);
+				glBegin(GL_QUADS);
+				glVertex3f(-270.0f, -270.0f, -270.0f);
+				glVertex3f(270.0f, -270.0f, -270.0f);
+				glVertex3f(270.0f, 270.0f, -270.0f);
+				glVertex3f(-270.0f, 270.0f, -270.0f);
+				glEnd();
+			}
+			// Solid occluder on the right half at z=-20m (well inside 0.85*visDist).
+			if (occRightHalf) {
+				glColor4f(0.10f, 0.10f, 0.10f, 120.0f / 255.0f);
+				glBegin(GL_QUADS);
+				glVertex3f(0.0f, -20.0f, -20.0f);
+				glVertex3f(20.0f, -20.0f, -20.0f);
+				glVertex3f(20.0f, 20.0f, -20.0f);
+				glVertex3f(0.0f, 20.0f, -20.0f);
+				glEnd();
+			}
+			// Close wall strip at left-top corner (z=-1.5m) vs distant wall at mid-left (z=-25m).
+			if (nearLeftStrip) {
+				glColor4f(0.10f, 0.10f, 0.10f, 120.0f / 255.0f);
+				glBegin(GL_QUADS);
+				glVertex3f(-1.5f, 0.2f, -1.5f);
+				glVertex3f(-0.3f, 0.2f, -1.5f);
+				glVertex3f(-0.3f, 1.0f, -1.5f);
+				glVertex3f(-1.5f, 1.0f, -1.5f);
+				glEnd();
+				glBegin(GL_QUADS);
+				glVertex3f(-25.0f, -16.7f, -25.0f);
+				glVertex3f(-5.0f, -16.7f, -25.0f);
+				glVertex3f(-5.0f, -3.3f, -25.0f);
+				glVertex3f(-25.0f, -3.3f, -25.0f);
+				glEnd();
+			}
+			glDepthMask(GL_FALSE); glDisable(GL_DEPTH_TEST);
+		};
+		auto runShafts = [&](float strength, bool realSun, const float dir[3], std::vector<unsigned char>& outRgba, bool* stateOk = NULL) {
+			gSunShafts = strength;
+			gPlanetShadows = realSun ? &shadowsOn : &shadowsOff;
+			gPlanetShadowDir = dir;
+			memcpy(gAoProj, testProj, sizeof(testProj));
+			memcpy(gAoVp, testVp, sizeof(testVp));
+			gAoProjValid = true;
+			// Dirty GL state beforehand to verify full restore.
+			glfn.glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_2D, dummy5);
+			glfn.glActiveTexture(GL_TEXTURE7); glBindTexture(GL_TEXTURE_2D, dummy7);
+			glfn.glActiveTexture(GL_TEXTURE2);
+			glfn.glUseProgram(gShapeProg);
+			glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+			glColorMask(GL_TRUE, GL_FALSE, GL_TRUE, GL_TRUE);
+			applyFxaa(0, 0, W, H);
+			if (stateOk) {
+				GLint act = 0, prog = 0, tex5 = 0, tex7 = 0, dfbo = 0;
+				GLboolean cm[4] = {};
+				glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+				glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+				glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfbo);
+				glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+				const GLboolean bl = glIsEnabled(GL_BLEND);
+				glfn.glActiveTexture(GL_TEXTURE5); glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex5);
+				glfn.glActiveTexture(GL_TEXTURE7); glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex7);
+				*stateOk = (act == GL_TEXTURE2 && (GLuint)prog == gShapeProg && (GLuint)dfbo == fbo &&
+					bl == GL_TRUE && cm[0] && !cm[1] && cm[2] && cm[3] &&
+					(GLuint)tex5 == dummy5 && (GLuint)tex7 == dummy7);
+			}
+			glfn.glUseProgram(0); glDisable(GL_BLEND); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+			outRgba.resize((size_t)W * H * 4);
+			glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, outRgba.data());
+		};
+		auto pxAt = [&](const std::vector<unsigned char>& b, int x, int y) { return &b[(size_t)(y * W + x) * 4]; };
+
+		std::vector<unsigned char> baseBuf, offBuf, noSunBuf, behindBuf, offscrBuf, dayBuf, farBuf, occBuf, sunsetBuf, nightBuf, nearBuf;
+		setSky(184.0f / 255.0f, 179.0f / 255.0f, 170.0f / 255.0f, 192.0f / 255.0f, 214.0f / 255.0f, 212.0f / 255.0f);
+		drawScene(false, false, false);
+		runShafts(0.0f, true, dirAhead, offBuf);
+		const bool offRan = gShaftsLastRan;
+		drawScene(false, false, false);
+		runShafts(0.25f, false, dirAhead, noSunBuf);
+		const bool noSunRan = gShaftsLastRan;
+		drawScene(false, false, false);
+		runShafts(0.25f, true, dirBehind, behindBuf);
+		const bool behindRan = gShaftsLastRan;
+		drawScene(false, false, false);
+		runShafts(0.25f, true, dirOffscreen, offscrBuf);
+		const bool offscrRan = gShaftsLastRan;
+
+		bool stateOk = false;
+		drawScene(false, false, false);
+		baseBuf.resize((size_t)W * H * 4);
+		glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, baseBuf.data());
+		runShafts(0.25f, true, dirAhead, dayBuf, &stateOk);
+		const bool dayRan = gShaftsLastRan;
+
+		// Far geometry past 0.85 * visDist (270m > 255m) must still read as sky and produce the same shafts.
+		drawScene(true, false, false);
+		runShafts(0.25f, true, dirAhead, farBuf);
+		// Solid right-half occluder at 20m must block rays relative to open left sky.
+		drawScene(false, true, false);
+		runShafts(0.25f, true, dirAhead, occBuf);
+		// Warm sunset sky (stock_lushsky_night) vs dim overcast (stock_alienight).
+		setSky(168.0f / 255.0f, 96.0f / 255.0f, 36.0f / 255.0f, 62.0f / 255.0f, 17.0f / 255.0f, 2.0f / 255.0f);
+		drawScene(false, false, false);
+		runShafts(0.25f, true, dirAhead, sunsetBuf);
+		setSky(64.0f / 255.0f, 60.0f / 255.0f, 54.0f / 255.0f, 28.0f / 255.0f, 25.0f / 255.0f, 23.0f / 255.0f);
+		drawScene(false, false, false);
+		runShafts(0.25f, true, dirAhead, nightBuf);
+		// Close wall (1.5m) vs mid wall (25m) fade.
+		setSky(184.0f / 255.0f, 179.0f / 255.0f, 170.0f / 255.0f, 192.0f / 255.0f, 214.0f / 255.0f, 212.0f / 255.0f);
+		drawScene(false, false, true);
+		runShafts(0.60f, true, dirAhead, nearBuf);
+
+		const int dayAdd = (int)pxAt(dayBuf, 64, 64)[0] - (int)pxAt(baseBuf, 64, 64)[0];
+		const int farAdd = (int)pxAt(farBuf, 64, 64)[0] - (int)pxAt(baseBuf, 64, 64)[0];
+		const int occLeft = (int)pxAt(occBuf, 40, 64)[0] - (int)pxAt(baseBuf, 40, 64)[0];
+		const int occRight = (int)pxAt(occBuf, 108, 64)[0] - 26;
+		const int sunR = (int)pxAt(sunsetBuf, 64, 64)[0] - (int)pxAt(baseBuf, 64, 64)[0];
+		const int sunB = (int)pxAt(sunsetBuf, 64, 64)[2] - (int)pxAt(baseBuf, 64, 64)[2];
+		const int nightAdd = (int)pxAt(nightBuf, 64, 64)[0] - (int)pxAt(baseBuf, 64, 64)[0];
+		const int nearAdd = (int)pxAt(nearBuf, 40, 96)[0] - 26;
+		const int midAdd = (int)pxAt(nearBuf, 40, 32)[0] - 26;
+		printf("  sun shafts: day+%d far+%d | occ L+%d R+%d | sunset+(%d,..,%d) night+%d | near+%d mid+%d | alpha=%u state=%d\n",
+			dayAdd, farAdd, occLeft, occRight, sunR, sunB, nightAdd, nearAdd, midAdd,
+			pxAt(dayBuf, 64, 64)[3], (int)stateOk);
+		check(!offRan && !noSunRan && !behindRan && !offscrRan && dayRan &&
+			offBuf == baseBuf && noSunBuf == baseBuf && behindBuf == baseBuf && offscrBuf == baseBuf,
+			"Sun shafts skip with zero pixel delta when off, sunless, behind camera, or far off-screen");
+		check(dayAdd >= 8 && dayAdd <= 24 && abs(farAdd - dayAdd) <= 2,
+			"Sun shafts are subtle at default 0.25 and treat geometry past 0.85*visDist as sky");
+		check(occLeft > occRight + 4 && occRight <= 2,
+			"Sun shafts occlude behind solid foreground geometry while open sky radiates");
+		check(sunR > sunB && nightAdd <= dayAdd / 2 && nightAdd >= 1,
+			"Sun shafts tint warm under sunset skies and stay dim under dark overcast skies");
+		check(nearAdd <= 1 && midAdd > nearAdd + 4,
+			"Sun shafts fade out on close surfaces (<2m) to keep weapons and indoor walls clean");
+		check(stateOk && pxAt(dayBuf, 64, 64)[3] == 120 && glGetError() == GL_NO_ERROR,
+			"Sun shafts restore GL state (active tex, program, FBO, blend, writemask, samplers) and preserve alpha");
+
+		// Restore globals & delete test GL objects.
+		gFxaa = oldFxaa; gSharpen = oldSharp; gBloom = oldBloom; gAo = oldAo; gSunShadow = oldShadow;
+		gToneCurve = oldTone; gGrade = oldGrade; gSunShafts = 0.25f; gCustomSunDirSet = oldCustomSun;
+		gLastTrsVisDist = oldVis; gPlanetShadows = oldPlanetShadows; gPlanetShadowDir = oldPlanetShadowDir;
+		gHasFrameStockHaze = oldHasHaze; gHasSkyAvg = oldHasSkyAvg;
+		memcpy(gFrameStockHaze, oldHaze, sizeof(oldHaze));
+		memcpy(gSkyHorizAvg, oldSkyAvg, sizeof(oldSkyAvg));
+		applySkyLightingInfo(SkyLightingInfo{}, false);
+		gAoProjValid = false;
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+		glfn.glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &colTex); glDeleteTextures(1, &depTex);
+		glDeleteTextures(1, &dummy5); glDeleteTextures(1, &dummy7);
+	}
+
 	releaseGLResources();
 	wglMakeCurrent(NULL, NULL);
 	wglDeleteContext(hglrc);

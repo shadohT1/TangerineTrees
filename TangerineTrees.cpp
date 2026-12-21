@@ -49,6 +49,7 @@
 //  TangerineTrees::SetShapeSpec(0..3)
 //  TangerineTrees::SetShapeRim(0..1)
 //  TangerineTrees::SetSoftParticles(0..3)
+//  TangerineTrees::SetSunShafts(0..1)
 //  TangerineTrees::Preset(nameOrIndex) / NextPreset() / ListPresets()
 //  TangerineTrees::Save() / SavePrefs() / Load() / LoadPrefs() / ResetPrefs()
 //  TangerineTrees::Bench([frames], [label])
@@ -2189,6 +2190,7 @@ static GetMsLightingFn gGetMsLighting = NULL;
 static ULONGLONG gNextMsProbeMs = 0;
 static bool gSkyLightActive = false;
 static float gSkyLightSunDir[3] = { -0.6124f, 0.3536f, 0.7071f };
+static float gSkyLightSunColor[3] = { 0.70f, 0.70f, 0.70f };
 static float gSkyLightSunMul[3] = { 1.0f, 1.0f, 1.0f };
 static float gSkyLightAmbMul[3] = { 1.0f, 1.0f, 1.0f };
 static float gSkyLightWeight = 0.0f;
@@ -3014,6 +3016,17 @@ static bool gBloomFailed = false;
 static GLint gBloomW = 0, gBloomH = 0; // TEX_ID_BLOOM_A/B's allocated size (a quarter of the view)
 static GLint gLocBloomTex = -1, gLocBloomMode = -1, gLocBloomDir = -1, gLocBloomSigma = -1, gLocBloomRcp = -1,
 	gLocBloomOrigin = -1, gLocBloomAmount = -1;
+static float gSunShafts = 0.25f;       // TangerineTrees::SetSunShafts(0..1), subtle low default
+static GLuint gShaftsProg = 0, gShaftsFbo = 0;
+static bool gShaftsFailed = false;
+static GLint gLocShaftTex = -1, gLocShaftDepth = -1, gLocShaftMode = -1, gLocShaftProj = -1, gLocShaftProjOff = -1,
+	gLocShaftVp = -1, gLocShaftOrigin = -1, gLocShaftWin = -1, gLocShaftSize = -1, gLocShaftDstRcp = -1,
+	gLocShaftSkyDist = -1, gLocShaftSunUv = -1, gLocShaftAspect = -1, gLocShaftStepSpan = -1,
+	gLocShaftColor = -1, gLocShaftAmount = -1;
+static bool gShaftsLastRan = false;
+static const char* gShaftsLastSkip = "off";
+static float gShaftsLastUv[2] = { 0.0f, 0.0f };
+static float gShaftsLastFwd = 0.0f;
 static float gAo = 0.0f;               // ambient occlusion strength, 0..2 (0 = off)
 static float gAoRadius = 1.5f;         // how far occlusion reaches, metres
 static float gSunShadow = 0.0f;        // screen-space sun shadows' strength, 0..1 (0 = off); needs the map's own sun
@@ -3199,6 +3212,9 @@ static void resetGLHandlesForNewContext() {
 	gBloomProg = gBloomFbo = 0;
 	gBloomFailed = false;
 	gBloomW = gBloomH = 0;
+	gShaftsProg = gShaftsFbo = 0;
+	gShaftsFailed = false;
+	gSkyDepthW = gSkyDepthH = 0;
 	gFxaaTexW = gFxaaTexH = 0;
 	gMistDist = 0.0f;
 	gMapNormalsEpoch = 0;
@@ -3260,6 +3276,8 @@ static void releaseGLResources() {
 		if (gSharpProg) glfn.glDeleteProgram(gSharpProg);
 		if (gBloomProg) glfn.glDeleteProgram(gBloomProg);
 		if (gBloomFbo) glfn.glDeleteFramebuffers(1, &gBloomFbo);
+		if (gShaftsProg) glfn.glDeleteProgram(gShaftsProg);
+		if (gShaftsFbo) glfn.glDeleteFramebuffers(1, &gShaftsFbo);
 		if (gBloomW) {
 			const GLuint ids[2] = { TEX_ID_BLOOM_A, TEX_ID_BLOOM_B };
 			glDeleteTextures(2, ids);
@@ -4880,6 +4898,193 @@ static bool ensureBloom() {
 	return true;
 }
 
+// Screen-space sun shafts (crepuscular rays): gated on sunReal, forward dot > 0, and sky occlusion from TEX_ID_AO_DEPTH.
+// Mode 0 builds a quarter-res 4-tap sky mask modulated softly by live sky luminance and viewport border fade.
+// Mode 1 runs a 12-tap jittered radial gather toward uSunUv; mode 2 runs a 12-tap smooth gather with an aspect-corrected
+// Mie lobe (144 effective taps total). Mode 3 composites additively at full res with a close-surface fade (protecting
+// nearby walls and viewmodels) and a luminance-preserving soft shoulder so hues hold and shafts cannot flashbang.
+static const char* kSunShaftsFS =
+"#version 330 compatibility\n"
+"uniform sampler2D uTex;\n"
+"uniform sampler2D uDepth;\n"
+"uniform int uMode;\n"
+"uniform vec4 uProj;\n"
+"uniform vec2 uProjOff;\n"
+"uniform vec4 uVp;\n"
+"uniform vec2 uOrigin;\n"
+"uniform vec2 uWin;\n"
+"uniform vec2 uSize;\n"
+"uniform vec2 uDstRcp;\n"
+"uniform float uSkyDist;\n"
+"uniform vec2 uSunUv;\n"
+"uniform float uAspect;\n"
+"uniform float uStepSpan;\n"
+"uniform vec3 uColor;\n"
+"uniform float uAmount;\n"
+"out vec4 fragColor;\n"
+"uint shaftHash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }\n"
+"float linDist(vec2 uv, float d) {\n"
+"    vec2 winPx = uWin + uv * uSize;\n"
+"    vec2 ndc = (winPx - uVp.xy) / uVp.zw * 2.0 - 1.0;\n"
+"    float z = uProj.w / (d * 2.0 - 1.0 + uProj.z);\n"
+"    return z * length(vec3((ndc + uProjOff) / uProj.xy, 1.0));\n"
+"}\n"
+"float skyAt(ivec2 ip) {\n"
+"    ivec2 dSize = textureSize(uDepth, 0);\n"
+"    ip = clamp(ip, ivec2(0), dSize - 1);\n"
+"    float d = texelFetch(uDepth, ip, 0).r;\n"
+"    if (d >= 1.0) return 1.0;\n"
+"    vec2 uv = (vec2(ip) + 0.5) / vec2(dSize);\n"
+"    return linDist(uv, d) >= uSkyDist ? 1.0 : 0.0;\n"
+"}\n"
+"void main() {\n"
+"    if (uMode == 0) {\n"
+"        vec2 uv = gl_FragCoord.xy * uDstRcp;\n"
+"        ivec2 c = ivec2(floor(uv * uSize));\n"
+"        float mask = 0.25 * (skyAt(c + ivec2(-1, -1)) + skyAt(c + ivec2(1, -1)) +\n"
+"            skyAt(c + ivec2(-1, 1)) + skyAt(c + ivec2(1, 1)));\n"
+"        float skyLum = dot(texture(uTex, clamp(uv, vec2(0.0), vec2(1.0))).rgb, vec3(0.299, 0.587, 0.114));\n"
+"        float lumMod = 0.15 + 0.85 * smoothstep(0.02, 0.65, skyLum);\n"
+"        float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));\n"
+"        float edgeFade = smoothstep(0.0, 0.04, edge);\n"
+"        fragColor = vec4(vec3(mask * lumMod * edgeFade), 1.0);\n"
+"    } else if (uMode == 1 || uMode == 2) {\n"
+"        vec2 uv = gl_FragCoord.xy * uDstRcp;\n"
+"        vec2 toSun = uSunUv - uv;\n"
+"        float dist = length(toSun);\n"
+"        vec2 dir = dist > 1e-4 ? toSun / dist : vec2(0.0);\n"
+"        float rayLen = min(dist, uStepSpan);\n"
+"        float jitter = 0.5;\n"
+"        if (uMode == 1) {\n"
+"            uint h = shaftHash(uint(gl_FragCoord.x) * 1973u + uint(gl_FragCoord.y) * 9277u);\n"
+"            jitter = float(h & 1023u) / 1024.0;\n"
+"        }\n"
+"        const int N = 12;\n"
+"        float sum = 0.0, wsum = 0.0, w = 1.0;\n"
+"        for (int i = 0; i < N; ++i) {\n"
+"            float t = (float(i) + jitter) / float(N);\n"
+"            vec2 suv = uv + dir * (rayLen * t);\n"
+"            if (suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0) {\n"
+"                sum += texture(uTex, suv).r * w;\n"
+"                wsum += w;\n"
+"            }\n"
+"            w *= 0.90;\n"
+"        }\n"
+"        float ray = wsum > 0.0 ? sum / max(wsum, 2.5) : 0.0;\n"
+"        if (uMode == 2) {\n"
+"            vec2 dAsp = (uv - uSunUv) * vec2(uAspect, 1.0);\n"
+"            float r2 = dot(dAsp, dAsp);\n"
+"            float mie = exp(-r2 * 3.2) + 0.18 * exp(-r2 * 0.65);\n"
+"            ray *= mie;\n"
+"        }\n"
+"        fragColor = vec4(vec3(ray), 1.0);\n"
+"    } else {\n"
+"        vec2 px = gl_FragCoord.xy - uOrigin;\n"
+"        vec2 uv = px / uSize;\n"
+"        ivec2 dSize = textureSize(uDepth, 0);\n"
+"        float d = texelFetch(uDepth, clamp(ivec2(px), ivec2(0), dSize - 1), 0).r;\n"
+"        float nearFade = 1.0;\n"
+"        if (d < 1.0) {\n"
+"            float dist = linDist(uv, d);\n"
+"            if (dist < uSkyDist) nearFade = smoothstep(2.0, 10.0, dist);\n"
+"        }\n"
+"        float ray = texture(uTex, clamp(px / uSize, vec2(0.0), vec2(1.0))).r;\n"
+"        vec3 add = uColor * (ray * uAmount * nearFade);\n"
+"        float lum = dot(add, vec3(0.299, 0.587, 0.114));\n"
+"        const float kCap = 0.30;\n"
+"        if (lum > 1e-5) {\n"
+"            add *= (lum * kCap / (lum + kCap)) / lum;\n"
+"            uint h = shaftHash(uint(gl_FragCoord.x) * 1973u + uint(gl_FragCoord.y) * 9277u);\n"
+"            float dither = (float(h & 255u) / 255.0 - 0.5) / 255.0;\n"
+"            add = max(add + dither, vec3(0.0));\n"
+"        }\n"
+"        fragColor = vec4(add, 0.0);\n"
+"    }\n"
+"}\n";
+
+static bool ensureSunShafts() {
+	if (gShaftsProg) return true;
+	if (gShaftsFailed) return false;
+	gShaftsProg = glfn.glUniform4fv ? buildProgram(kFxaaVS, kSunShaftsFS) : 0;
+	if (gShaftsProg) glfn.glGenFramebuffers(1, &gShaftsFbo);
+	if (!gShaftsProg || !gShaftsFbo) {
+		gShaftsFailed = true;
+		print("TangerineTrees: sun shafts unavailable on this driver.");
+		return false;
+	}
+	gLocShaftTex = glfn.glGetUniformLocation(gShaftsProg, "uTex");
+	gLocShaftDepth = glfn.glGetUniformLocation(gShaftsProg, "uDepth");
+	gLocShaftMode = glfn.glGetUniformLocation(gShaftsProg, "uMode");
+	gLocShaftProj = glfn.glGetUniformLocation(gShaftsProg, "uProj");
+	gLocShaftProjOff = glfn.glGetUniformLocation(gShaftsProg, "uProjOff");
+	gLocShaftVp = glfn.glGetUniformLocation(gShaftsProg, "uVp");
+	gLocShaftOrigin = glfn.glGetUniformLocation(gShaftsProg, "uOrigin");
+	gLocShaftWin = glfn.glGetUniformLocation(gShaftsProg, "uWin");
+	gLocShaftSize = glfn.glGetUniformLocation(gShaftsProg, "uSize");
+	gLocShaftDstRcp = glfn.glGetUniformLocation(gShaftsProg, "uDstRcp");
+	gLocShaftSkyDist = glfn.glGetUniformLocation(gShaftsProg, "uSkyDist");
+	gLocShaftSunUv = glfn.glGetUniformLocation(gShaftsProg, "uSunUv");
+	gLocShaftAspect = glfn.glGetUniformLocation(gShaftsProg, "uAspect");
+	gLocShaftStepSpan = glfn.glGetUniformLocation(gShaftsProg, "uStepSpan");
+	gLocShaftColor = glfn.glGetUniformLocation(gShaftsProg, "uColor");
+	gLocShaftAmount = glfn.glGetUniformLocation(gShaftsProg, "uAmount");
+	return true;
+}
+
+static bool ensureQuarterTargets(GLint bw, GLint bh, GLuint fbo, GLint prevDrawFbo) {
+	if (gBloomW != bw || gBloomH != bh) {
+		for (GLuint id : { TEX_ID_BLOOM_A, TEX_ID_BLOOM_B }) {
+			{
+				ScopedGlUploadState glGuard;
+				glfn.glActiveTexture(GL_TEXTURE7);
+				glBindTexture(GL_TEXTURE_2D, id);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bw, bh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			}
+			glfn.glActiveTexture(GL_TEXTURE7);
+			glBindTexture(GL_TEXTURE_2D, id);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+		}
+		gBloomW = bw;
+		gBloomH = bh;
+	}
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+	glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX_ID_BLOOM_A, 0);
+	const bool ok = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+	return ok;
+}
+
+static float clampUnit(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+static void computeSunShaftColor(float out[3]) {
+	const float warmWhite[3] = { 1.0f, 0.96f, 0.90f };
+	const float* haze = gHasFrameStockHaze ? gFrameStockHaze : warmWhite;
+	float base[3];
+	for (int i = 0; i < 3; ++i)
+		base[i] = 0.65f * clampUnit(haze[i]) + 0.35f * warmWhite[i];
+	float sunRgb[3];
+	if (gSkyLightActive) {
+		const float w = clampUnit(gSkyLightWeight);
+		for (int i = 0; i < 3; ++i)
+			sunRgb[i] = base[i] + (clampUnit(gSkyLightSunColor[i]) - base[i]) * w;
+	} else {
+		memcpy(sunRgb, base, sizeof(sunRgb));
+	}
+	const float* horiz = gHasSkyAvg ? gSkyHorizAvg : haze;
+	for (int i = 0; i < 3; ++i)
+		out[i] = 0.75f * sunRgb[i] + 0.25f * clampUnit(horiz[i]);
+	const float lum = 0.299f * out[0] + 0.587f * out[1] + 0.114f * out[2];
+	if (lum > 0.85f) {
+		const float s = 0.85f / lum;
+		for (int i = 0; i < 3; ++i) out[i] *= s;
+	}
+}
+
 static bool ensureFxaa() {
 	if (gFxaaProg) return true;
 	if (gFxaaFailed) return false;
@@ -5087,21 +5292,81 @@ static bool ensureGrade() {
 
 static bool gradeActive() { return gToneCurve > 0.0f || (gGrade > 0 && gLutN > 0 && gGradeStrength > 0.0f); }
 
+static void pickEffectiveSunDir(float out[3], bool& sunReal);
+
 // Filters the window rectangle x, y, w, h (GL window coordinates, origin bottom left) of the current draw buffer:
-// ambient occlusion (gAo > 0) first, then FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then bloom
-// (gBloom > 0) added over it, then the colour grade (tone curve, look-up table). Restores every state it touches.
+// ambient occlusion (gAo > 0) first, then FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then sun shafts
+// (gSunShafts > 0, gated on sunReal and forward view), then bloom (gBloom > 0) added over it, then the colour grade.
+// Restores every state it touches.
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	const bool view = gAoProjValid;
 	const bool ao = (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) && view && ensureAo();
 	gAoProjValid = false; // the next frame's terrain pass sets it again
 	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
-	// FXAA and sharpening skip sky pixels (TT_SKY_TEST): past 0.85 x visibleDistance, inside the engine's sky sphere,
-	// lies only terrain already lost in the haze; with no distance known, only the cleared depth counts as sky.
-	const float skyDist = (fxaa || sharpen) && view && glfn.glUniform4fv
-		? (gLastTrsVisDist > 1.0f ? 0.85f * gLastTrsVisDist : 1e30f) : 0.0f;
+	// FXAA, sharpening and sun shafts share TT_SKY_TEST's distance threshold: past 0.85 x visibleDistance, inside the
+	// engine's sky sphere, lies only terrain already lost in the haze; with no distance known, only cleared depth is sky.
+	const float visSkyDist = gLastTrsVisDist > 1.0f ? 0.85f * gLastTrsVisDist : 1e30f;
+	const float skyDist = (fxaa || sharpen) && view && glfn.glUniform4fv ? visSkyDist : 0.0f;
+	// Evaluate sun shaft eligibility upfront so facing-away / sunless / off-screen views run zero extra passes.
+	bool shafts = false;
+	float shaftSunUv[2] = { 0.0f, 0.0f }, shaftAmount = 0.0f;
+	gShaftsLastRan = false;
+	if (gSunShafts <= 0.0f) {
+		gShaftsLastSkip = "off";
+	} else if (!view) {
+		gShaftsLastSkip = "no view/indoors";
+	} else if (!gViewTick.QuadPart) {
+		gShaftsLastSkip = "no camera rot";
+	} else if (!glfn.glUniform4fv) {
+		gShaftsLastSkip = "unavailable";
+	} else {
+		float sunWorld[3];
+		bool sunReal = false;
+		pickEffectiveSunDir(sunWorld, sunReal);
+		if (!sunReal) {
+			gShaftsLastSkip = "no map sun";
+		} else {
+			const float* r = gViewRot;
+			const float sx = r[0] * sunWorld[0] + r[3] * sunWorld[1] + r[6] * sunWorld[2];
+			const float sy = r[1] * sunWorld[0] + r[4] * sunWorld[1] + r[7] * sunWorld[2];
+			const float sz = r[2] * sunWorld[0] + r[5] * sunWorld[1] + r[8] * sunWorld[2];
+			const float fwd = -sz;
+			gShaftsLastFwd = fwd;
+			if (!isfinite(fwd) || fwd <= 0.15f) {
+				gShaftsLastSkip = "facing away";
+			} else {
+				const float* m = gAoProj;
+				const float ndcX = (m[0] * sx + m[8] * sz) / fwd;
+				const float ndcY = (m[5] * sy + m[9] * sz) / fwd;
+				const float offEdge = (std::max)(fabsf(ndcX), fabsf(ndcY));
+				shaftSunUv[0] = ((ndcX * 0.5f + 0.5f) * (float)gAoVp[2] + (float)gAoVp[0] - (float)x) / (float)w;
+				shaftSunUv[1] = ((ndcY * 0.5f + 0.5f) * (float)gAoVp[3] + (float)gAoVp[1] - (float)y) / (float)h;
+				gShaftsLastUv[0] = shaftSunUv[0];
+				gShaftsLastUv[1] = shaftSunUv[1];
+				if (!isfinite(offEdge) || offEdge >= 2.3f) {
+					gShaftsLastSkip = "off-screen";
+				} else {
+					auto smooth01 = [](float e0, float e1, float v) -> float {
+						float t = clampUnit((v - e0) / (e1 - e0));
+						return t * t * (3.0f - 2.0f * t);
+					};
+					shaftAmount = 0.55f * gSunShafts * smooth01(0.15f, 0.72f, fwd) * (1.0f - smooth01(1.1f, 2.3f, offEdge));
+					if (shaftAmount <= 1e-4f) {
+						gShaftsLastSkip = "faded";
+					} else if (w < 16 || h < 16) {
+						gShaftsLastSkip = "small view";
+					} else if (!ensureSunShafts()) {
+						gShaftsLastSkip = "unavailable";
+					} else {
+						shafts = true;
+					}
+				}
+			}
+		}
+	}
 	const bool bloom = gBloom > 0.0f && ensureBloom();
 	const bool grade = gradeActive() && ensureGrade();
-	if (w < 16 || h < 16 || !(ao || fxaa || sharpen || bloom || grade)) return;
+	if (w < 16 || h < 16 || !(ao || fxaa || sharpen || shafts || bloom || grade)) return;
 	GLint prevProgram = 0, prevVao = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevSampler = 0;
 	GLint prevReadFbo = 0, prevDrawFbo = 0, prevReadBuf = GL_BACK, prevDrawBuf = GL_BACK;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
@@ -5173,6 +5438,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		glEnd();
 	};
 	bool copied = false; // TEX_ID_FXAA holds the view (its alpha, the bloom mark, is never changed by these passes)
+	bool depthCopied = false; // TEX_ID_AO_DEPTH holds this frame's depth buffer
 	if (ao) {
 		bool ok = true;
 		if (gAoW != w || gAoH != h) {
@@ -5211,6 +5477,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		if (ok) {
 			glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_DEPTH);
 			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+			depthCopied = true;
 			const float* m = gAoProj;
 			const float proj[4] = { m[0], m[5], m[10], m[14] }, vp[4] = { (float)gAoVp[0], (float)gAoVp[1],
 				(float)gAoVp[2], (float)gAoVp[3] };
@@ -5274,8 +5541,9 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			glDisable(GL_BLEND);
 		}
 	}
+	const bool needDepth5 = skyDist > 0.0f || shafts;
 	GLint prevSampler5 = 0;
-	if (skyDist > 0.0f) { // the view's depth on unit 5 for the sky test
+	if (needDepth5) { // the view's depth on unit 5 for the sky test and sun shafts
 		glfn.glActiveTexture(GL_TEXTURE5);
 		if (glfn.hasSamplers) {
 			glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler5);
@@ -5298,8 +5566,12 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
 			gSkyDepthW = w;
 			gSkyDepthH = h;
+			depthCopied = false;
 		}
-		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		if (!depthCopied) {
+			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+			depthCopied = true;
+		}
 		glfn.glActiveTexture(GL_TEXTURE7);
 	}
 	if (fxaa) {
@@ -5323,37 +5595,76 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		setSkyTest(gSharpSky, skyDist);
 		fullScreen();
 	}
-	if (prevSampler5) glfn.glBindSampler(5, (GLuint)prevSampler5);
-	if (bloom) {
-		if (!copied) glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+	if (shafts) {
 		const GLint bw = w / 4, bh = h / 4;
-		bool ok = true;
-		if (gBloomW != bw || gBloomH != bh) {
-			for (GLuint id : { TEX_ID_BLOOM_A, TEX_ID_BLOOM_B }) {
-				{
-					ScopedGlUploadState glGuard;
-					glfn.glActiveTexture(GL_TEXTURE7);
-					glBindTexture(GL_TEXTURE_2D, id);
-					glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bw, bh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-				}
-				glfn.glActiveTexture(GL_TEXTURE7);
-				glBindTexture(GL_TEXTURE_2D, id);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+		if (!ensureQuarterTargets(bw, bh, gShaftsFbo, prevDrawFbo)) {
+			gShaftsFailed = true;
+			gShaftsLastSkip = "render target";
+			print("TangerineTrees: sun shafts unavailable on this driver (render target).");
+		} else {
+			if (!copied) {
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+				glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+				copied = true;
 			}
-			gBloomW = bw;
-			gBloomH = bh;
-			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gBloomFbo);
-			glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX_ID_BLOOM_A, 0);
-			ok = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-			if (!ok) {
-				gBloomFailed = true;
-				print("TangerineTrees: bloom unavailable on this driver (render target).");
-			}
+			const float* m = gAoProj;
+			const float proj[4] = { m[0], m[5], m[10], m[14] };
+			const float vp[4] = { (float)gAoVp[0], (float)gAoVp[1], (float)gAoVp[2], (float)gAoVp[3] };
+			float shaftCol[3];
+			computeSunShaftColor(shaftCol);
+			glfn.glUseProgram(gShaftsProg);
+			glfn.glUniform1i(gLocShaftTex, 7);
+			glfn.glUniform1i(gLocShaftDepth, 5);
+			glfn.glUniform4fv(gLocShaftProj, 1, proj);
+			glfn.glUniform2f(gLocShaftProjOff, m[8], m[9]);
+			glfn.glUniform4fv(gLocShaftVp, 1, vp);
+			glfn.glUniform2f(gLocShaftWin, (float)x, (float)y);
+			glfn.glUniform2f(gLocShaftSize, (float)w, (float)h);
+			glfn.glUniform2f(gLocShaftDstRcp, 1.0f / (float)bw, 1.0f / (float)bh);
+			glfn.glUniform1f(gLocShaftSkyDist, visSkyDist);
+			glfn.glUniform2f(gLocShaftSunUv, shaftSunUv[0], shaftSunUv[1]);
+			glfn.glUniform1f(gLocShaftAspect, (float)w / (float)h);
+			glfn.glUniform3f(gLocShaftColor, shaftCol[0], shaftCol[1], shaftCol[2]);
+			glfn.glUniform1f(gLocShaftAmount, shaftAmount);
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gShaftsFbo);
+			glViewport(0, 0, bw, bh);
+			glDisable(GL_BLEND);
+			auto step = [&](GLuint src, GLuint dst, int mode, float span) {
+				glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+				glBindTexture(GL_TEXTURE_2D, src);
+				glfn.glUniform1i(gLocShaftMode, mode);
+				glfn.glUniform1f(gLocShaftStepSpan, span);
+				fullScreen();
+			};
+			step(TEX_ID_FXAA, TEX_ID_BLOOM_A, 0, 0.0f);
+			step(TEX_ID_BLOOM_A, TEX_ID_BLOOM_B, 1, 0.20f);
+			step(TEX_ID_BLOOM_B, TEX_ID_BLOOM_A, 2, 0.48f);
+			// Added over the view, colour only (alpha / bloom marks untouched).
+			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+			glViewport(x, y, w, h);
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_BLOOM_A);
+			glfn.glUniform1i(gLocShaftMode, 3);
+			glfn.glUniform2f(gLocShaftOrigin, (float)x, (float)y);
+			glEnable(GL_BLEND);
+			glBlendFunc(GL_ONE, GL_ONE);
+			fullScreen();
+			glDisable(GL_BLEND);
+			gShaftsLastRan = true;
+			gShaftsLastSkip = "";
+		}
+	}
+	if (needDepth5 && prevSampler5) glfn.glBindSampler(5, (GLuint)prevSampler5);
+	if (bloom) {
+		if (!copied) {
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+			copied = true;
+		}
+		const GLint bw = w / 4, bh = h / 4;
+		bool ok = ensureQuarterTargets(bw, bh, gBloomFbo, prevDrawFbo);
+		if (!ok) {
+			gBloomFailed = true;
+			print("TangerineTrees: bloom unavailable on this driver (render target).");
 		}
 		if (ok) {
 			glfn.glUseProgram(gBloomProg);
@@ -5589,6 +5900,7 @@ static void applySkyLightingInfo(const SkyLightingInfo& info, bool present) {
 	if (!present || !info.active || info.weight <= 1e-4f) {
 		gSkyLightActive = false;
 		gSkyLightWeight = 0.0f;
+		gSkyLightSunColor[0] = gSkyLightSunColor[1] = gSkyLightSunColor[2] = 0.70f;
 		gSkyLightSunMul[0] = gSkyLightSunMul[1] = gSkyLightSunMul[2] = 1.0f;
 		gSkyLightAmbMul[0] = gSkyLightAmbMul[1] = gSkyLightAmbMul[2] = 1.0f;
 		return;
@@ -5597,6 +5909,7 @@ static void applySkyLightingInfo(const SkyLightingInfo& info, bool present) {
 	const float defAmb[3] = { 0.25f, 0.25f, 0.25f };
 	const float* mapSun = info.hasMapLight ? info.mapSunColor : defSun;
 	const float* mapAmb = info.hasMapLight ? info.mapAmbientColor : defAmb;
+	for (int i = 0; i < 3; ++i) gSkyLightSunColor[i] = clampUnit(info.sunColor[i]);
 	computeChannelMul(info.sunColor, mapSun, info.weight, gSkyLightSunMul);
 	computeChannelMul(info.ambientColor, mapAmb, info.weight, gSkyLightAmbMul);
 	const float dLenSq = info.sunDir[0] * info.sunDir[0] + info.sunDir[1] * info.sunDir[1] + info.sunDir[2] * info.sunDir[2];
@@ -7772,7 +8085,7 @@ typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, in
 
 static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
 	gFxDepthValid = false;
-	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f || gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive()) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
+	if ((gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f || gBloom > 0.0f || gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive()) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
 		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
 		// The top control (the canvas content) spans the window, so its extent is the window's size.
 		const char* p = (const char*)ctl;
@@ -7788,6 +8101,9 @@ static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a
 		const int x0 = (std::max)(0, left), x1 = (std::min)(winW, left + w);
 		const int y0 = (std::max)(0, top), y1 = (std::min)(winH, top + h);
 		if (x1 > x0 && y1 > y0) applyFxaa(x0, winH - y1, x1 - x0, y1 - y0);
+	} else {
+		gShaftsLastRan = false;
+		gShaftsLastSkip = gMode <= 0 ? "mode 0" : (gSunShafts <= 0.0f ? "off" : "no post");
 	}
 	((ControlRenderFn)CONTROL_RENDER)(ctl, edx, surface, a, b, c);
 }
@@ -7823,7 +8139,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	gHasFrameStockHaze = false;
 	refreshSkyLighting();
 	if (gBackdrop != BackdropDone) { gSceneValid = false; gFxDepthValid = false; }
-	if (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gFxaa || gSharpen > 0.0f) captureAoView(); // FXAA, sharpening: sky test
+	if (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f) captureAoView(); // sky test & sun shafts
 	if (rc && self) {
 		char* camPre = *((char**)rc + 1);
 		char* surfPre = *(char**)rc;
@@ -8709,6 +9025,22 @@ static const char* __cdecl cmdSetSoftParticles(void*, int, int argc, const char*
 	return "True";
 }
 
+static const char* __cdecl cmdSetSunShafts(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 1.0f) v = 1.0f;
+	gSunShafts = v;
+	if (gSunShafts <= 0.0f) {
+		gShaftsLastRan = false;
+		gShaftsLastSkip = "off";
+	}
+	char text[32];
+	snprintf(text, sizeof(text), "%ld", lroundf(gSunShafts * 100.0f));
+	print("TangerineTrees: sun shafts = %s%%", text);
+	return "True";
+}
+
 static const char* __cdecl cmdSetShapeRim(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
@@ -9003,12 +9335,13 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "shapespec") v = gShapeSpec;
 	else if (key == "shaperim") v = gShapeRim;
 	else if (key == "softparticles") v = gSoftParticles;
+	else if (key == "sunshafts") v = gSunShafts;
 	else {
 		print("TangerineTrees::Get(enabled | preset | presetname | presetcount | aniso | detail | normals | lighting | "
 			"occlusion | skyblend | atmofog | mist | fxaa | sharpen | bloom | bloomdebug | antitile | terraindrop | facets | "
 			"edges | polygrid | picmip | saturation | shadowlift | skyambient | worldhaze | skyclamp | buildings | "
 			"buildingrelief | buildingglow | buildingshine | buildinglamps | buildingnormals | buildingdetail | buildingdebug | "
-			"shapelight | shapeskyfill | shapespec | shaperim | softparticles)");
+			"shapelight | shapeskyfill | shapespec | shaperim | softparticles | sunshafts)");
 		return "";
 	}
 	snprintf(result, sizeof(result), "%g", v);
@@ -9079,6 +9412,7 @@ static void resetToDefaults() {
 	gShapeSpec = 1.0f;
 	gShapeRim = 0.0f;
 	gSoftParticles = 0.75f;
+	gSunShafts = 0.25f;
 	gSunDir[0] = -0.6124f;
 	gSunDir[1] = 0.3536f;
 	gSunDir[2] = 0.7071f;
@@ -9208,6 +9542,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("shapespec", gShapeSpec, 0.0f, 3.0f);
 	tryFloat("shaperim", gShapeRim, 0.0f, 1.0f);
 	tryFloat("softparticles", gSoftParticles, 0.0f, 3.0f);
+	tryFloat("sunshafts", gSunShafts, 0.0f, 1.0f);
 
 	auto itSun = kv.find("sundir");
 	if (itSun != kv.end()) {
@@ -9321,6 +9656,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gShapeSpec - 1.0f) > 1e-3f) fprintf(fp, "ShapeSpec=%.2f\n", gShapeSpec);
 	if (gShapeRim > 0.0f) fprintf(fp, "ShapeRim=%.2f\n", gShapeRim);
 	if (fabsf(gSoftParticles - 0.75f) > 1e-3f) fprintf(fp, "SoftParticles=%.2f\n", gSoftParticles);
+	if (fabsf(gSunShafts - 0.25f) > 1e-3f) fprintf(fp, "SunShafts=%.2f\n", gSunShafts);
 	if (gCustomSunDirSet)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
 	fclose(fp);
@@ -9461,6 +9797,12 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	snprintf(line, sizeof(line), "  Shape light: %s | fill=%.2f spec=%.2f rim=%.2f | per-pixel batches=%u | softFx=%.2fm (%u batches)",
 		gShapeLight ? "on" : "off", gShapeSkyFill, gShapeSpec, gShapeRim, gShapeLitDraws, gSoftParticles, gSoftFxDraws);
 	print("%s", line);
+	if (gShaftsLastRan)
+		snprintf(line, sizeof(line), "  Sun shafts: %.2f | active (fwd=%.2f uv=%.2f,%.2f)",
+			gSunShafts, gShaftsLastFwd, gShaftsLastUv[0], gShaftsLastUv[1]);
+	else
+		snprintf(line, sizeof(line), "  Sun shafts: %.2f | skipped (%s)", gSunShafts, gShaftsLastSkip);
+	print("%s", line);
 	gStructDraws[0] = gStructDraws[1] = gShapeDraws[0] = gShapeDraws[1] = 0;
 	gShapeLitDraws = 0;
 	gSoftFxDraws = 0;
@@ -9546,6 +9888,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetShapeSpec", cmdSetShapeSpec, 0);
 	addCommand(console, 0, "TangerineTrees::SetShapeRim", cmdSetShapeRim, 0);
 	addCommand(console, 0, "TangerineTrees::SetSoftParticles", cmdSetSoftParticles, 0);
+	addCommand(console, 0, "TangerineTrees::SetSunShafts", cmdSetSunShafts, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
 	addCommand(console, 0, "TangerineTrees::Info", cmdInfo, 0);

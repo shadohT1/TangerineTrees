@@ -19,7 +19,7 @@ $TerrainPicker::Key = "t";
 $TerrainPicker::W = 392; // the plain list
 $TerrainPicker::H = 590;
 $TerrainPicker::WinW = 784; // the window: seven tabs
-$TerrainPicker::WinH = 500; // the effect screen's 12 lines, the hint and a margin
+$TerrainPicker::WinH = 532; // up to 13 lines on a tab, the hint and a margin
 // the flat style's colours (the sky menu uses the same)
 $TerrainPicker::Header = "0.118 0.141 0.118";
 $TerrainPicker::Edge = "0.227 0.259 0.22";
@@ -91,6 +91,10 @@ TerrainPicker::Row(4, "Lamp highlights", "buildinglamps", 1, 0, 1, "SetBuildingL
 TerrainPicker::Row(4, "Sunlit relief", "buildingnormals", 1, 0, 1, "SetBuildingNormals", "toggle");
 TerrainPicker::Row(4, "Anti-tiling", "antitile", 1, 0, 1, "SetAntiTile", "toggle");
 TerrainPicker::Row(4, "Detail range", "buildingdetail", 1, 1, 64, "SetBuildingDetail", "slider");
+TerrainPicker::Row(4, "Shape lighting", "shapelight", 1, 0, 1, "SetShapeLight", "toggle");
+TerrainPicker::Row(4, "Shape sky fill", "shapeskyfill", 0.1, 0, 3, "SetShapeSkyFill", "slider");
+TerrainPicker::Row(4, "Shape sheen", "shapespec", 0.1, 0, 3, "SetShapeSpec", "slider");
+TerrainPicker::Row(4, "Shape rim light", "shaperim", 0.05, 0, 1, "SetShapeRim", "slider");
 TerrainPicker::Row(5, "Bloom", "bloom", 0.1, 0, 4, "SetBloom", "slider");
 TerrainPicker::Row(5, "Bloom per effect", "fxopen", 1, 0, 0, "", "open");
 $TerrainPicker::FxOpenRow = $TerrainPicker::Rows - 1;
@@ -101,6 +105,8 @@ TerrainPicker::Row(5, "Ambient occlusion", "ao", 0.1, 0, 2, "SetAo", "slider");
 TerrainPicker::Row(5, "AO radius", "aoradius", 0.25, 0.25, 5, "SetAoRadius", "slider");
 TerrainPicker::Row(5, "Sun shadows", "sunshadow", 0.1, 0, 1, "SetSunShadow", "slider");
 TerrainPicker::Row(5, "AO debug", "aodebug", 1, 0, 2, "SetAoDebug", "slider");
+TerrainPicker::Row(5, "Sun shafts", "sunshafts", 0.05, 0, 1, "SetSunShafts", "slider");
+TerrainPicker::Row(5, "Soft particles", "softparticles", 0.05, 0, 3, "SetSoftParticles", "slider");
 TerrainPicker::Row(6, "Tone curve", "tonecurve", 0.05, 0, 1, "SetToneCurve", "slider");
 TerrainPicker::Row(6, "Colour grade", "grade", 1, 0, 0, "", "cycle");
 TerrainPicker::Row(6, "Grade strength", "gradestrength", 0.05, 0, 1, "SetGradeStrength", "slider");
@@ -169,6 +175,12 @@ TerrainPicker::About("buildinglamps", 1, "Indoor highlights from the lamps nearb
 TerrainPicker::About("buildingnormals", 1, "Lights the relief from the map's sun; off lights it from the top left.");
 TerrainPicker::About("antitile", 1, "Breaks up the visible repeat of large building textures.");
 TerrainPicker::About("buildingdetail", 1, "Keeps building detail further out, so indoor light does not flip as you move.");
+TerrainPicker::About("shapelight", 1, "Per-pixel lighting on players, turrets and vehicles; off uses stock vertex lighting.");
+TerrainPicker::About("shapeskyfill", 100, "Sky and ground hemisphere fill on shapes, matched to the live sky tint.");
+TerrainPicker::About("shapespec", 100, "Sun specular sheen and sky reflection on metal and painted armour.");
+TerrainPicker::About("shaperim", 100, "Optional subtle silhouette rim light on shapes; 0 is off.");
+TerrainPicker::About("sunshafts", 100, "Subtle crepuscular light rays from the map's sun behind terrain and bases; 0 is off.");
+TerrainPicker::About("softparticles", 1, "Depth fade distance in metres for explosions, trails and jet flames; 0 is off.");
 TerrainPicker::About("bloom", 100, "Glow of lights, screens, fields and weapons, all together.");
 TerrainPicker::About("fxopen", 1, "How strongly each weapon, jet, light and screen glows, one by one.");
 TerrainPicker::About("fxsection", 1, "Fire a weapon, then Seen this game lists what it drew.");
@@ -314,6 +326,13 @@ function TerrainPicker::Text(%i) {
 			return "stock";
 		return %v @ " times";
 	}
+	if (%key == "softparticles") {
+		if (%v == 0)
+			return "off";
+		return %v @ " m";
+	}
+	if (%key == "sunshafts" && %v == 0)
+		return "off";
 	if (%key == "bloomdebug") {
 		if (%v == 1)
 			return "what blooms";
