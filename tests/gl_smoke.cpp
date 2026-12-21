@@ -2800,6 +2800,48 @@ static void testOpenGL() {
 		applySkyLightingInfo(SkyLightingInfo{}, false);
 	}
 
+	// Verify height-grid hill shadows: ridge casts shadow on leeward side, wraps across border, clears overhead,
+	// builds quickly, and shader uniforms exist.
+	{
+		check(ensureGLReady() && gLocHillShadowTex >= 0 && gLocHasHillShadow >= 0 && gLocHillShadow >= 0,
+			"hill shadow uniform locations present in terrain program");
+		std::vector<float> h(257 * 257, 0.0f);
+		for (int y = 0; y < 257; ++y)
+			for (int x = 120; x <= 128; ++x)
+				h[y * 257 + x] = 100.0f;
+		std::vector<uint8_t> sh;
+		const float sunPosX[3] = { 0.894427f, 0.0f, 0.447214f }; // slope 0.5 -> 100 m ridge casts ~200 m (25 sq at 8 m)
+		const float sunNegX[3] = { -0.894427f, 0.0f, 0.447214f };
+		const float sunTop[3] = { 0.0f, 0.0f, 1.0f };
+		LARGE_INTEGER t0, t1, fq;
+		QueryPerformanceFrequency(&fq);
+		QueryPerformanceCounter(&t0);
+		buildHillShadows(h.data(), 8.0f, true, sunPosX, sh);
+		QueryPerformanceCounter(&t1);
+		const double ms = fq.QuadPart > 0 ? (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart : 0.0;
+		// 512x512 samples at grid (sx * 0.5): x=140->sx=280 (sunward), x=110->sx=220 (10 sq leeward), x=40->sx=80 (far lit)
+		const uint8_t vLitPos = sh[256 * kHillShadowSize + 280];
+		const uint8_t vShadPos = sh[256 * kHillShadowSize + 220];
+		const uint8_t vFarPos = sh[256 * kHillShadowSize + 80];
+		buildHillShadows(h.data(), 8.0f, true, sunNegX, sh);
+		const uint8_t vShadNeg = sh[256 * kHillShadowSize + 280];
+		const uint8_t vLitNeg = sh[256 * kHillShadowSize + 220];
+		buildHillShadows(h.data(), 8.0f, true, sunTop, sh);
+		const uint8_t vTop = sh[256 * kHillShadowSize + 220];
+		// Wrap test: ridge at x=2..6 casts shadow onto x=250 (sx=500) with sun from +X.
+		std::fill(h.begin(), h.end(), 0.0f);
+		for (int y = 0; y < 257; ++y)
+			for (int x = 2; x <= 6; ++x)
+				h[y * 257 + x] = 100.0f;
+		buildHillShadows(h.data(), 8.0f, true, sunPosX, sh);
+		const uint8_t vWrap = sh[256 * kHillShadowSize + 500];
+		printf("  hill shadows: build=%.1fms | +X lit=%u shad=%u far=%u | -X lit=%u shad=%u | top=%u | wrap=%u\n",
+			ms, vLitPos, vShadPos, vFarPos, vLitNeg, vShadNeg, vTop, vWrap);
+		check(vLitPos > 240 && vShadPos < 30 && vFarPos > 240 && vLitNeg > 240 && vShadNeg < 30 &&
+			vTop == 255 && vWrap < 30,
+			"hill shadows match sun direction, clear when overhead, and wrap across map border");
+	}
+
 	releaseGLResources();
 	wglMakeCurrent(NULL, NULL);
 	wglDeleteContext(hglrc);

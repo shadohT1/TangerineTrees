@@ -31,6 +31,7 @@
 //  TangerineTrees::SetLighting(0..2)
 //  TangerineTrees::SetSunDir(x, y, z | map)
 //  TangerineTrees::SetSkyLight(0|1 | map|sky)
+//  TangerineTrees::SetHillShadow(0..1)
 //  TangerineTrees::SetSkyBlend(0..1)
 //  TangerineTrees::SetSkyClamp(0|1)
 //  TangerineTrees::SetAtmoFog(0..2)
@@ -228,6 +229,9 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_TEXTURE6                         0x84C6
 #define GL_TEXTURE7                         0x84C7
 #define GL_TEXTURE8                         0x84C8
+#define GL_TEXTURE9                         0x84C9
+#define GL_R8                               0x8229
+#define GL_RED                              0x1903
 #define GL_RGBA32F                          0x8814
 #define GL_ACTIVE_TEXTURE                   0x84E0
 #define GL_CLAMP_TO_EDGE                    0x812F
@@ -1270,6 +1274,81 @@ static void computeSmoothNormalsIndexed(std::vector<DiagVert>& uVerts, const std
 	}
 }
 
+static const int kHillShadowSize = 512;
+
+static float sampleHeightWrapped(const float* h, float gx, float gy, bool yMajor) {
+	// gx, gy stay >= -256 during marching (tMax = 128), so +256 avoids negative truncation and floorf calls.
+	const float px = gx + 256.0f, py = gy + 256.0f;
+	const int ix = (int)px, iy = (int)py;
+	const float fx = px - (float)ix, fy = py - (float)iy;
+	const int x0 = ix & 255, y0 = iy & 255;
+	const int x1 = (ix + 1) & 255, y1 = (iy + 1) & 255;
+	const float* r0 = yMajor ? (h + y0 * 257) : NULL;
+	const float* r1 = yMajor ? (h + y1 * 257) : NULL;
+	const float h00 = yMajor ? r0[x0] : h[x0 * 257 + y0];
+	const float h10 = yMajor ? r0[x1] : h[x1 * 257 + y0];
+	const float h01 = yMajor ? r1[x0] : h[x0 * 257 + y1];
+	const float h11 = yMajor ? r1[x1] : h[x1 * 257 + y1];
+	return (h00 + (h10 - h00) * fx) * (1.0f - fy) + (h01 + (h11 - h01) * fx) * fy;
+}
+
+// Computes soft terrain self-shadows (512x512 R8, 255=lit, 0=shadowed) from the 257x257 height grid.
+// Uses wrapped bilinear heights, a gentle slope bias, Quilez-style penumbra, and early exit above maxH.
+static void buildHillShadows(const float* h, float squareSize, bool yMajor, const float sunDir[3],
+	std::vector<uint8_t>& out) {
+	out.assign((size_t)kHillShadowSize * kHillShadowSize, 255);
+	const float sq = squareSize > 0.001f ? squareSize : 8.0f;
+	const float sx = sunDir[0], sy = sunDir[1], sz = sunDir[2];
+	const float lenSq = sx * sx + sy * sy + sz * sz;
+	if (!isfinite(lenSq) || lenSq < 1e-6f) return;
+	const float inv = 1.0f / sqrtf(lenSq);
+	const float lx = sx * inv, ly = sy * inv;
+	const float lz = sz * inv < 0.04f ? 0.04f : sz * inv; // clamp horizon sun so rays still clear ridges cleanly
+	const float hLen = sqrtf(lx * lx + ly * ly);
+	if (hLen < 1e-4f) return; // straight overhead: no hill shadows
+
+	float maxH = -1e30f;
+	for (int i = 0; i < 257 * 257; ++i) {
+		if (isfinite(h[i]) && h[i] > maxH) maxH = h[i];
+	}
+	if (!isfinite(maxH)) return;
+
+	const float hx = lx / hLen, hy = ly / hLen;
+	const float slopeZ = (lz / hLen) * sq; // vertical metres per horizontal grid square
+	const float bias = 0.04f * sq + 0.15f;
+	const float kPenumbra = 8.0f;
+	const float tMax = 128.0f; // grid squares (1024 m on an 8 m map)
+	const float invSq = 1.0f / sq;
+
+	for (int syi = 0; syi < kHillShadowSize; ++syi) {
+		const float gy = (float)syi * 0.5f;
+		uint8_t* row = &out[(size_t)syi * kHillShadowSize];
+		for (int sxi = 0; sxi < kHillShadowSize; ++sxi) {
+			const float gx = (float)sxi * 0.5f;
+			const float zStart = sampleHeightWrapped(h, gx, gy, yMajor) + bias;
+			if (zStart >= maxH) continue;
+			float vis = 1.0f;
+			float t = 0.75f;
+			while (t <= tMax) {
+				const float rayZ = zStart + slopeZ * t;
+				if (rayZ > maxH) break;
+				const float hz = sampleHeightWrapped(h, gx + hx * t, gy + hy * t, yMajor);
+				const float dz = hz - rayZ;
+				if (dz >= 0.0f) {
+					vis = 0.0f;
+					break;
+				}
+				const float clear = (-dz) * invSq / t * kPenumbra;
+				if (clear < vis) vis = clear;
+				t += 0.75f + t * 0.04f;
+			}
+			const float s = vis < 0.0f ? 0.0f : (vis > 1.0f ? 1.0f : vis);
+			const float sm = s * s * (3.0f - 2.0f * s);
+			row[sxi] = (uint8_t)(sm * 255.0f + 0.5f);
+		}
+	}
+}
+
 // The same normals and concavity for every grid point of the full-detail mesh, once per map, so the terrain pass
 // need not rebuild them each frame. Full-detail squares alternate their diagonal in a checkerboard
 // (TerrainBlock::buildGridMap). h: the block's 257x257 heights. out: 256x256 RGBA (normal, concavity); the grid
@@ -1471,6 +1550,9 @@ static const char* TERRAIN_FRAG_SRC =
 "uniform float uDynBloom;\n"           // bloom strength of what those lights add (bloom.csv row \"lights\"), 0 = no mark
 "uniform vec3 uSkySunMul;\n"           // sky sun colour multiplier (1,1,1 = map's own)
 "uniform vec3 uSkyAmbMul;\n"           // sky ambient colour multiplier (1,1,1 = map's own)
+"uniform sampler2D uHillShadowTex;\n"  // unit 9: 512x512 R8 height-grid hill shadow visibility
+"uniform int uHasHillShadow;\n"
+"uniform float uHillShadow;\n"
 
 "in vec3 vLocalPos;\n"
 "in float vHaze;\n"
@@ -1723,6 +1805,15 @@ static const char* TERRAIN_FRAG_SRC =
 "        }\n"
 "        // Exact Tribes 1.40 lightmap UV (0x005755b0: (grid + 0.5) / 256.0) + display-space base.\n"
 "        vec3 light = texture(uLightMap, (grid + 0.5) / 256.0).rgb;\n"
+"        // Soft height-grid hill shadows (computed once per map/sun). Applied softly so already-dark\n"
+"        // baked valleys are not crushed, and before sky tint so shadows take the sky's ambient hue.\n"
+"        float hillVis = 1.0;\n"
+"        if (uHasHillShadow != 0 && uHillShadow > 0.001) {\n"
+"            hillVis = texture(uHillShadowTex, (grid * 2.0 + 0.5) / 512.0).r;\n"
+"            float lmHillLum = dot(light, vec3(0.299, 0.587, 0.114));\n"
+"            float litArea = smoothstep(0.18, 0.58, lmHillLum);\n"
+"            light *= mix(1.0, mix(0.42, 1.0, hillVis), clamp(uHillShadow, 0.0, 1.0) * litArea);\n"
+"        }\n"
 "        // Sky-driven sun/ambient colour (capped <= map brightness on CPU; 1,1,1 when map's own).\n"
 "        // Applied before dynAdd so moving flag/disc lights still stand out in dusk and night skies.\n"
 "        {\n"
@@ -1805,7 +1896,7 @@ static const char* TERRAIN_FRAG_SRC =
 "            vec3 H = (dot(lv, lv) > 1e-6) ? normalize(lv) : Nmacro;\n"
 "\n"
 "            float lmLum = dot(light, vec3(0.299, 0.587, 0.114));\n"
-"            float sunVis = smoothstep(0.20, 0.65, lmLum);\n"
+"            float sunVis = smoothstep(0.20, 0.65, lmLum) * mix(1.0, hillVis, clamp(uHillShadow, 0.0, 1.0));\n"
 "            float ndlMacro = max(dot(Nmacro, L), 0.0);\n"
 "\n"
 "            // Strictly zero-mean tangent-plane micro-relief in linear light:\n"
@@ -2155,6 +2246,7 @@ static const GLuint TEX_ID_AO_DEPTH = 0x5454000Eu;  // copy of the 3D view's dep
 static const GLuint TEX_ID_AO_A = 0x5454000Fu;      // ambient occlusion (r) and its distance (g, b), then blurred
 static const GLuint TEX_ID_AO_B = 0x54540010u;      // ambient occlusion's half-blurred step
 static const GLuint TEX_ID_LUT = 0x54540011u;       // the colour grade's look-up table, as its strip image
+static const GLuint TEX_ID_HILLSHADOW = 0x54540012u; // 512x512 R8 height-grid hill shadows
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -2630,6 +2722,7 @@ static GLint gLocPicmip = -1;
 static GLint gLocSaturation = -1;
 static GLint gLocDynCount = -1, gLocDynPos = -1, gLocDynCol = -1, gLocDynBloom = -1;
 static GLint gLocSkySunMul = -1, gLocSkyAmbMul = -1;
+static GLint gLocHillShadowTex = -1, gLocHasHillShadow = -1, gLocHillShadow = -1;
 static GLint gLocShadowLift = -1;
 static GLint gLocMist = -1;
 static GLint gLocMapNormals = -1;
@@ -2709,6 +2802,12 @@ static float gMistFade[2] = { 0.0f, 0.0f }; // world heights, one pair per map
 static uint64_t gMistEpoch = 0;       // gCacheEpoch gMistFade was computed for (0 = none)
 static uint64_t gMapNormalsEpoch = 0; // gCacheEpoch the per-map normals texture was built for (0 = none)
 static const void* gMapNormalsBlock = NULL;
+static float gHillShadow = 0.6f; // TangerineTrees::SetHillShadow(0..1)
+static uint64_t gHillShadowEpoch = 0;
+static const void* gHillShadowBlock = NULL;
+static int gHillShadowSq = 0;
+static float gHillShadowSun[3] = { 0.0f, 0.0f, 0.0f };
+static double gHillShadowBuildMs = 0.0;
 enum { BackdropPending, BackdropDone, BackdropUsed };
 static int gBackdrop = BackdropPending; // Pending at frame start, Done before the first building or terrain, Used after terrain
 static size_t gVboCapacityVerts = 0;
@@ -2853,6 +2952,9 @@ static void resetGLHandlesForNewContext() {
 	gMistDist = 0.0f;
 	gMapNormalsEpoch = 0;
 	gMapNormalsBlock = NULL;
+	gHillShadowEpoch = 0;
+	gHillShadowBlock = NULL;
+	gHillShadowSq = 0;
 	gSkyPbo[0] = gSkyPbo[1] = 0;
 	gSkyPboPrimed[0] = gSkyPboPrimed[1] = false;
 	gSkyPboIdx = 0;
@@ -2899,6 +3001,7 @@ static void releaseGLResources() {
 			glDeleteTextures(1, &TEX_ID_SCENE);
 		}
 		if (gMapNormalsEpoch) glDeleteTextures(1, &TEX_ID_MAPNORMALS);
+		if (gHillShadowEpoch) glDeleteTextures(1, &TEX_ID_HILLSHADOW);
 		if (gFxaaProg) glfn.glDeleteProgram(gFxaaProg);
 		if (gSharpProg) glfn.glDeleteProgram(gSharpProg);
 		if (gBloomProg) glfn.glDeleteProgram(gBloomProg);
@@ -3048,12 +3151,17 @@ static bool ensureGLReady() {
 	gLocDynBloom = glfn.glGetUniformLocation(gTerrainProg, "uDynBloom");
 	gLocSkySunMul = glfn.glGetUniformLocation(gTerrainProg, "uSkySunMul");
 	gLocSkyAmbMul = glfn.glGetUniformLocation(gTerrainProg, "uSkyAmbMul");
+	gLocHillShadowTex = glfn.glGetUniformLocation(gTerrainProg, "uHillShadowTex");
+	gLocHasHillShadow = glfn.glGetUniformLocation(gTerrainProg, "uHasHillShadow");
+	gLocHillShadow = glfn.glGetUniformLocation(gTerrainProg, "uHillShadow");
 	{
 		GLint prevProg = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
 		glfn.glUseProgram(gTerrainProg);
 		if (gLocSkySunMul >= 0) glfn.glUniform3f(gLocSkySunMul, 1.0f, 1.0f, 1.0f);
 		if (gLocSkyAmbMul >= 0) glfn.glUniform3f(gLocSkyAmbMul, 1.0f, 1.0f, 1.0f);
+		if (gLocHasHillShadow >= 0) glfn.glUniform1i(gLocHasHillShadow, 0);
+		if (gLocHillShadow >= 0) glfn.glUniform1f(gLocHillShadow, 0.0f);
 		glfn.glUseProgram((GLuint)prevProg);
 	}
 	gLocShadowLift = glfn.glGetUniformLocation(gTerrainProg, "uShadowLift");
@@ -5018,6 +5126,32 @@ static void uploadMapNormals(const void* block, int squareSize) {
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 }
 
+// Computes and uploads the 512x512 R8 hill-shadow texture once per map or sun direction change.
+static void uploadHillShadows(const void* block, int squareSize, const float sunDir[3]) {
+	LARGE_INTEGER t0, t1, freq;
+	QueryPerformanceFrequency(&freq);
+	QueryPerformanceCounter(&t0);
+	const float* src = (const float*)((const char*)block + 0x18);
+	std::vector<float> h(src, src + 257 * 257);
+	for (float& v : h) if (!isfinite(v)) v = 0.0f;
+	std::vector<uint8_t> tex;
+	buildHillShadows(h.data(), (float)squareSize, kHeightsYMajor, sunDir, tex);
+	ScopedGlUploadState guard;
+	glfn.glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, TEX_ID_HILLSHADOW);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, kHillShadowSize, kHillShadowSize, 0, GL_RED, GL_UNSIGNED_BYTE, tex.data());
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+	gHillShadowEpoch = gCacheEpoch;
+	gHillShadowBlock = block;
+	gHillShadowSq = squareSize;
+	memcpy(gHillShadowSun, sunDir, sizeof(gHillShadowSun));
+	QueryPerformanceCounter(&t1);
+	gHillShadowBuildMs = freq.QuadPart > 0 ? (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart : 0.0;
+}
+
 // Terrain drop (TangerineTrees::SetTerrainDrop): where the ground rises a little through a building's floor, the line
 // where they cross flickers as the view moves. At the Raindance bridge's south end (expbridge, deck at local z 0.5) the
 // full-detail ground pokes up to 14 cm through the deck over about 37 m² of shallow slope. 1.40's terrain heights shift by
@@ -5214,6 +5348,16 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	// The indexed path reads normals from the per-map texture instead of rebuilding them each frame.
 	if (useIndexed && (gMapNormalsEpoch != gCacheEpoch || gMapNormalsBlock != block)) uploadMapNormals(block, squareSize);
 	const bool mapNormals = useIndexed && needSmoothNormals && gMapNormalsEpoch != 0; // else flat, as before
+	float effSunNow[3];
+	bool effSunReal = false;
+	pickEffectiveSunDir(effSunNow, effSunReal);
+	const bool wantHillShadow = (gMode == 5 && gHillShadow > 0.001f);
+	if (wantHillShadow) {
+		const float sDot = effSunNow[0] * gHillShadowSun[0] + effSunNow[1] * gHillShadowSun[1] + effSunNow[2] * gHillShadowSun[2];
+		if (gHillShadowEpoch != gCacheEpoch || gHillShadowBlock != block || gHillShadowSq != squareSize || sDot < 0.9995f)
+			uploadHillShadows(block, squareSize, effSunNow);
+	}
+	const bool hillShadowOn = wantHillShadow && gHillShadowEpoch != 0;
 
 	gVerts.clear();
 	gVertIds.clear();
@@ -5474,12 +5618,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	if (gLocDetailStrength >= 0) glfn.glUniform1f(gLocDetailStrength, gDetailStrength);
 	if (gLocNormalStrength >= 0) glfn.glUniform1f(gLocNormalStrength, gNormalStrength);
 	if (gLocLightingStrength >= 0) glfn.glUniform1f(gLocLightingStrength, gLightingStrength);
-	{
-		float effSun[3];
-		bool sunReal = false;
-		pickEffectiveSunDir(effSun, sunReal);
-		if (gLocSunDir >= 0) glfn.glUniform3f(gLocSunDir, effSun[0], effSun[1], effSun[2]);
-	}
+	if (gLocSunDir >= 0) glfn.glUniform3f(gLocSunDir, effSunNow[0], effSunNow[1], effSunNow[2]);
 	if (gLocSkySunMul >= 0) glfn.glUniform3f(gLocSkySunMul, gSkyLightSunMul[0], gSkyLightSunMul[1], gSkyLightSunMul[2]);
 	if (gLocSkyAmbMul >= 0) glfn.glUniform3f(gLocSkyAmbMul, gSkyLightAmbMul[0], gSkyLightAmbMul[1], gSkyLightAmbMul[2]);
 	if (gLocViewportOrigin >= 0) glfn.glUniform2f(gLocViewportOrigin, (float)vp[0], (float)vp[1]);
@@ -5550,6 +5689,16 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	}
 	if (gLocMapNormals >= 0) glfn.glUniform1i(gLocMapNormals, 8);
 	if (gLocHasMapNormals >= 0) glfn.glUniform1i(gLocHasMapNormals, mapNormals ? 1 : 0);
+	GLint prevTex9 = 0, prevSampler9 = 0;
+	if (hillShadowOn) {
+		glfn.glActiveTexture(GL_TEXTURE9);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex9);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_HILLSHADOW);
+		if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler9); if (prevSampler9) glfn.glBindSampler(9, 0); }
+	}
+	if (gLocHillShadowTex >= 0) glfn.glUniform1i(gLocHillShadowTex, 9);
+	if (gLocHasHillShadow >= 0) glfn.glUniform1i(gLocHasHillShadow, hillShadowOn ? 1 : 0);
+	if (gLocHillShadow >= 0) glfn.glUniform1f(gLocHillShadow, hillShadowOn ? gHillShadow : 0.0f);
 
 	glfn.glBindVertexArray(gVao);
 	glfn.glBindBuffer(GL_ARRAY_BUFFER, gVbo);
@@ -5582,6 +5731,12 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 		glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex8);
 		if (prevSampler8) glfn.glBindSampler(8, (GLuint)prevSampler8);
 		if (gLocHasMapNormals >= 0) glfn.glUniform1i(gLocHasMapNormals, 0); // drawMist reuses the program
+	}
+	if (hillShadowOn) {
+		glfn.glActiveTexture(GL_TEXTURE9);
+		glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex9);
+		if (prevSampler9) glfn.glBindSampler(9, (GLuint)prevSampler9);
+		if (gLocHasHillShadow >= 0) glfn.glUniform1i(gLocHasHillShadow, 0);
 	}
 	prepareMist(block, tm[11], (gMode == 5 && gHasSkyTex) ? trsVisDist : 0.0f);
 
@@ -7705,6 +7860,14 @@ static const char* __cdecl cmdSetSunShadow(void*, int, int argc, const char** ar
 	return "True";
 }
 
+static const char* __cdecl cmdSetHillShadow(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1.0f) return "False";
+	gHillShadow = v;
+	print("TangerineTrees: hill shadows = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
 static const char* __cdecl cmdSetAoRadius(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.25f || v > 5.0f) return "False";
@@ -8260,6 +8423,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "ao") v = gAo;
 	else if (key == "aoradius") v = gAoRadius;
 	else if (key == "sunshadow") v = gSunShadow;
+	else if (key == "hillshadow") v = gHillShadow;
 	else if (key == "aodebug") v = (float)gAoDebug;
 	else if (key == "buildings") v = gBldEnabled ? 1.0f : 0.0f;
 	else if (key == "buildingrelief") v = gBldRelief;
@@ -8321,6 +8485,7 @@ static void resetToDefaults() {
 	gAo = 0.0f;
 	gAoRadius = 1.5f;
 	gSunShadow = 0.0f;
+	gHillShadow = 0.6f;
 	gAoBias = 0.5f;
 	gAoDebug = 0;
 	gToneCurve = 0.0f;
@@ -8422,6 +8587,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("ao", gAo, 0.0f, 2.0f);
 	tryFloat("aoradius", gAoRadius, 0.25f, 5.0f);
 	tryFloat("sunshadow", gSunShadow, 0.0f, 1.0f);
+	tryFloat("hillshadow", gHillShadow, 0.0f, 1.0f);
 	tryFloat("tonecurve", gToneCurve, 0.0f, 1.0f);
 	tryFloat("gradestrength", gGradeStrength, 0.0f, 1.0f);
 	{
@@ -8554,6 +8720,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (gAo > 0.0f) fprintf(fp, "Ao=%.2f\n", gAo);
 	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.2f\n", gAoRadius);
 	if (gSunShadow > 0.0f) fprintf(fp, "SunShadow=%.2f\n", gSunShadow);
+	if (fabsf(gHillShadow - 0.6f) > 1e-3f) fprintf(fp, "HillShadow=%.2f\n", gHillShadow);
 	if (gToneCurve > 0.0f) fprintf(fp, "ToneCurve=%.2f\n", gToneCurve);
 	if (gGrade > 0 && gGrade <= (int)gLutNames.size()) fprintf(fp, "Grade=%s\n", gLutNames[gGrade - 1].c_str());
 	if (fabsf(gGradeStrength - 1.0f) > 1e-3f) fprintf(fp, "GradeStrength=%.2f\n", gGradeStrength);
@@ -8698,11 +8865,12 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 			snprintf(line, sizeof(line), "  Buildings loading: not started");
 		print("%s", line);
 	}
-	snprintf(line, sizeof(line), "  Sky light: %s | active=%s w=%.2f | sunMul=(%.2f,%.2f,%.2f) ambMul=(%.2f,%.2f,%.2f)%s",
+	snprintf(line, sizeof(line), "  Sky light: %s | active=%s w=%.2f | sunMul=(%.2f,%.2f,%.2f) ambMul=(%.2f,%.2f,%.2f)%s | hillShadow=%.2f (%s, %.1fms)",
 		gSkyLightEnabled ? "on" : "off", gSkyLightActive ? "yes" : "no", gSkyLightWeight,
 		gSkyLightSunMul[0], gSkyLightSunMul[1], gSkyLightSunMul[2],
 		gSkyLightAmbMul[0], gSkyLightAmbMul[1], gSkyLightAmbMul[2],
-		gCustomSunDirSet ? " | sunDir=custom" : (*gPlanetShadows ? " | sunDir=map" : (gSkyLightActive ? " | sunDir=sky" : " | sunDir=default")));
+		gCustomSunDirSet ? " | sunDir=custom" : (*gPlanetShadows ? " | sunDir=map" : (gSkyLightActive ? " | sunDir=sky" : " | sunDir=default")),
+		gHillShadow, gHillShadowEpoch ? "512x512" : "pending", gHillShadowBuildMs);
 	print("%s", line);
 	gStructDraws[0] = gStructDraws[1] = gShapeDraws[0] = gShapeDraws[1] = 0;
 	return "True";
@@ -8752,6 +8920,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetAo", cmdSetAo, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoRadius", cmdSetAoRadius, 0);
 	addCommand(console, 0, "TangerineTrees::SetSunShadow", cmdSetSunShadow, 0);
+	addCommand(console, 0, "TangerineTrees::SetHillShadow", cmdSetHillShadow, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoDebug", cmdSetAoDebug, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoBias", cmdSetAoBias, 0);
 	addCommand(console, 0, "TangerineTrees::SetToneCurve", cmdSetToneCurve, 0);

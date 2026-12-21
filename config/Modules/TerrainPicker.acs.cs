@@ -74,6 +74,7 @@ TerrainPicker::Row(1, "Normal maps", "normals", 0.05, 0, 2, "SetNormals", "slide
 TerrainPicker::Row(1, "Lighting", "lighting", 0.05, 0, 2, "SetLighting", "slider");
 TerrainPicker::Row(1, "Valley shading", "occlusion", 0.05, 0, 2, "SetOcclusion", "slider");
 TerrainPicker::Row(1, "Sky fill", "skyambient", 0.02, 0, 1, "SetSkyAmbient", "slider");
+TerrainPicker::Row(1, "Hill shadows", "hillshadow", 0.05, 0, 1, "SetHillShadow", "slider");
 TerrainPicker::Row(1, "Ground drop", "terraindrop", 0.01, 0, 0.5, "SetTerrainDrop", "slider");
 TerrainPicker::Row(2, "Slope facets", "facets", 0.05, 0, 2, "SetFacets", "slider");
 TerrainPicker::Row(2, "Fold lines", "edges", 0.05, 0, 2, "SetEdges", "slider");
@@ -152,6 +153,7 @@ TerrainPicker::About("normals", 100, "Depth of the bumps and cracks in the groun
 TerrainPicker::About("lighting", 100, "Sun highlights and small shadows on the ground's surface.");
 TerrainPicker::About("occlusion", 100, "Darkens valleys and hollows and brightens ridges.");
 TerrainPicker::About("skyambient", 100, "Light from the sky filling in shadowed slopes.");
+TerrainPicker::About("hillshadow", 100, "Soft shadows cast by hills, built from the map's height grid.");
 TerrainPicker::About("terraindrop", 100, "Lowers the ground a little so building floors stop flickering through it.");
 TerrainPicker::About("facets", 100, "Shades each ground triangle flat, for a low-poly look.");
 TerrainPicker::About("edges", 100, "Draws the folds between ground triangles.");
