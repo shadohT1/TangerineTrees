@@ -2994,7 +2994,7 @@ static void testOpenGL() {
 		};
 
 		unsigned char pxC[3] = {}, pxE[3] = {}, pxVc[3] = {}, pxVe[3] = {};
-		const bool specDefOk = fabsf(gShapeSpec - 1.5f) < 1e-3f;
+		const bool specDefOk = fabsf(gShapeSpec - 1.0f) < 1e-3f;
 		gShapeSpec = 0.0f;
 		const bool ok = drawQuadAt(1, 2, 0, 0, 1, pxC, pxE);
 		drawQuadAt(2, 2, 0, 0, 1, pxVc, pxVe);
@@ -3028,24 +3028,24 @@ static void testOpenGL() {
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, silver);
 			gShapeSkyFill = 0.0f; gShapeRim = 0.0f;
 			gShapeSpec = 0.0f; drawQuadAt(1, 1, 0, 0, 1, s0, s0e); drawQuadAt(1, 1, 0, 0, -1, b0, b0e);
-			gShapeSpec = 1.5f; drawQuadAt(1, 1, 0, 0, 1, s1, s1e); drawQuadAt(1, 1, 0, 0, -1, b1, b1e);
+			gShapeSpec = 1.0f; drawQuadAt(1, 1, 0, 0, 1, s1, s1e); drawQuadAt(1, 1, 0, 0, -1, b1, b1e);
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, redPaint);
 			gShapeSpec = 0.0f; drawQuadAt(1, 1, 0, 0, 1, r0, r0e);
-			gShapeSpec = 1.5f; drawQuadAt(1, 1, 0, 0, 1, r1, r1e);
+			gShapeSpec = 1.0f; drawQuadAt(1, 1, 0, 0, 1, r1, r1e);
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, dark);
 			gShapeSpec = 0.0f; drawQuadAt(1, 1, 0, 0, 1, d0, d0e);
-			gShapeSpec = 1.5f; drawQuadAt(1, 1, 0, 0, 1, d1, d1e);
+			gShapeSpec = 1.0f; drawQuadAt(1, 1, 0, 0, 1, d1, d1e);
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
 			glDisable(GL_LIGHT0);
 			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(-10, 10, -10, 10, -10, 10);
 			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
-			gShapeSkyFill = 1.5f; gShapeSpec = 1.5f;
+			gShapeSkyFill = 1.0f; gShapeSpec = 1.0f;
 			printf("  shape spec (def=%d): silver %u->%u (d=%d) red=(%u,%u,%u)->(%u,%u,%u) back=%u->%u dark=%u->%u\n",
 				(int)specDefOk, s0[0], s1[0], (int)s1[0] - (int)s0[0],
 				r0[0], r0[1], r0[2], r1[0], r1[1], r1[2], b0[0], b1[0], d0[0], d1[0]);
 			check(specDefOk && (int)s1[0] > (int)s0[0] + 50 && (int)r1[0] > (int)r0[0] + 40 &&
 				(int)r1[0] > (int)r1[1] + 40 && b1[0] == b0[0] && d1[0] == d0[0],
-				"Shape specular: defaults to 1.5, gleams on silver and painted red armor, leaves back and dark undersuit matte");
+				"Shape specular: defaults to 1.0, gleams on silver and painted red armor, leaves back and dark undersuit matte");
 		}
 
 		// Sky fill luminance neutrality & hemisphere tinting under pure ambient (cool blue sky tint).
@@ -3071,7 +3071,7 @@ static void testOpenGL() {
 			gShapeSkyFill = 2.0f;
 			drawQuadAt(1, 0, 0, 1, 0, up2, upE);
 			drawQuadAt(1, 0, 0, -1, 0, dn2, dnE);
-			gShapeSkyFill = 1.5f;
+			gShapeSkyFill = 1.0f;
 			auto lumOf = [](const unsigned char p[3]) { return 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]; };
 			const float lUp = lumOf(upC), lDn = lumOf(dnC), lStock = lumOf(stC);
 			const float lMean = 0.5f * (lUp + lDn);
@@ -3087,7 +3087,7 @@ static void testOpenGL() {
 		// Rim light: default off (0.0), and brightens grazing normal when turned on.
 		{
 			resetToDefaults();
-			const bool defOff = (gShapeRim == 0.0f && gShapeLight && fabsf(gShapeSkyFill - 1.5f) < 1e-4f);
+			const bool defOff = (gShapeRim == 0.0f && gShapeLight && fabsf(gShapeSkyFill - 1.0f) < 1e-4f);
 			gViewRot[6] = 0.0f; gViewRot[7] = 1.0f; gViewRot[8] = 0.0f;
 			const GLfloat ambRim[4] = { 0.30f, 0.30f, 0.30f, 1.0f };
 			glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambRim);

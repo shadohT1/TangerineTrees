@@ -2707,7 +2707,8 @@ static const char* SHAPE_MAIN_SRC =
 "            float a = rough * rough;\n"
 "            float p = max(2.0 / max(a * a, 1e-4) - 2.0, 1.0);\n"
 "            vec3 paintF0 = mix(vec3(0.085), base.rgb * 0.35 + vec3(0.055), sat);\n"
-"            vec3 F0 = mix(paintF0, base.rgb, metal * 0.75);\n"
+"            vec3 metalF0 = min(base.rgb * 0.58, vec3(0.36));\n"
+"            vec3 F0 = mix(paintF0, metalF0, metal);\n"
 "            vec3 amb = gl_LightModel.ambient.rgb;\n"
 "            vec3 diff = vec3(0.0);\n"
 "            vec3 specSum = vec3(0.0);\n"
@@ -2739,17 +2740,19 @@ static const char* SHAPE_MAIN_SRC =
 "                float lobe = ((p + 2.0) / 8.0) * pow(nh, p) * ndl;\n"
 "                specSum += gl_LightSource[i].diffuse.rgb * (att * lobe) * F;\n"
 "            }\n"
-"            specSum = specSum / (1.0 + specSum * 1.35);\n"
 "            if (uSkyRefl > 0.001) {\n"
 "                vec3 R = reflect(-V, Np);\n"
 "                float nv = max(dot(Np, V), 0.0);\n"
 "                vec3 Fv = F0 + (1.0 - F0) * pow(1.0 - nv, 5.0);\n"
 "                vec3 skyTop = textureLod(uSkyTex, vec2(0.5, 0.84), 6.0).rgb;\n"
 "                float upW = smoothstep(-0.1, 0.45, dot(R, uUpEye));\n"
-"                float envLit = smoothstep(0.05, 0.40, dot(amb + diff, vec3(0.299, 0.587, 0.114)));\n"
-"                specSum += skyTop * Fv * mix(0.45, 1.0, metal) * upW * envLit * (0.42 * uSkyRefl);\n"
+"                float envLum = dot(amb + diff, vec3(0.299, 0.587, 0.114));\n"
+"                float envLit = smoothstep(0.05, 0.40, envLum) * min(envLum * 1.25, 1.0);\n"
+"                specSum += skyTop * Fv * mix(0.40, 0.65, metal) * upW * envLit * (0.20 * uSkyRefl);\n"
 "            }\n"
-"            col.rgb = min(col.rgb + specSum * (uShapeSpec * mask * vVertCol.rgb), vec3(1.0));\n"
+"            vec3 totalSpec = specSum * uShapeSpec;\n"
+"            totalSpec = totalSpec / (1.0 + totalSpec * 1.15);\n"
+"            col.rgb = min(col.rgb + totalSpec * (mask * vVertCol.rgb), vec3(1.0));\n"
 "        }\n"
 "    }\n"
 "    vec4 haze = uHasHaze > 0.5 ? texture(uHaze, vHazeUv) : vec4(0.0);\n"
@@ -2786,8 +2789,8 @@ static GLint gLocShapeSkyWeight = -1, gLocShapeVpOrigin = -1, gLocShapeVpSize = 
 	gLocShapeLightMode = -1, gLocShapeLightMask = -1, gLocShapeSkyFill = -1,
 	gLocShapeSkyAmbTint = -1, gLocShapeSpec = -1, gLocShapeSkyRefl = -1, gLocShapeRim = -1;
 static bool gShapeLight = true;    // TangerineTrees::SetShapeLight(0|1)
-static float gShapeSkyFill = 1.5f; // TangerineTrees::SetShapeSkyFill(0..3)
-static float gShapeSpec = 1.5f;    // TangerineTrees::SetShapeSpec(0..3)
+static float gShapeSkyFill = 1.0f; // TangerineTrees::SetShapeSkyFill(0..3)
+static float gShapeSpec = 1.0f;    // TangerineTrees::SetShapeSpec(0..3)
 static float gShapeRim = 0.0f;     // TangerineTrees::SetShapeRim(0..1), off by default
 static unsigned gShapeMatUploaded = 0; // gMatCode is in the shape program when it matches gMatVersion
 static GLuint gStructProg = 0;
@@ -8808,8 +8811,8 @@ static void resetToDefaults() {
 	gBldNormals = true;
 	gBldDetailRange = 6.0f;
 	gShapeLight = true;
-	gShapeSkyFill = 1.5f;
-	gShapeSpec = 1.5f;
+	gShapeSkyFill = 1.0f;
+	gShapeSpec = 1.0f;
 	gShapeRim = 0.0f;
 	gSunDir[0] = -0.6124f;
 	gSunDir[1] = 0.3536f;
@@ -9048,8 +9051,8 @@ static bool savePrefsToFile(const std::string& path) {
 	if (!gBldNormals) fprintf(fp, "BuildingNormals=false\n");
 	if (fabsf(gBldDetailRange - 6.0f) > 1e-3f) fprintf(fp, "BuildingDetail=%.2f\n", gBldDetailRange);
 	if (!gShapeLight) fprintf(fp, "ShapeLight=false\n");
-	if (fabsf(gShapeSkyFill - 1.5f) > 1e-3f) fprintf(fp, "ShapeSkyFill=%.2f\n", gShapeSkyFill);
-	if (fabsf(gShapeSpec - 1.5f) > 1e-3f) fprintf(fp, "ShapeSpec=%.2f\n", gShapeSpec);
+	if (fabsf(gShapeSkyFill - 1.0f) > 1e-3f) fprintf(fp, "ShapeSkyFill=%.2f\n", gShapeSkyFill);
+	if (fabsf(gShapeSpec - 1.0f) > 1e-3f) fprintf(fp, "ShapeSpec=%.2f\n", gShapeSpec);
 	if (gShapeRim > 0.0f) fprintf(fp, "ShapeRim=%.2f\n", gShapeRim);
 	if (gCustomSunDirSet)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
