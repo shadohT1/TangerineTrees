@@ -2931,7 +2931,8 @@ static void testOpenGL() {
 	// and SetShapeLight(0) / lightMode=2 stock vertex parity.
 	{
 		check(ensureGLReady() && gLocShapeLightMode >= 0 && gLocShapeLightMask >= 0 &&
-			gLocShapeSkyFill >= 0 && gLocShapeSkyAmbTint >= 0 && gLocShapeRim >= 0,
+			gLocShapeSkyFill >= 0 && gLocShapeSkyAmbTint >= 0 && gLocShapeSpec >= 0 &&
+			gLocShapeSkyRefl >= 0 && gLocShapeRim >= 0,
 			"GL ready and per-pixel shape light uniforms present");
 		glViewport(0, 0, 128, 128);
 		glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(-10, 10, -10, 10, -10, 10);
@@ -2993,12 +2994,59 @@ static void testOpenGL() {
 		};
 
 		unsigned char pxC[3] = {}, pxE[3] = {}, pxVc[3] = {}, pxVe[3] = {};
+		const bool specDefOk = fabsf(gShapeSpec - 1.5f) < 1e-3f;
+		gShapeSpec = 0.0f;
 		const bool ok = drawQuadAt(1, 2, 0, 0, 1, pxC, pxE);
 		drawQuadAt(2, 2, 0, 0, 1, pxVc, pxVe);
 		printf("  shape point light mid-quad: ok=%d perPixel=(%u vs corner %u, d=%d) vertex=(%u vs %u)\n",
 			(int)ok, pxC[0], pxE[0], (int)pxC[0] - (int)pxE[0], pxVc[0], pxVe[0]);
 		check(ok && (int)pxC[0] > (int)pxE[0] + 100 && abs((int)pxVc[0] - (int)pxVe[0]) <= 2,
 			"Shape per-pixel light: close point light illuminates mid-triangle far brighter than corners");
+
+		// Specular/metallic sheen: silver plate facing sun+view gains crisp highlight, dark undersuit stays matte,
+		// and back-facing surface in shadow gets zero specular.
+		{
+			glDisable(GL_LIGHT1); glEnable(GL_LIGHT0);
+			const GLfloat ambSp[4] = { 0.15f, 0.15f, 0.15f, 1.0f };
+			const GLfloat dPos[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+			const GLfloat dDiff[4] = { 0.70f, 0.70f, 0.70f, 1.0f };
+			const GLfloat dAmb[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambSp);
+			glLightfv(GL_LIGHT0, GL_POSITION, dPos);
+			glLightfv(GL_LIGHT0, GL_DIFFUSE, dDiff);
+			glLightfv(GL_LIGHT0, GL_AMBIENT, dAmb);
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-1, 1, -1, 1, 1, 100);
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity(); glTranslatef(0, 0, -5);
+			const unsigned char silver[4] = { 160, 160, 160, 255 };
+			const unsigned char redPaint[4] = { 140, 20, 20, 255 };
+			const unsigned char dark[4] = { 15, 15, 15, 255 };
+			unsigned char s0[3] = {}, s0e[3] = {}, s1[3] = {}, s1e[3] = {};
+			unsigned char r0[3] = {}, r0e[3] = {}, r1[3] = {}, r1e[3] = {};
+			unsigned char b0[3] = {}, b0e[3] = {}, b1[3] = {}, b1e[3] = {};
+			unsigned char d0[3] = {}, d0e[3] = {}, d1[3] = {}, d1e[3] = {};
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, silver);
+			gShapeSkyFill = 0.0f; gShapeRim = 0.0f;
+			gShapeSpec = 0.0f; drawQuadAt(1, 1, 0, 0, 1, s0, s0e); drawQuadAt(1, 1, 0, 0, -1, b0, b0e);
+			gShapeSpec = 1.5f; drawQuadAt(1, 1, 0, 0, 1, s1, s1e); drawQuadAt(1, 1, 0, 0, -1, b1, b1e);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, redPaint);
+			gShapeSpec = 0.0f; drawQuadAt(1, 1, 0, 0, 1, r0, r0e);
+			gShapeSpec = 1.5f; drawQuadAt(1, 1, 0, 0, 1, r1, r1e);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, dark);
+			gShapeSpec = 0.0f; drawQuadAt(1, 1, 0, 0, 1, d0, d0e);
+			gShapeSpec = 1.5f; drawQuadAt(1, 1, 0, 0, 1, d1, d1e);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+			glDisable(GL_LIGHT0);
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(-10, 10, -10, 10, -10, 10);
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			gShapeSkyFill = 1.0f; gShapeSpec = 1.5f;
+			printf("  shape spec (def=%d): silver %u->%u (d=%d) red=(%u,%u,%u)->(%u,%u,%u) back=%u->%u dark=%u->%u\n",
+				(int)specDefOk, s0[0], s1[0], (int)s1[0] - (int)s0[0],
+				r0[0], r0[1], r0[2], r1[0], r1[1], r1[2], b0[0], b1[0], d0[0], d1[0]);
+			check(specDefOk && (int)s1[0] > (int)s0[0] + 50 && (int)r1[0] > (int)r0[0] + 40 &&
+				(int)r1[0] > (int)r1[1] + 40 && b1[0] == b0[0] && d1[0] == d0[0],
+				"Shape specular: defaults to 1.5, gleams on silver and painted red armor, leaves back and dark undersuit matte");
+		}
 
 		// Sky fill luminance neutrality & hemisphere tinting under pure ambient (cool blue sky tint).
 		{
@@ -3014,7 +3062,7 @@ static void testOpenGL() {
 			li.mapSunColor[0] = li.mapSunColor[1] = li.mapSunColor[2] = 0.7f;
 			li.mapAmbientColor[0] = li.mapAmbientColor[1] = li.mapAmbientColor[2] = 0.25f;
 			applySkyLightingInfo(li, true);
-			gShapeSkyFill = 1.0f; gShapeRim = 0.0f;
+			gShapeSkyFill = 1.0f; gShapeSpec = 0.0f; gShapeRim = 0.0f;
 			unsigned char upC[3] = {}, upE[3] = {}, dnC[3] = {}, dnE[3] = {}, stC[3] = {}, stE[3] = {};
 			drawQuadAt(1, 0, 0, 1, 0, upC, upE);
 			drawQuadAt(1, 0, 0, -1, 0, dnC, dnE);

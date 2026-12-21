@@ -46,6 +46,7 @@
 //  TangerineTrees::SetShadowLift(0..1)
 //  TangerineTrees::SetShapeLight(0|1)
 //  TangerineTrees::SetShapeSkyFill(0..1)
+//  TangerineTrees::SetShapeSpec(0..3)
 //  TangerineTrees::SetShapeRim(0..1)
 //  TangerineTrees::Preset(nameOrIndex) / NextPreset() / ListPresets()
 //  TangerineTrees::Save() / SavePrefs() / Load() / LoadPrefs() / ResetPrefs()
@@ -2642,6 +2643,8 @@ static const char* SHAPE_FRAG_SRC =
 "uniform int uLightMask;\n"
 "uniform float uSkyFill;\n"
 "uniform vec3 uSkyAmbTint;\n"
+"uniform float uShapeSpec;\n"
+"uniform float uSkyRefl;\n"
 "uniform float uShapeRim;\n"
 "in vec3 vEyeIn;\n"
 "in vec3 vNormalEye;\n"
@@ -2686,6 +2689,68 @@ static const char* SHAPE_MAIN_SRC =
 "        }\n"
 "    }\n"
 "    vec4 col = vec4(base.rgb * lightRgb, base.a * vVertCol.a);\n"
+"    if (uLightMode == 1 && uShapeSpec > 0.001) {\n"
+"        float bMax = max(base.r, max(base.g, base.b));\n"
+"        float bMin = min(base.r, min(base.g, base.b));\n"
+"        float bLum = dot(base.rgb, vec3(0.299, 0.587, 0.114));\n"
+"        float matBright = max(bLum, bMax * 0.75);\n"
+"        float mask = smoothstep(0.08, 0.26, matBright);\n"
+"        if (mask > 0.001) {\n"
+"            float n2 = dot(vNormalEye, vNormalEye);\n"
+"            vec3 Np = (n2 > 1e-12) ? (vNormalEye * inversesqrt(n2)) : vec3(0.0, 0.0, 1.0);\n"
+"            float v2 = dot(vEyeIn, vEyeIn);\n"
+"            vec3 V = (v2 > 1e-12) ? (-vEyeIn * inversesqrt(v2)) : vec3(0.0, 0.0, 1.0);\n"
+"            float sat = (bMax > 1e-4) ? ((bMax - bMin) / bMax) : 0.0;\n"
+"            float metal = (1.0 - smoothstep(0.18, 0.50, sat)) * smoothstep(0.18, 0.48, bLum);\n"
+"            float rough = mix(0.36, 0.30, metal);\n"
+"            float a = rough * rough;\n"
+"            float p = max(2.0 / max(a * a, 1e-4) - 2.0, 1.0);\n"
+"            vec3 paintF0 = mix(vec3(0.085), base.rgb * 0.35 + vec3(0.055), sat);\n"
+"            vec3 F0 = mix(paintF0, base.rgb, metal * 0.75);\n"
+"            vec3 amb = gl_LightModel.ambient.rgb;\n"
+"            vec3 diff = vec3(0.0);\n"
+"            vec3 specSum = vec3(0.0);\n"
+"            for (int i = 0; i < 8; ++i) {\n"
+"                if ((uLightMask & (1 << i)) == 0) continue;\n"
+"                vec4 lp = gl_LightSource[i].position;\n"
+"                amb += gl_LightSource[i].ambient.rgb;\n"
+"                vec3 L; float att = 1.0;\n"
+"                if (lp.w == 0.0) {\n"
+"                    float l2 = dot(lp.xyz, lp.xyz);\n"
+"                    L = (l2 > 1e-12) ? (lp.xyz * inversesqrt(l2)) : vec3(0.0, 0.0, 1.0);\n"
+"                } else {\n"
+"                    vec3 d = lp.xyz - vEyeIn;\n"
+"                    float dist2 = dot(d, d);\n"
+"                    float dist = sqrt(max(dist2, 1e-12));\n"
+"                    L = d / dist;\n"
+"                    float denom = gl_LightSource[i].constantAttenuation\n"
+"                                + gl_LightSource[i].linearAttenuation * dist\n"
+"                                + gl_LightSource[i].quadraticAttenuation * dist2;\n"
+"                    att = (denom > 1e-6) ? (1.0 / denom) : 1.0;\n"
+"                }\n"
+"                float ndl = max(dot(Np, L), 0.0);\n"
+"                diff += gl_LightSource[i].diffuse.rgb * (ndl * att);\n"
+"                if (ndl <= 0.0) continue;\n"
+"                vec3 H = normalize(L + V);\n"
+"                float nh = max(dot(Np, H), 0.0);\n"
+"                float vh = max(dot(V, H), 0.0);\n"
+"                vec3 F = F0 + (1.0 - F0) * pow(1.0 - vh, 5.0);\n"
+"                float lobe = ((p + 2.0) / 8.0) * pow(nh, p) * ndl;\n"
+"                specSum += gl_LightSource[i].diffuse.rgb * (att * lobe) * F;\n"
+"            }\n"
+"            specSum = specSum / (1.0 + specSum * 1.35);\n"
+"            if (uSkyRefl > 0.001) {\n"
+"                vec3 R = reflect(-V, Np);\n"
+"                float nv = max(dot(Np, V), 0.0);\n"
+"                vec3 Fv = F0 + (1.0 - F0) * pow(1.0 - nv, 5.0);\n"
+"                vec3 skyTop = textureLod(uSkyTex, vec2(0.5, 0.84), 6.0).rgb;\n"
+"                float upW = smoothstep(-0.1, 0.45, dot(R, uUpEye));\n"
+"                float envLit = smoothstep(0.05, 0.40, dot(amb + diff, vec3(0.299, 0.587, 0.114)));\n"
+"                specSum += skyTop * Fv * mix(0.45, 1.0, metal) * upW * envLit * (0.42 * uSkyRefl);\n"
+"            }\n"
+"            col.rgb = min(col.rgb + specSum * (uShapeSpec * mask * vVertCol.rgb), vec3(1.0));\n"
+"        }\n"
+"    }\n"
 "    vec4 haze = uHasHaze > 0.5 ? texture(uHaze, vHazeUv) : vec4(0.0);\n"
 "    float shade = 1.0;\n"
 "    vec3 glint = vec3(0.0);\n"
@@ -2718,9 +2783,10 @@ static GLint gLocShapeSkyWeight = -1, gLocShapeVpOrigin = -1, gLocShapeVpSize = 
 	gLocShapeDebug = -1, gLocShapeHasHaze = -1, gLocShapeSunEye = -1, gLocShapeUpEye = -1, gLocShapeSunOn = -1,
 	gLocShapeSunReal = -1, gLocShapeShine = -1, gLocShapeMat = -1,
 	gLocShapeLightMode = -1, gLocShapeLightMask = -1, gLocShapeSkyFill = -1,
-	gLocShapeSkyAmbTint = -1, gLocShapeRim = -1;
+	gLocShapeSkyAmbTint = -1, gLocShapeSpec = -1, gLocShapeSkyRefl = -1, gLocShapeRim = -1;
 static bool gShapeLight = true;    // TangerineTrees::SetShapeLight(0|1)
 static float gShapeSkyFill = 1.0f; // TangerineTrees::SetShapeSkyFill(0..1)
+static float gShapeSpec = 1.5f;    // TangerineTrees::SetShapeSpec(0..3)
 static float gShapeRim = 0.0f;     // TangerineTrees::SetShapeRim(0..1), off by default
 static unsigned gShapeMatUploaded = 0; // gMatCode is in the shape program when it matches gMatVersion
 static GLuint gStructProg = 0;
@@ -3351,6 +3417,8 @@ static bool ensureGLReady() {
 		gLocShapeLightMask = glfn.glGetUniformLocation(gShapeProg, "uLightMask");
 		gLocShapeSkyFill = glfn.glGetUniformLocation(gShapeProg, "uSkyFill");
 		gLocShapeSkyAmbTint = glfn.glGetUniformLocation(gShapeProg, "uSkyAmbTint");
+		gLocShapeSpec = glfn.glGetUniformLocation(gShapeProg, "uShapeSpec");
+		gLocShapeSkyRefl = glfn.glGetUniformLocation(gShapeProg, "uSkyRefl");
 		gLocShapeRim = glfn.glGetUniformLocation(gShapeProg, "uShapeRim");
 		gShapeMatUploaded = 0;
 		GLint prevProg = 0;
@@ -3364,6 +3432,8 @@ static bool ensureGLReady() {
 		if (gLocShapeLightMask >= 0) glfn.glUniform1i(gLocShapeLightMask, 0);
 		if (gLocShapeSkyFill >= 0) glfn.glUniform1f(gLocShapeSkyFill, 0.0f);
 		if (gLocShapeSkyAmbTint >= 0) glfn.glUniform3f(gLocShapeSkyAmbTint, 1.0f, 1.0f, 1.0f);
+		if (gLocShapeSpec >= 0) glfn.glUniform1f(gLocShapeSpec, 0.0f);
+		if (gLocShapeSkyRefl >= 0) glfn.glUniform1f(gLocShapeSkyRefl, 0.0f);
 		if (gLocShapeRim >= 0) glfn.glUniform1f(gLocShapeRim, 0.0f);
 		glfn.glUseProgram((GLuint)prevProg);
 	}
@@ -6004,9 +6074,11 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	QueryPerformanceCounter(&now);
 	GLint vp[4] = { 0, 0, 0, 0 };
 	glGetIntegerv(GL_VIEWPORT, vp);
-	const bool sky = fogSync && gSkyTex && gSkyBlitValid && gSkySnapFreq.QuadPart > 0 &&
+	const bool skyFresh = gSkyTex && gSkyBlitValid && gSkySnapFreq.QuadPart > 0 &&
 		(now.QuadPart - gLastSkyBlitTick.QuadPart) * 4 <= gSkySnapFreq.QuadPart &&
 		vp[2] == gLastSkyVp[0] && vp[3] == gLastSkyVp[1];
+	const bool sky = fogSync && skyFresh;
+	const bool bindSkyRefl = shape && lightMode == 1 && gShapeSpec > 0.001f && skyFresh;
 	const bool skyLightOn = !shape && gSkyLightActive;
 	const bool shapeLightOn = shape && lightMode == 1;
 	if (!sky && !relief && !skyLightOn && !shapeLightOn) return false;
@@ -6018,7 +6090,7 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
 	glfn.glActiveTexture(GL_TEXTURE6);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &st.tex6);
-	glBindTexture(GL_TEXTURE_2D, !sky ? 0 : gSceneValid ? TEX_ID_SCENE : gSkyTex);
+	glBindTexture(GL_TEXTURE_2D, !(sky || bindSkyRefl) ? 0 : gSceneValid ? TEX_ID_SCENE : gSkyTex);
 	if (glfn.hasSamplers) {
 		glGetIntegerv(GL_SAMPLER_BINDING, &st.sampler6);
 		if (st.sampler6) glfn.glBindSampler(6, 0);
@@ -6072,6 +6144,8 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 		if (gLocShapeLightMask >= 0) glfn.glUniform1i(gLocShapeLightMask, lightMask);
 		if (gLocShapeSkyFill >= 0) glfn.glUniform1f(gLocShapeSkyFill, (lightMode == 1 && viewFresh) ? gShapeSkyFill : 0.0f);
 		if (gLocShapeSkyAmbTint >= 0) glfn.glUniform3f(gLocShapeSkyAmbTint, skyTint[0], skyTint[1], skyTint[2]);
+		if (gLocShapeSpec >= 0) glfn.glUniform1f(gLocShapeSpec, lightMode == 1 ? gShapeSpec : 0.0f);
+		if (gLocShapeSkyRefl >= 0) glfn.glUniform1f(gLocShapeSkyRefl, (bindSkyRefl && viewFresh) ? 1.0f : 0.0f);
 		if (gLocShapeRim >= 0) glfn.glUniform1f(gLocShapeRim, (lightMode == 1 && viewFresh) ? gShapeRim : 0.0f);
 		if (gShapeMatUploaded != gMatVersion) {
 			glfn.glUniform4fv(gLocShapeMat, 64, gMatCode);
@@ -8356,6 +8430,18 @@ static const char* __cdecl cmdSetShapeSkyFill(void*, int, int argc, const char**
 	return "True";
 }
 
+static const char* __cdecl cmdSetShapeSpec(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 3.0f) v = 3.0f;
+	gShapeSpec = v;
+	char text[32];
+	snprintf(text, sizeof(text), "%.2f", gShapeSpec);
+	print("TangerineTrees: shape specular/sheen = %s", text);
+	return "True";
+}
+
 static const char* __cdecl cmdSetShapeRim(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
@@ -8647,13 +8733,14 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "buildingdebug") v = (float)gBldDebug;
 	else if (key == "shapelight") v = gShapeLight ? 1.0f : 0.0f;
 	else if (key == "shapeskyfill") v = gShapeSkyFill;
+	else if (key == "shapespec") v = gShapeSpec;
 	else if (key == "shaperim") v = gShapeRim;
 	else {
 		print("TangerineTrees::Get(enabled | preset | presetname | presetcount | aniso | detail | normals | lighting | "
 			"occlusion | skyblend | atmofog | mist | fxaa | sharpen | bloom | bloomdebug | antitile | terraindrop | facets | "
 			"edges | polygrid | picmip | saturation | shadowlift | skyambient | worldhaze | skyclamp | buildings | "
 			"buildingrelief | buildingglow | buildingshine | buildinglamps | buildingnormals | buildingdetail | buildingdebug | "
-			"shapelight | shapeskyfill | shaperim)");
+			"shapelight | shapeskyfill | shapespec | shaperim)");
 		return "";
 	}
 	snprintf(result, sizeof(result), "%g", v);
@@ -8721,6 +8808,7 @@ static void resetToDefaults() {
 	gBldDetailRange = 6.0f;
 	gShapeLight = true;
 	gShapeSkyFill = 1.0f;
+	gShapeSpec = 1.5f;
 	gShapeRim = 0.0f;
 	gSunDir[0] = -0.6124f;
 	gSunDir[1] = 0.3536f;
@@ -8848,6 +8936,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("buildingdetail", gBldDetailRange, 1.0f, 64.0f);
 	tryBool("shapelight", gShapeLight);
 	tryFloat("shapeskyfill", gShapeSkyFill, 0.0f, 1.0f);
+	tryFloat("shapespec", gShapeSpec, 0.0f, 3.0f);
 	tryFloat("shaperim", gShapeRim, 0.0f, 1.0f);
 
 	auto itSun = kv.find("sundir");
@@ -8959,6 +9048,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gBldDetailRange - 6.0f) > 1e-3f) fprintf(fp, "BuildingDetail=%.2f\n", gBldDetailRange);
 	if (!gShapeLight) fprintf(fp, "ShapeLight=false\n");
 	if (fabsf(gShapeSkyFill - 1.0f) > 1e-3f) fprintf(fp, "ShapeSkyFill=%.2f\n", gShapeSkyFill);
+	if (fabsf(gShapeSpec - 1.5f) > 1e-3f) fprintf(fp, "ShapeSpec=%.2f\n", gShapeSpec);
 	if (gShapeRim > 0.0f) fprintf(fp, "ShapeRim=%.2f\n", gShapeRim);
 	if (gCustomSunDirSet)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
@@ -9097,8 +9187,8 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gCustomSunDirSet ? " | sunDir=custom" : (*gPlanetShadows ? " | sunDir=map" : (gSkyLightActive ? " | sunDir=sky" : " | sunDir=default")),
 		gHillShadow, gHillShadowEpoch ? "512x512" : "pending", gHillShadowBuildMs);
 	print("%s", line);
-	snprintf(line, sizeof(line), "  Shape light: %s | fill=%.2f rim=%.2f | per-pixel batches=%u",
-		gShapeLight ? "on" : "off", gShapeSkyFill, gShapeRim, gShapeLitDraws);
+	snprintf(line, sizeof(line), "  Shape light: %s | fill=%.2f spec=%.2f rim=%.2f | per-pixel batches=%u",
+		gShapeLight ? "on" : "off", gShapeSkyFill, gShapeSpec, gShapeRim, gShapeLitDraws);
 	print("%s", line);
 	gStructDraws[0] = gStructDraws[1] = gShapeDraws[0] = gShapeDraws[1] = 0;
 	gShapeLitDraws = 0;
@@ -9181,6 +9271,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetBuildingDetail", cmdSetBuildingDetail, 0);
 	addCommand(console, 0, "TangerineTrees::SetShapeLight", cmdSetShapeLight, 0);
 	addCommand(console, 0, "TangerineTrees::SetShapeSkyFill", cmdSetShapeSkyFill, 0);
+	addCommand(console, 0, "TangerineTrees::SetShapeSpec", cmdSetShapeSpec, 0);
 	addCommand(console, 0, "TangerineTrees::SetShapeRim", cmdSetShapeRim, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
