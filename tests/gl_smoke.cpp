@@ -2705,9 +2705,11 @@ static void testOpenGL() {
 		li.mapAmbientColor[0] = li.mapAmbientColor[1] = li.mapAmbientColor[2] = 0.20f;
 		gSkyLightEnabled = true;
 		applySkyLightingInfo(li, true);
+		const float sunMLum = 0.299f * gSkyLightSunMul[0] + 0.587f * gSkyLightSunMul[1] + 0.114f * gSkyLightSunMul[2];
+		const float ambMLum = 0.299f * gSkyLightAmbMul[0] + 0.587f * gSkyLightAmbMul[1] + 0.114f * gSkyLightAmbMul[2];
 		check(gSkyLightActive && gSkyLightSunMul[0] > gSkyLightSunMul[2] * 3.0f &&
-			gSkyLightSunMul[0] < 1.0f && gSkyLightAmbMul[0] < 1.0f,
-			"sunset sky warms and dims bright day map multipliers");
+			sunMLum >= 0.80f - 1e-3f && sunMLum < 1.0f && ambMLum >= 0.80f - 1e-3f && ambMLum < 1.0f,
+			"sunset sky warms and dims bright day map luminance (80%-100%)");
 
 		// Night map with bright day sky must never brighten past 1.0 luminance.
 		li.sunColor[0] = 184.0f / 255.0f; li.sunColor[1] = 179.0f / 255.0f; li.sunColor[2] = 170.0f / 255.0f;
@@ -2797,6 +2799,63 @@ static void testOpenGL() {
 		glfn.glActiveTexture(GL_TEXTURE0); glDeleteTextures(1, &tBase); glDeleteTextures(1, &tLight);
 		check(okSun && okLamp && !okOff && sunPx[0] > sunPx[2] * 3 && lampPx[2] > 170,
 			"building shader takes sunset tint on neutral walls, keeps saturated cyan lamp, and skips when SetSkyLight(map)");
+
+		// Review check 1: night sky multiplier stays within 80%-100% of map luminance (alienight & lushsky_night & nitesky).
+		{
+			li.mapSunColor[0] = li.mapSunColor[1] = li.mapSunColor[2] = 0.69f;
+			li.mapAmbientColor[0] = li.mapAmbientColor[1] = li.mapAmbientColor[2] = 0.20f;
+			li.sunColor[0] = 64.0f / 255.0f; li.sunColor[1] = 60.0f / 255.0f; li.sunColor[2] = 54.0f / 255.0f;
+			li.ambientColor[0] = 24.0f / 255.0f; li.ambientColor[1] = 26.0f / 255.0f; li.ambientColor[2] = 30.0f / 255.0f;
+			applySkyLightingInfo(li, true);
+			const float anSLum = 0.299f * gSkyLightSunMul[0] + 0.587f * gSkyLightSunMul[1] + 0.114f * gSkyLightSunMul[2];
+			const float anALum = 0.299f * gSkyLightAmbMul[0] + 0.587f * gSkyLightAmbMul[1] + 0.114f * gSkyLightAmbMul[2];
+			li.sunColor[0] = 189.0f / 255.0f; li.sunColor[1] = 76.0f / 255.0f; li.sunColor[2] = 51.0f / 255.0f;
+			li.ambientColor[0] = 38.0f / 255.0f; li.ambientColor[1] = 14.0f / 255.0f; li.ambientColor[2] = 10.0f / 255.0f;
+			applySkyLightingInfo(li, true);
+			const float nsSLum = 0.299f * gSkyLightSunMul[0] + 0.587f * gSkyLightSunMul[1] + 0.114f * gSkyLightSunMul[2];
+			const float nsALum = 0.299f * gSkyLightAmbMul[0] + 0.587f * gSkyLightAmbMul[1] + 0.114f * gSkyLightAmbMul[2];
+			printf("  night mul lum: alienight sun=%.3f amb=%.3f | nitesky sun=%.3f amb=%.3f\n",
+				anSLum, anALum, nsSLum, nsALum);
+			check(anSLum >= 0.80f - 1e-3f && anSLum <= 1.0f + 1e-3f &&
+				anALum >= 0.80f - 1e-3f && anALum <= 1.0f + 1e-3f &&
+				nsSLum >= 0.80f - 1e-3f && nsSLum <= 1.0f + 1e-3f &&
+				nsALum >= 0.80f - 1e-3f && nsALum <= 1.0f + 1e-3f,
+				"night sky multipliers stay within 80%-100% of map luminance");
+		}
+
+		// Review check 2: indoor neutral lightmap under night skies keeps brightness ~1.0 (tint only).
+		{
+			li.mapSunColor[0] = li.mapSunColor[1] = li.mapSunColor[2] = 0.69f;
+			li.mapAmbientColor[0] = li.mapAmbientColor[1] = li.mapAmbientColor[2] = 0.20f;
+			li.sunColor[0] = 64.0f / 255.0f; li.sunColor[1] = 60.0f / 255.0f; li.sunColor[2] = 54.0f / 255.0f;
+			li.ambientColor[0] = 24.0f / 255.0f; li.ambientColor[1] = 26.0f / 255.0f; li.ambientColor[2] = 30.0f / 255.0f;
+			applySkyLightingInfo(li, true);
+			const unsigned char midGrey[4] = { 128, 128, 128, 255 };
+			const unsigned char fullWhite[4] = { 255, 255, 255, 255 };
+			GLuint tb = 0, tl = 0;
+			glGenTextures(1, &tb); glGenTextures(1, &tl);
+			glfn.glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, tb);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, midGrey);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glfn.glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, tl);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, fullWhite);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			unsigned char anPx[3] = {}, lnPx[3] = {};
+			renderWall(anPx);
+			li.sunColor[0] = 168.0f / 255.0f; li.sunColor[1] = 96.0f / 255.0f; li.sunColor[2] = 36.0f / 255.0f;
+			li.ambientColor[0] = 42.0f / 255.0f; li.ambientColor[1] = 22.0f / 255.0f; li.ambientColor[2] = 14.0f / 255.0f;
+			applySkyLightingInfo(li, true);
+			renderWall(lnPx);
+			glfn.glActiveTexture(GL_TEXTURE0); glDeleteTextures(1, &tb); glDeleteTextures(1, &tl);
+			const float anLum = (0.299f * anPx[0] + 0.587f * anPx[1] + 0.114f * anPx[2]) / 128.0f;
+			const float lnLum = (0.299f * lnPx[0] + 0.587f * lnPx[1] + 0.114f * lnPx[2]) / 128.0f;
+			printf("  indoor tint-only lum ratio: alienight=%.3f (%u,%u,%u) lushsky_night=%.3f (%u,%u,%u)\n",
+				anLum, anPx[0], anPx[1], anPx[2], lnLum, lnPx[0], lnPx[1], lnPx[2]);
+			check(anLum >= 0.96f && anLum <= 1.04f && lnLum >= 0.96f && lnLum <= 1.04f,
+				"building shader applies sky tint only without dimming indoor white lamps");
+		}
 		applySkyLightingInfo(SkyLightingInfo{}, false);
 	}
 
@@ -2840,6 +2899,35 @@ static void testOpenGL() {
 		check(vLitPos > 240 && vShadPos < 30 && vFarPos > 240 && vLitNeg > 240 && vShadNeg < 30 &&
 			vTop == 255 && vWrap < 30,
 			"hill shadows match sun direction, clear when overhead, and wrap across map border");
+
+		// Review check 4: hill shadows default off (and reset to off), and only rebuild on map/sq/SetSunDir change.
+		{
+			resetToDefaults();
+			const float defHs = gHillShadow;
+			const bool defaultOff = (fabsf(defHs) <= 1e-6f);
+			// Simulate built shadow map on current epoch/block/sq; sky-driven sun drift must NOT trigger a rebuild.
+			const void* fakeBlock = (const void*)0x1234;
+			const void* otherBlock = (const void*)0x5678;
+			gHillShadowEpoch = gCacheEpoch;
+			gHillShadowBlock = fakeBlock;
+			gHillShadowSq = 8;
+			gHillShadowSun[0] = 0.0f; gHillShadowSun[1] = 0.0f; gHillShadowSun[2] = 1.0f;
+			gHillShadowSunDirty = false;
+			const bool noRebuildOnDrift = !hillShadowNeedsRebuild(fakeBlock, 8);
+			const bool rebuildOnMap = hillShadowNeedsRebuild(otherBlock, 8);
+			const bool rebuildOnSq = hillShadowNeedsRebuild(fakeBlock, 16);
+			const char* sdArgs[] = { "SetSunDir", "0", "1", "0" };
+			cmdSetSunDir(NULL, 0, 4, sdArgs);
+			const bool rebuildOnSunCmd = hillShadowNeedsRebuild(fakeBlock, 8);
+			const char* sdReset[] = { "SetSunDir", "map" };
+			cmdSetSunDir(NULL, 0, 2, sdReset);
+			gHillShadowSunDirty = false;
+			gHillShadowEpoch = 0; gHillShadowBlock = NULL; gHillShadowSq = 0;
+			printf("  hill shadow default=%.2f noDrift=%d map=%d sq=%d cmd=%d\n",
+				defHs, (int)noRebuildOnDrift, (int)rebuildOnMap, (int)rebuildOnSq, (int)rebuildOnSunCmd);
+			check(defaultOff && noRebuildOnDrift && rebuildOnMap && rebuildOnSq && rebuildOnSunCmd,
+				"hill shadows default to 0 (off) and rebuild only on map, square size, or SetSunDir change");
+		}
 	}
 
 	releaseGLResources();

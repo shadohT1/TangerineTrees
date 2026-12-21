@@ -2476,7 +2476,9 @@ static const char* STRUCT_MAIN_SRC =
 "    float lampKeep = smoothstep(0.18, 0.50, lMax0 - lMin0);\n" // keep strongly coloured indoor base lamps
 "    float lSunF = smoothstep(0.20, 0.65, lMax0);\n"
 "    vec3 bSkyMul = mix(uSkyAmbMul, uSkySunMul, lSunF);\n"
-"    vec3 litDiff = light.rgb * mix(bSkyMul, vec3(1.0), lampKeep * 0.75);\n"
+"    float bSkyLum = dot(bSkyMul, vec3(0.299, 0.587, 0.114));\n"
+"    vec3 bSkyTint = (bSkyLum > 0.001) ? (bSkyMul / bSkyLum) : vec3(1.0);\n"
+"    vec3 litDiff = light.rgb * mix(bSkyTint, vec3(1.0), lampKeep * 0.75);\n"
 "    float vis = clamp(vVis, 0.0, 1.0);\n"
 "    // A swapped building texture carries alpha 254 - layer; the engine's own textures are opaque (255).\n"
 "    float layer = floor(254.5 - base.a * 255.0);\n"
@@ -2802,11 +2804,12 @@ static float gMistFade[2] = { 0.0f, 0.0f }; // world heights, one pair per map
 static uint64_t gMistEpoch = 0;       // gCacheEpoch gMistFade was computed for (0 = none)
 static uint64_t gMapNormalsEpoch = 0; // gCacheEpoch the per-map normals texture was built for (0 = none)
 static const void* gMapNormalsBlock = NULL;
-static float gHillShadow = 0.6f; // TangerineTrees::SetHillShadow(0..1)
+static float gHillShadow = 0.0f; // TangerineTrees::SetHillShadow(0..1)
 static uint64_t gHillShadowEpoch = 0;
 static const void* gHillShadowBlock = NULL;
 static int gHillShadowSq = 0;
 static float gHillShadowSun[3] = { 0.0f, 0.0f, 0.0f };
+static bool gHillShadowSunDirty = false;
 static double gHillShadowBuildMs = 0.0;
 enum { BackdropPending, BackdropDone, BackdropUsed };
 static int gBackdrop = BackdropPending; // Pending at frame start, Done before the first building or terrain, Used after terrain
@@ -2955,6 +2958,7 @@ static void resetGLHandlesForNewContext() {
 	gHillShadowEpoch = 0;
 	gHillShadowBlock = NULL;
 	gHillShadowSq = 0;
+	gHillShadowSunDirty = false;
 	gSkyPbo[0] = gSkyPbo[1] = 0;
 	gSkyPboPrimed[0] = gSkyPboPrimed[1] = false;
 	gSkyPboIdx = 0;
@@ -5148,6 +5152,7 @@ static void uploadHillShadows(const void* block, int squareSize, const float sun
 	gHillShadowBlock = block;
 	gHillShadowSq = squareSize;
 	memcpy(gHillShadowSun, sunDir, sizeof(gHillShadowSun));
+	gHillShadowSunDirty = false;
 	QueryPerformanceCounter(&t1);
 	gHillShadowBuildMs = freq.QuadPart > 0 ? (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart : 0.0;
 }
@@ -5203,6 +5208,10 @@ struct TerrainDrop {
 
 static float fxBloomStrength(const char* name, size_t n); // bloom per effect, below
 static void noteSeenEffect(const char* name, size_t n);
+static bool hillShadowNeedsRebuild(const void* block, int squareSize) {
+	return gHillShadowEpoch != gCacheEpoch || gHillShadowBlock != block || gHillShadowSq != squareSize || gHillShadowSunDirty;
+}
+
 static void computeChannelMul(const float sky[3], const float mapRef[3], float weight, float out[3]) {
 	const float mapLum = 0.299f * mapRef[0] + 0.587f * mapRef[1] + 0.114f * mapRef[2];
 	const float skyLum = 0.299f * sky[0] + 0.587f * sky[1] + 0.114f * sky[2];
@@ -5210,22 +5219,36 @@ static void computeChannelMul(const float sky[3], const float mapRef[3], float w
 		out[0] = out[1] = out[2] = 1.0f;
 		return;
 	}
-	// Never brighten past the map's own luminance (keeps dark maps fair if a player picks a bright sky).
-	const float targetLum = skyLum < mapLum ? skyLum : mapLum;
-	const float scale = (skyLum > 1e-4f) ? (targetLum / skyLum) : 0.0f;
+	// Never brighten past the map's own luminance (keeps dark maps fair if a player picks a bright sky),
+	// and never dim below 80% of it (keeps night skies fair on bright maps).
+	const float minLum = mapLum * 0.80f;
+	const float targetLum = skyLum > mapLum ? mapLum : (skyLum < minLum ? minLum : skyLum);
+	const float targetRawLum = targetLum / mapLum;
 	float raw[3];
-	for (int i = 0; i < 3; ++i) {
-		// Partially divide out the map's own colour tint (e.g. Temple of Doom red sun) so matching
-		// skies don't double-tint while tiny channels never blow up.
-		const float denom = mapLum * 0.35f + mapRef[i] * 0.65f;
-		raw[i] = denom > 1e-4f ? (sky[i] * scale) / denom : 1.0f;
-		if (raw[i] > 1.25f) raw[i] = 1.25f;
-		if (raw[i] < 0.0f) raw[i] = 0.0f;
-	}
-	const float rawLum = 0.299f * raw[0] + 0.587f * raw[1] + 0.114f * raw[2];
-	if (rawLum > 1.0f) {
-		const float inv = 1.0f / rawLum;
-		for (int i = 0; i < 3; ++i) raw[i] *= inv;
+	if (skyLum <= 1e-4f) {
+		raw[0] = raw[1] = raw[2] = targetRawLum;
+	} else {
+		const float scale = targetLum / skyLum;
+		for (int i = 0; i < 3; ++i) {
+			// Partially divide out the map's own colour tint (e.g. Temple of Doom red sun) so matching
+			// skies don't double-tint while tiny channels never blow up.
+			const float denom = mapLum * 0.35f + mapRef[i] * 0.65f;
+			raw[i] = denom > 1e-4f ? (sky[i] * scale) / denom : targetRawLum;
+			if (raw[i] < 0.0f) raw[i] = 0.0f;
+		}
+		const float rawLum = 0.299f * raw[0] + 0.587f * raw[1] + 0.114f * raw[2];
+		if (rawLum > 1e-4f) {
+			const float lumScale = targetRawLum / rawLum;
+			for (int i = 0; i < 3; ++i) raw[i] *= lumScale;
+		} else {
+			raw[0] = raw[1] = raw[2] = targetRawLum;
+		}
+		float maxRaw = 0.0f;
+		for (int i = 0; i < 3; ++i) if (raw[i] > maxRaw) maxRaw = raw[i];
+		if (maxRaw > 1.25f && maxRaw > targetRawLum + 1e-5f) {
+			const float alpha = (1.25f - targetRawLum) / (maxRaw - targetRawLum);
+			for (int i = 0; i < 3; ++i) raw[i] = targetRawLum + (raw[i] - targetRawLum) * alpha;
+		}
 	}
 	const float w = weight < 0.0f ? 0.0f : (weight > 1.0f ? 1.0f : weight);
 	for (int i = 0; i < 3; ++i) out[i] = 1.0f + (raw[i] - 1.0f) * w;
@@ -5352,11 +5375,8 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	bool effSunReal = false;
 	pickEffectiveSunDir(effSunNow, effSunReal);
 	const bool wantHillShadow = (gMode == 5 && gHillShadow > 0.001f);
-	if (wantHillShadow) {
-		const float sDot = effSunNow[0] * gHillShadowSun[0] + effSunNow[1] * gHillShadowSun[1] + effSunNow[2] * gHillShadowSun[2];
-		if (gHillShadowEpoch != gCacheEpoch || gHillShadowBlock != block || gHillShadowSq != squareSize || sDot < 0.9995f)
-			uploadHillShadows(block, squareSize, effSunNow);
-	}
+	if (wantHillShadow && hillShadowNeedsRebuild(block, squareSize))
+		uploadHillShadows(block, squareSize, effSunNow);
 	const bool hillShadowOn = wantHillShadow && gHillShadowEpoch != 0;
 
 	gVerts.clear();
@@ -5881,6 +5901,7 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	float sun[3];
 	bool sunReal = false; // the map's own sun, not the fallback: only then are there sun highlights
 	pickEffectiveSunDir(sun, sunReal);
+	sunReal = sunReal && sunOn;
 	const float* r = gViewRot;
 	const float sunEye[3] = { r[0] * sun[0] + r[3] * sun[1] + r[6] * sun[2],
 		r[1] * sun[0] + r[4] * sun[1] + r[7] * sun[2], r[2] * sun[0] + r[5] * sun[1] + r[8] * sun[2] };
@@ -7564,6 +7585,7 @@ static const char* __cdecl cmdSetLighting(void*, int, int argc, const char** arg
 static const char* __cdecl cmdSetSunDir(void*, int, int argc, const char** argv) {
 	if (argc == 2 && (!_stricmp(argv[1], "map") || !_stricmp(argv[1], "auto") || !_stricmp(argv[1], "reset"))) {
 		gCustomSunDirSet = false;
+		gHillShadowSunDirty = true;
 		print("TangerineTrees: sun direction = map's own (sky fallback)");
 		return "True";
 	}
@@ -7577,6 +7599,7 @@ static const char* __cdecl cmdSetSunDir(void*, int, int argc, const char** argv)
 	gSunDir[1] = (float)((double)y * invLen);
 	gSunDir[2] = (float)((double)z * invLen);
 	gCustomSunDirSet = true;
+	gHillShadowSunDirty = true;
 	char buf[64];
 	snprintf(buf, sizeof(buf), "(%.3f, %.3f, %.3f)", gSunDir[0], gSunDir[1], gSunDir[2]);
 	print("TangerineTrees: sun direction = %s", buf);
@@ -8485,7 +8508,7 @@ static void resetToDefaults() {
 	gAo = 0.0f;
 	gAoRadius = 1.5f;
 	gSunShadow = 0.0f;
-	gHillShadow = 0.6f;
+	gHillShadow = 0.0f;
 	gAoBias = 0.5f;
 	gAoDebug = 0;
 	gToneCurve = 0.0f;
@@ -8506,6 +8529,7 @@ static void resetToDefaults() {
 	gSunDir[1] = 0.3536f;
 	gSunDir[2] = 0.7071f;
 	gCustomSunDirSet = false;
+	gHillShadowSunDirty = true;
 	gSkyLightEnabled = true;
 	applyPresetInternal(0, false, false);
 }
@@ -8642,6 +8666,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 				gSunDir[1] = (float)(sy * inv);
 				gSunDir[2] = (float)(sz * inv);
 				gCustomSunDirSet = true;
+	gHillShadowSunDirty = true;
 				anyApplied = true;
 			}
 		}
@@ -8720,7 +8745,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (gAo > 0.0f) fprintf(fp, "Ao=%.2f\n", gAo);
 	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.2f\n", gAoRadius);
 	if (gSunShadow > 0.0f) fprintf(fp, "SunShadow=%.2f\n", gSunShadow);
-	if (fabsf(gHillShadow - 0.6f) > 1e-3f) fprintf(fp, "HillShadow=%.2f\n", gHillShadow);
+	if (gHillShadow > 0.0f) fprintf(fp, "HillShadow=%.2f\n", gHillShadow);
 	if (gToneCurve > 0.0f) fprintf(fp, "ToneCurve=%.2f\n", gToneCurve);
 	if (gGrade > 0 && gGrade <= (int)gLutNames.size()) fprintf(fp, "Grade=%s\n", gLutNames[gGrade - 1].c_str());
 	if (fabsf(gGradeStrength - 1.0f) > 1e-3f) fprintf(fp, "GradeStrength=%.2f\n", gGradeStrength);
