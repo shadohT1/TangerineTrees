@@ -48,6 +48,7 @@
 //  TangerineTrees::SetShapeSkyFill(0..3)
 //  TangerineTrees::SetShapeSpec(0..3)
 //  TangerineTrees::SetShapeRim(0..1)
+//  TangerineTrees::SetSoftParticles(0..3)
 //  TangerineTrees::Preset(nameOrIndex) / NextPreset() / ListPresets()
 //  TangerineTrees::Save() / SavePrefs() / Load() / LoadPrefs() / ResetPrefs()
 //  TangerineTrees::Bench([frames], [label])
@@ -2249,6 +2250,7 @@ static const GLuint TEX_ID_AO_A = 0x5454000Fu;      // ambient occlusion (r) and
 static const GLuint TEX_ID_AO_B = 0x54540010u;      // ambient occlusion's half-blurred step
 static const GLuint TEX_ID_LUT = 0x54540011u;       // the colour grade's look-up table, as its strip image
 static const GLuint TEX_ID_HILLSHADOW = 0x54540012u; // 512x512 R8 height-grid hill shadows
+static const GLuint TEX_ID_FX_DEPTH = 0x54540013u;   // copy of opaque scene depth for soft particles
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -2789,6 +2791,79 @@ static GLint gLocShapeSkyWeight = -1, gLocShapeVpOrigin = -1, gLocShapeVpSize = 
 	gLocShapeLightMode = -1, gLocShapeLightMask = -1, gLocShapeSkyFill = -1,
 	gLocShapeSkyAmbTint = -1, gLocShapeSpec = -1, gLocShapeSkyRefl = -1, gLocShapeRim = -1;
 static bool gShapeLight = true;    // TangerineTrees::SetShapeLight(0|1)
+// Soft particles: fades translucent smoke, explosions, trails, and jet flames smoothly against opaque scene depth
+// copied once per frame into TEX_ID_FX_DEPTH. Preserves blend modes so additive blasts never leave dark halos.
+static const char* SOFT_FX_VERT_SRC =
+"#version 330 compatibility\n"
+"out vec2 vUv;\n"
+"out vec4 vCol;\n"
+"out float vEyeDist;\n"
+"void main() {\n"
+"    gl_Position = ftransform();\n"
+"    vEyeDist = -(gl_ModelViewMatrix * gl_Vertex).z;\n"
+"    vUv = gl_MultiTexCoord0.xy;\n"
+"    vCol = gl_Color;\n"
+"}\n";
+
+static const char* SOFT_FX_FRAG_SRC =
+"#version 330 compatibility\n"
+"uniform sampler2D uBase;\n"
+"uniform sampler2D uFxDepth;\n"
+"uniform vec2 uVpOrigin;\n"
+"uniform vec2 uVpSize;\n"
+"uniform vec2 uProjZ;\n"
+"uniform float uSoftDist;\n"
+"uniform int uScaleRgb;\n"
+"uniform float uAlphaRef;\n"
+"uniform int uFogMode;\n"
+"uniform vec3 uFogColor;\n"
+"uniform vec3 uFogParams;\n"
+"in vec2 vUv;\n"
+"in vec4 vCol;\n"
+"in float vEyeDist;\n"
+"out vec4 fragColor;\n"
+"void main() {\n"
+"    vec4 col = texture(uBase, vUv) * vCol;\n"
+"    if (uAlphaRef >= 0.0 && col.a <= uAlphaRef) discard;\n"
+"    vec2 suv = (gl_FragCoord.xy - uVpOrigin) / uVpSize;\n"
+"    float sd = texture(uFxDepth, suv).r;\n"
+"    float fd = gl_FragCoord.z;\n"
+"    float fade = 1.0;\n"
+"    if (sd < 0.99999) {\n"
+"        float denomS = (sd * 2.0 - 1.0) + uProjZ.x;\n"
+"        float denomF = (fd * 2.0 - 1.0) + uProjZ.x;\n"
+"        float dScene = (denomS >= -1e-6) ? 1e6 : (uProjZ.y / denomS);\n"
+"        float dFrag = (denomF >= -1e-6) ? 1e6 : (uProjZ.y / denomF);\n"
+"        fade = smoothstep(0.0, max(uSoftDist, 1e-4), dScene - dFrag);\n"
+"    }\n"
+"    if (uFogMode == 1) {\n"
+"        float f = clamp((uFogParams.y - vEyeDist) / max(uFogParams.y - uFogParams.x, 1e-4), 0.0, 1.0);\n"
+"        col.rgb = mix(uFogColor, col.rgb, f);\n"
+"    } else if (uFogMode == 2) {\n"
+"        float f = clamp(exp(-uFogParams.z * max(vEyeDist, 0.0)), 0.0, 1.0);\n"
+"        col.rgb = mix(uFogColor, col.rgb, f);\n"
+"    } else if (uFogMode == 3) {\n"
+"        float e = uFogParams.z * max(vEyeDist, 0.0);\n"
+"        float f = clamp(exp(-e * e), 0.0, 1.0);\n"
+"        col.rgb = mix(uFogColor, col.rgb, f);\n"
+"    }\n"
+"    if (uScaleRgb != 0) col.rgb *= fade;\n"
+"    col.a *= fade;\n"
+"    fragColor = col;\n"
+"}\n";
+
+static GLuint gSoftFxProg = 0;
+static GLint gLocSoftBase = -1, gLocSoftDepth = -1, gLocSoftVpOrigin = -1, gLocSoftVpSize = -1,
+	gLocSoftProjZ = -1, gLocSoftDist = -1, gLocSoftScaleRgb = -1, gLocSoftAlphaRef = -1,
+	gLocSoftFogMode = -1, gLocSoftFogColor = -1, gLocSoftFogParams = -1;
+static GLsizei gFxDepthW = 0, gFxDepthH = 0;
+static GLint gFxVp[4] = {};
+static float gFxProj[16] = {};
+static bool gFxDepthValid = false, gFxDepthFailed = false;
+static float gSoftParticles = 0.75f; // TangerineTrees::SetSoftParticles(0..3), fade distance in metres
+static bool gInSoftFx = false;
+static unsigned gSoftFxDraws = 0;
+
 static float gShapeSkyFill = 1.0f; // TangerineTrees::SetShapeSkyFill(0..3)
 static float gShapeSpec = 1.0f;    // TangerineTrees::SetShapeSpec(0..3)
 static float gShapeRim = 0.0f;     // TangerineTrees::SetShapeRim(0..1), off by default
@@ -3098,6 +3173,10 @@ static void resetGLHandlesForNewContext() {
 	gTerrainProg = 0;
 	gStructProg = 0;
 	gShapeProg = 0;
+	gSoftFxProg = 0;
+	gFxDepthW = gFxDepthH = 0;
+	gFxDepthValid = false;
+	gFxDepthFailed = false;
 	gVbo = 0;
 	gEbo = 0;
 	gVao = 0;
@@ -3158,6 +3237,8 @@ static void releaseGLResources() {
 		if (gTerrainProg) glfn.glDeleteProgram(gTerrainProg);
 		if (gStructProg) glfn.glDeleteProgram(gStructProg);
 		if (gShapeProg) glfn.glDeleteProgram(gShapeProg);
+		if (gSoftFxProg) glfn.glDeleteProgram(gSoftFxProg);
+		if (gFxDepthW) glDeleteTextures(1, &TEX_ID_FX_DEPTH);
 		if (gVbo) glfn.glDeleteBuffers(1, &gVbo);
 		if (gEbo) glfn.glDeleteBuffers(1, &gEbo);
 		if (gVao) glfn.glDeleteVertexArrays(1, &gVao);
@@ -3399,6 +3480,10 @@ static bool ensureGLReady() {
 				print("TangerineTrees: shape program link error: %s", log);
 				glfn.glDeleteProgram(gShapeProg);
 				gShapeProg = 0;
+	gSoftFxProg = 0;
+	gFxDepthW = gFxDepthH = 0;
+	gFxDepthValid = false;
+	gFxDepthFailed = false;
 			}
 		}
 		if (vs) glfn.glDeleteShader(vs);
@@ -3439,6 +3524,47 @@ static bool ensureGLReady() {
 		if (gLocShapeSpec >= 0) glfn.glUniform1f(gLocShapeSpec, 0.0f);
 		if (gLocShapeSkyRefl >= 0) glfn.glUniform1f(gLocShapeSkyRefl, 0.0f);
 		if (gLocShapeRim >= 0) glfn.glUniform1f(gLocShapeRim, 0.0f);
+		glfn.glUseProgram((GLuint)prevProg);
+	}
+	{
+		GLuint vs = compileShader(GL_VERTEX_SHADER, SOFT_FX_VERT_SRC);
+		GLuint fs = vs ? compileShader(GL_FRAGMENT_SHADER, SOFT_FX_FRAG_SRC) : 0;
+		if (vs && fs) {
+			gSoftFxProg = glfn.glCreateProgram();
+			glfn.glAttachShader(gSoftFxProg, vs);
+			glfn.glAttachShader(gSoftFxProg, fs);
+			glfn.glLinkProgram(gSoftFxProg);
+			GLint ok = 0;
+			glfn.glGetProgramiv(gSoftFxProg, GL_LINK_STATUS, &ok);
+			if (!ok) {
+				char log[1024] = {};
+				GLsizei n = 0;
+				glfn.glGetProgramInfoLog(gSoftFxProg, sizeof(log) - 1, &n, log);
+				print("TangerineTrees: soft particle program link error: %s", log);
+				glfn.glDeleteProgram(gSoftFxProg);
+				gSoftFxProg = 0;
+			}
+		}
+		if (vs) glfn.glDeleteShader(vs);
+		if (fs) glfn.glDeleteShader(fs);
+	}
+	if (gSoftFxProg) {
+		gLocSoftBase = glfn.glGetUniformLocation(gSoftFxProg, "uBase");
+		gLocSoftDepth = glfn.glGetUniformLocation(gSoftFxProg, "uFxDepth");
+		gLocSoftVpOrigin = glfn.glGetUniformLocation(gSoftFxProg, "uVpOrigin");
+		gLocSoftVpSize = glfn.glGetUniformLocation(gSoftFxProg, "uVpSize");
+		gLocSoftProjZ = glfn.glGetUniformLocation(gSoftFxProg, "uProjZ");
+		gLocSoftDist = glfn.glGetUniformLocation(gSoftFxProg, "uSoftDist");
+		gLocSoftScaleRgb = glfn.glGetUniformLocation(gSoftFxProg, "uScaleRgb");
+		gLocSoftAlphaRef = glfn.glGetUniformLocation(gSoftFxProg, "uAlphaRef");
+		gLocSoftFogMode = glfn.glGetUniformLocation(gSoftFxProg, "uFogMode");
+		gLocSoftFogColor = glfn.glGetUniformLocation(gSoftFxProg, "uFogColor");
+		gLocSoftFogParams = glfn.glGetUniformLocation(gSoftFxProg, "uFogParams");
+		GLint prevProg = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+		glfn.glUseProgram(gSoftFxProg);
+		if (gLocSoftBase >= 0) glfn.glUniform1i(gLocSoftBase, 0);
+		if (gLocSoftDepth >= 0) glfn.glUniform1i(gLocSoftDepth, 6);
 		glfn.glUseProgram((GLuint)prevProg);
 	}
 
@@ -7266,6 +7392,104 @@ static void endScreenMark(const ScreenMarkState& st) {
 	glfn.glBlendColor(st.color[0], st.color[1], st.color[2], st.color[3]);
 }
 
+struct SoftFxState { GLint program, active, tex6, sampler6; };
+static bool beginSoftFx(SoftFxState& st) {
+	if (!gSoftFxProg || gSoftParticles <= 0.0f || gFxDepthFailed) return false;
+	if (!glIsEnabled(GL_BLEND) || !glIsEnabled(GL_DEPTH_TEST) || !glIsEnabled(GL_TEXTURE_2D)) return false;
+	GLboolean depthWrite = GL_TRUE;
+	glGetBooleanv(GL_DEPTH_WRITEMASK, &depthWrite);
+	if (depthWrite) return false;
+	GLint srcRgb = 0, dstRgb = 0;
+	glGetIntegerv(GL_BLEND_SRC_RGB, &srcRgb);
+	glGetIntegerv(GL_BLEND_DST_RGB, &dstRgb);
+	const bool isAlpha = (dstRgb == GL_ONE_MINUS_SRC_ALPHA);
+	const bool isAdd = (dstRgb == GL_ONE);
+	if (!isAlpha && !isAdd) return false;
+	GLint vp[4] = {};
+	glGetIntegerv(GL_VIEWPORT, vp);
+	if (vp[2] < 16 || vp[3] < 16) return false;
+	float proj[16] = {};
+	glGetFloatv(GL_PROJECTION_MATRIX, proj);
+	if (fabsf(proj[15]) > 1e-4f || proj[14] >= -1e-6f || proj[10] >= -0.5f) return false;
+
+	glGetIntegerv(GL_CURRENT_PROGRAM, &st.program);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &st.active);
+	glfn.glActiveTexture(GL_TEXTURE6);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &st.tex6);
+	st.sampler6 = 0;
+	if (glfn.hasSamplers) {
+		glGetIntegerv(GL_SAMPLER_BINDING, &st.sampler6);
+		if (st.sampler6) glfn.glBindSampler(6, 0);
+	}
+	glBindTexture(GL_TEXTURE_2D, TEX_ID_FX_DEPTH);
+	if (gFxDepthW != vp[2] || gFxDepthH != vp[3]) {
+		{
+			ScopedGlUploadState glGuard;
+			glfn.glActiveTexture(GL_TEXTURE6);
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_FX_DEPTH);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, vp[2], vp[3], 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+		}
+		glfn.glActiveTexture(GL_TEXTURE6);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_FX_DEPTH);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+		gFxDepthW = vp[2];
+		gFxDepthH = vp[3];
+		gFxDepthValid = false;
+	}
+	const bool vpChanged = (vp[0] != gFxVp[0] || vp[1] != gFxVp[1] || vp[2] != gFxVp[2] || vp[3] != gFxVp[3]);
+	if (!gFxDepthValid || vpChanged) {
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vp[0], vp[1], vp[2], vp[3]);
+		memcpy(gFxVp, vp, sizeof(vp));
+		memcpy(gFxProj, proj, sizeof(proj));
+		gFxDepthValid = true;
+	}
+	glfn.glActiveTexture((GLenum)st.active);
+
+	float alphaRef = -1.0f;
+	if (glIsEnabled(GL_ALPHA_TEST)) glGetFloatv(GL_ALPHA_TEST_REF, &alphaRef);
+	int fogMode = 0;
+	float fogCol[4] = {}, fogStart = 0.0f, fogEnd = 1.0f, fogDensity = 0.0f;
+	if (glIsEnabled(GL_FOG)) {
+		GLint m = 0;
+		glGetIntegerv(GL_FOG_MODE, &m);
+		if (m == GL_LINEAR) fogMode = 1;
+		else if (m == GL_EXP) fogMode = 2;
+		else if (m == GL_EXP2) fogMode = 3;
+		if (fogMode > 0) {
+			if (!isAdd) glGetFloatv(GL_FOG_COLOR, fogCol);
+			glGetFloatv(GL_FOG_START, &fogStart);
+			glGetFloatv(GL_FOG_END, &fogEnd);
+			glGetFloatv(GL_FOG_DENSITY, &fogDensity);
+		}
+	}
+	glfn.glUseProgram(gSoftFxProg);
+	if (gLocSoftVpOrigin >= 0) glfn.glUniform2f(gLocSoftVpOrigin, (float)vp[0], (float)vp[1]);
+	if (gLocSoftVpSize >= 0) glfn.glUniform2f(gLocSoftVpSize, (float)vp[2], (float)vp[3]);
+	if (gLocSoftProjZ >= 0) glfn.glUniform2f(gLocSoftProjZ, proj[10], proj[14]);
+	if (gLocSoftDist >= 0) glfn.glUniform1f(gLocSoftDist, gSoftParticles);
+	if (gLocSoftScaleRgb >= 0) glfn.glUniform1i(gLocSoftScaleRgb, (isAdd && srcRgb != GL_SRC_ALPHA) ? 1 : 0);
+	if (gLocSoftAlphaRef >= 0) glfn.glUniform1f(gLocSoftAlphaRef, alphaRef);
+	if (gLocSoftFogMode >= 0) glfn.glUniform1i(gLocSoftFogMode, fogMode);
+	if (gLocSoftFogColor >= 0) glfn.glUniform3f(gLocSoftFogColor, fogCol[0], fogCol[1], fogCol[2]);
+	if (gLocSoftFogParams >= 0) glfn.glUniform3f(gLocSoftFogParams, fogStart, fogEnd, fogDensity);
+	return true;
+}
+static void endSoftFx(const SoftFxState& st) {
+	glfn.glUseProgram((GLuint)st.program);
+	GLint active = GL_TEXTURE0;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glfn.glActiveTexture(GL_TEXTURE6);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)st.tex6);
+	if (glfn.hasSamplers && st.sampler6) glfn.glBindSampler(6, (GLuint)st.sampler6);
+	glfn.glActiveTexture((GLenum)active);
+}
+
 #ifndef TANGERINE_TEST
 // InteriorShape::RenderImage::render vtable hook: recolours fog only. Scoping, culling, geometry and the
 // stock fog amount are untouched, and any failed check leaves the stock draw exactly as it was.
@@ -7413,16 +7637,36 @@ static float glowFxModel(const char* image, int shapeAt) {
 	return fxBloomStrength(base, n);
 }
 
+static bool isJetFlameShape(const char* image, int shapeAt) {
+	char name[64];
+	if (!image || !readShapeName(*(const char* const*)(image + shapeAt), name, sizeof(name))) return false;
+	const char* base; size_t n;
+	shapeBaseName(name, base, n);
+	return (n == 6 && (_strnicmp(base, "lflame", 6) == 0 || _strnicmp(base, "mflame", 6) == 0 || _strnicmp(base, "hflame", 6) == 0));
+}
+
 template <int I> static void __fastcall hookFxRender(void* self, void* /*edx*/, void* rc) {
 	const bool was = gInGlowFx;
+	const bool wasSoft = gInSoftFx;
 	const float wasK = gFxBloomK;
 	gFxBloomK = !(gMode > 0 && gBloom > 0.0f) ? 0.0f : FX_HOOKS[I].shapeAt < 0 ?
 		fxBloomStrength(FX_HOOKS[I].name, strlen(FX_HOOKS[I].name)) : glowFxModel((const char*)self, FX_HOOKS[I].shapeAt);
 	gInGlowFx = gFxBloomK > 0.0f;
+	if (gMode > 0 && gSoftParticles > 0.0f) {
+		switch (I) {
+		case 3: gInSoftFx = true; break;
+		case 5: gInSoftFx = self && *(const int*)((const char*)self + 4) == 1; break;
+		case 6: gInSoftFx = isJetFlameShape((const char*)self, FX_HOOKS[I].shapeAt); break;
+		default: gInSoftFx = false; break;
+		}
+	} else {
+		gInSoftFx = false;
+	}
 	if (FX_HOOKS[I].shapeAt < 0 && gMode > 0 && gBloom > 0.0f)
 		noteSeenEffect(FX_HOOKS[I].name, strlen(FX_HOOKS[I].name));
 	((TerrainRenderFn)gOrigFxRender[I])(self, rc);
 	gInGlowFx = was;
+	gInSoftFx = wasSoft;
 	gFxBloomK = wasK;
 }
 static void* const FX_HOOK_FNS[FX_HOOK_COUNT] = { (void*)hookFxRender<0>, (void*)hookFxRender<1>,
@@ -7458,7 +7702,12 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	if (why != SCREEN_NONE) ++gScreenSeen[why];
 	const bool screen = why == SCREEN_MARKED;
 	if (!gInShapeBase) {
+		SoftFxState sfx;
+		const bool soft = gInSoftFx && !gInStructure && !gInForceField && layers == 1 && !hazed &&
+			*(const int*)(s + 0x264) == 1 /* MODULATE */ && beginSoftFx(sfx);
+		if (soft) ++gSoftFxDraws;
 		((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
+		if (soft) endSoftFx(sfx);
 		if (marked) endFieldMark(fm);
 		if (screen) endScreenMark(sm);
 		return;
@@ -7522,6 +7771,7 @@ static BYTE* const TS_HUD_CALL = (BYTE*)0x00557cb3;       // e8 rel32, after pus
 typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, int a, int* b, int* c);
 
 static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
+	gFxDepthValid = false;
 	if ((gFxaa || gSharpen > 0.0f || gBloom > 0.0f || gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive()) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
 		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
 		// The top control (the canvas content) spans the window, so its extent is the window's size.
@@ -7572,7 +7822,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	gHasSkyTex = gSkyBlitValid;
 	gHasFrameStockHaze = false;
 	refreshSkyLighting();
-	if (gBackdrop != BackdropDone) gSceneValid = false;
+	if (gBackdrop != BackdropDone) { gSceneValid = false; gFxDepthValid = false; }
 	if (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gFxaa || gSharpen > 0.0f) captureAoView(); // FXAA, sharpening: sky test
 	if (rc && self) {
 		char* camPre = *((char**)rc + 1);
@@ -8446,6 +8696,19 @@ static const char* __cdecl cmdSetShapeSpec(void*, int, int argc, const char** ar
 	return "True";
 }
 
+static const char* __cdecl cmdSetSoftParticles(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 3.0f) v = 3.0f;
+	gSoftParticles = v;
+	if (gSoftParticles <= 0.0f) gFxDepthValid = false;
+	char text[32];
+	snprintf(text, sizeof(text), "%.2f", gSoftParticles);
+	print("TangerineTrees: soft particles fade = %sm", text);
+	return "True";
+}
+
 static const char* __cdecl cmdSetShapeRim(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
@@ -8739,12 +9002,13 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "shapeskyfill") v = gShapeSkyFill;
 	else if (key == "shapespec") v = gShapeSpec;
 	else if (key == "shaperim") v = gShapeRim;
+	else if (key == "softparticles") v = gSoftParticles;
 	else {
 		print("TangerineTrees::Get(enabled | preset | presetname | presetcount | aniso | detail | normals | lighting | "
 			"occlusion | skyblend | atmofog | mist | fxaa | sharpen | bloom | bloomdebug | antitile | terraindrop | facets | "
 			"edges | polygrid | picmip | saturation | shadowlift | skyambient | worldhaze | skyclamp | buildings | "
 			"buildingrelief | buildingglow | buildingshine | buildinglamps | buildingnormals | buildingdetail | buildingdebug | "
-			"shapelight | shapeskyfill | shapespec | shaperim)");
+			"shapelight | shapeskyfill | shapespec | shaperim | softparticles)");
 		return "";
 	}
 	snprintf(result, sizeof(result), "%g", v);
@@ -8814,6 +9078,7 @@ static void resetToDefaults() {
 	gShapeSkyFill = 1.0f;
 	gShapeSpec = 1.0f;
 	gShapeRim = 0.0f;
+	gSoftParticles = 0.75f;
 	gSunDir[0] = -0.6124f;
 	gSunDir[1] = 0.3536f;
 	gSunDir[2] = 0.7071f;
@@ -8942,6 +9207,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("shapeskyfill", gShapeSkyFill, 0.0f, 3.0f);
 	tryFloat("shapespec", gShapeSpec, 0.0f, 3.0f);
 	tryFloat("shaperim", gShapeRim, 0.0f, 1.0f);
+	tryFloat("softparticles", gSoftParticles, 0.0f, 3.0f);
 
 	auto itSun = kv.find("sundir");
 	if (itSun != kv.end()) {
@@ -9054,6 +9320,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gShapeSkyFill - 1.0f) > 1e-3f) fprintf(fp, "ShapeSkyFill=%.2f\n", gShapeSkyFill);
 	if (fabsf(gShapeSpec - 1.0f) > 1e-3f) fprintf(fp, "ShapeSpec=%.2f\n", gShapeSpec);
 	if (gShapeRim > 0.0f) fprintf(fp, "ShapeRim=%.2f\n", gShapeRim);
+	if (fabsf(gSoftParticles - 0.75f) > 1e-3f) fprintf(fp, "SoftParticles=%.2f\n", gSoftParticles);
 	if (gCustomSunDirSet)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
 	fclose(fp);
@@ -9191,11 +9458,12 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gCustomSunDirSet ? " | sunDir=custom" : (*gPlanetShadows ? " | sunDir=map" : (gSkyLightActive ? " | sunDir=sky" : " | sunDir=default")),
 		gHillShadow, gHillShadowEpoch ? "512x512" : "pending", gHillShadowBuildMs);
 	print("%s", line);
-	snprintf(line, sizeof(line), "  Shape light: %s | fill=%.2f spec=%.2f rim=%.2f | per-pixel batches=%u",
-		gShapeLight ? "on" : "off", gShapeSkyFill, gShapeSpec, gShapeRim, gShapeLitDraws);
+	snprintf(line, sizeof(line), "  Shape light: %s | fill=%.2f spec=%.2f rim=%.2f | per-pixel batches=%u | softFx=%.2fm (%u batches)",
+		gShapeLight ? "on" : "off", gShapeSkyFill, gShapeSpec, gShapeRim, gShapeLitDraws, gSoftParticles, gSoftFxDraws);
 	print("%s", line);
 	gStructDraws[0] = gStructDraws[1] = gShapeDraws[0] = gShapeDraws[1] = 0;
 	gShapeLitDraws = 0;
+	gSoftFxDraws = 0;
 	return "True";
 }
 
@@ -9277,6 +9545,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetShapeSkyFill", cmdSetShapeSkyFill, 0);
 	addCommand(console, 0, "TangerineTrees::SetShapeSpec", cmdSetShapeSpec, 0);
 	addCommand(console, 0, "TangerineTrees::SetShapeRim", cmdSetShapeRim, 0);
+	addCommand(console, 0, "TangerineTrees::SetSoftParticles", cmdSetSoftParticles, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
 	addCommand(console, 0, "TangerineTrees::Info", cmdInfo, 0);

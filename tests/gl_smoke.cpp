@@ -3108,6 +3108,117 @@ static void testOpenGL() {
 		gViewTick.QuadPart = 0;
 	}
 
+	// Soft particles: alpha-blended smoke & additive blasts fade smoothly into a sloped floor,
+	// leave open-air particles untouched, skip opaque depth-write draws, and restore GL state.
+	{
+		check(gSoftFxProg != 0 && gLocSoftDepth >= 0 && gLocSoftProjZ >= 0 && gLocSoftDist >= 0 &&
+			fabsf(gSoftParticles - 0.75f) < 1e-4f,
+			"Soft particles shader linked, uniforms present, defaults to 0.75 m");
+		glViewport(0, 0, 128, 128);
+		glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-1, 1, -1, 1, 1, 100);
+		glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+		GLuint tWhite = 0;
+		glGenTextures(1, &tWhite);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, tWhite);
+		const unsigned char pxWhite[4] = { 255, 255, 255, 255 };
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, pxWhite);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glEnable(GL_TEXTURE_2D);
+		glEnable(GL_DEPTH_TEST);
+		glDepthFunc(GL_LESS);
+		glDisable(GL_LIGHTING);
+		glDisable(GL_FOG);
+		glDisable(GL_ALPHA_TEST);
+
+		// Draw a dark blue-gray wall sloping from z=-4 (bottom y=-2) to z=-7 (top y=+2), covering full view.
+		auto drawScene = [&]() {
+			glClearColor(0.05f, 0.05f, 0.10f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glDisable(GL_BLEND);
+			glDepthMask(GL_TRUE);
+			glColor4f(0.15f, 0.15f, 0.25f, 1.0f);
+			glBegin(GL_QUADS);
+			glTexCoord2f(0, 0); glVertex3f(-10, -5, -4.0f);
+			glTexCoord2f(1, 0); glVertex3f( 10, -5, -4.0f);
+			glTexCoord2f(1, 1); glVertex3f( 10,  5, -7.0f);
+			glTexCoord2f(0, 1); glVertex3f(-10,  5, -7.0f);
+			glEnd();
+		};
+		// Flat vertical smoke/blast billboard at z=-5.0 (intersects the sloped wall at y = -1.667,
+		// so just above intersection dScene-dFrag is tiny, higher up dScene-dFrag > 1.0 m).
+		auto drawBillboard = [&](bool soft, GLenum srcB, GLenum dstB, bool keepDepthWrite, unsigned char out[3][3]) {
+			drawScene();
+			glEnable(GL_BLEND);
+			glBlendFunc(srcB, dstB);
+			glDepthMask(keepDepthWrite ? GL_TRUE : GL_FALSE);
+			gFxDepthValid = false;
+			glfn.glActiveTexture(GL_TEXTURE6);
+			GLuint dummyTex = tWhite;
+			glBindTexture(GL_TEXTURE_2D, dummyTex);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			SoftFxState st;
+			const bool on = soft && beginSoftFx(st);
+			glColor4f(0.9f, 0.9f, 0.9f, 0.8f);
+			glBegin(GL_QUADS);
+			glTexCoord2f(0, 0); glVertex3f(-10, -5, -5.0f);
+			glTexCoord2f(1, 0); glVertex3f( 10, -5, -5.0f);
+			glTexCoord2f(1, 1); glVertex3f( 10,  5, -5.0f);
+			glTexCoord2f(0, 1); glVertex3f(-10,  5, -5.0f);
+			glEnd();
+			GLint actAfter = 0, tex6After = 0, progAfter = 0;
+			if (on) {
+				endSoftFx(st);
+				glGetIntegerv(GL_ACTIVE_TEXTURE, &actAfter);
+				glGetIntegerv(GL_CURRENT_PROGRAM, &progAfter);
+				glfn.glActiveTexture(GL_TEXTURE6);
+				glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex6After);
+				glfn.glActiveTexture(GL_TEXTURE0);
+			}
+			glDepthMask(GL_TRUE);
+			glDisable(GL_BLEND);
+			// Read 3 vertical samples: near intersection, mid, far from wall (wall depth ~ -5.05, -5.5, -6.5).
+			// At z=-5.0, screen y_ndc = y / 5: intersection y=-1.667 -> y_ndc=-0.333 -> py=42.7.
+			// So py=44 (tiny gap ~0.1m), py=52 (~0.6m), py=80 (~2m).
+			glReadPixels(64, 44, 1, 1, GL_RGB, GL_UNSIGNED_BYTE, out[0]);
+			glReadPixels(64, 52, 1, 1, GL_RGB, GL_UNSIGNED_BYTE, out[1]);
+			glReadPixels(64, 80, 1, 1, GL_RGB, GL_UNSIGNED_BYTE, out[2]);
+			return !on || (actAfter == GL_TEXTURE0 && progAfter == 0 && (GLuint)tex6After == dummyTex);
+		};
+
+		gSoftParticles = 0.75f;
+		unsigned char aOff[3][3] = {}, aOn[3][3] = {};
+		drawBillboard(false, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, false, aOff);
+		const bool restoredAlpha = drawBillboard(true, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, false, aOn);
+		unsigned char add1Off[3][3] = {}, add1On[3][3] = {};
+		drawBillboard(false, GL_ONE, GL_ONE, false, add1Off);
+		drawBillboard(true, GL_ONE, GL_ONE, false, add1On);
+		unsigned char addSOff[3][3] = {}, addSOn[3][3] = {};
+		drawBillboard(false, GL_SRC_ALPHA, GL_ONE, false, addSOff);
+		drawBillboard(true, GL_SRC_ALPHA, GL_ONE, false, addSOn);
+		unsigned char dwOn[3][3] = {};
+		drawBillboard(true, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, true, dwOn);
+
+		printf("  soft fx alpha: off=(%u,%u,%u) on=(%u,%u,%u) restored=%d\n",
+			aOff[0][0], aOff[1][0], aOff[2][0], aOn[0][0], aOn[1][0], aOn[2][0], (int)restoredAlpha);
+		printf("  soft fx add(1,1): off=(%u,%u,%u) on=(%u,%u,%u) | add(a,1): off=(%u,%u,%u) on=(%u,%u,%u) | dw=%u\n",
+			add1Off[0][0], add1Off[1][0], add1Off[2][0], add1On[0][0], add1On[1][0], add1On[2][0],
+			addSOff[0][0], addSOff[1][0], addSOff[2][0], addSOn[0][0], addSOn[1][0], addSOn[2][0], dwOn[0][0]);
+		check(restoredAlpha &&
+			(int)aOn[0][0] < (int)aOff[0][0] - 80 && (int)aOn[0][0] < (int)aOn[1][0] &&
+			(int)aOn[1][0] < (int)aOn[2][0] && abs((int)aOn[2][0] - (int)aOff[2][0]) <= 2,
+			"Soft particles alpha: fades smoothly at floor intersection, matches stock in open air, restores GL state");
+		check((int)add1On[0][0] < (int)add1Off[0][0] - 80 && abs((int)add1On[2][0] - (int)add1Off[2][0]) <= 2 &&
+			(int)addSOn[0][0] < (int)addSOff[0][0] - 80 && abs((int)addSOn[2][0] - (int)addSOff[2][0]) <= 2 &&
+			dwOn[0][0] == aOff[0][0] && glGetError() == GL_NO_ERROR,
+			"Soft particles additive: fades RGB without dark halo, skips opaque depth-write draws");
+		glDeleteTextures(1, &tWhite);
+		glfn.glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, 0);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		gFxDepthValid = false;
+	}
+
 	releaseGLResources();
 	wglMakeCurrent(NULL, NULL);
 	wglDeleteContext(hglrc);
