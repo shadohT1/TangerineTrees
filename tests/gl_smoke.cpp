@@ -2065,6 +2065,70 @@ static void testOpenGL() {
 			prog2 == (GLint)gTerrainProg && act2 == GL_TEXTURE3 && glGetError() == GL_NO_ERROR,
 			"FXAA + sharpen: the edge stays smoothed, flat areas exact, program and texture unit restored");
 
+		// Sky: the engine's sky writes depth as a sphere about 0.93 x visibleDistance away, and the cleared depth is 1.
+		// The same aliased edge is smoothed on geometry 100 m away (left) and left exact on the sky sphere (middle) and
+		// on cleared depth (right), with the view's projection taken as at the terrain pass; depth state is restored.
+		{
+			const float n = 0.5f, f = 2000.0f, vis = 600.0f;
+			const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -(f + n) / (f - n), -1, 0, 0, -2 * f * n / (f - n), 0 };
+			auto depthOf = [&](float dist) { return 0.5 * ((proj[10] * -dist + proj[14]) / dist + 1.0); };
+			memcpy(gAoProj, proj, sizeof(proj));
+			gAoVp[0] = 0; gAoVp[1] = 0; gAoVp[2] = 128; gAoVp[3] = 128;
+			const float visWas = gLastTrsVisDist;
+			gLastTrsVisDist = vis;
+			glDepthMask(GL_TRUE);
+			glClearDepth(1.0);
+			glClear(GL_DEPTH_BUFFER_BIT);
+			glEnable(GL_SCISSOR_TEST);
+			glScissor(0, 0, 42, 128);
+			glClearDepth(depthOf(100.0f));
+			glClear(GL_DEPTH_BUFFER_BIT);
+			glScissor(42, 0, 44, 128);
+			glClearDepth(depthOf(0.93f * vis));
+			glClear(GL_DEPTH_BUFFER_BIT);
+			glClearDepth(1.0);
+			glDisable(GL_SCISSOR_TEST);
+			glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT);
+			glColor3f(1.0f, 1.0f, 1.0f);
+			glBegin(GL_QUADS);
+			glVertex2f(-1.0f, -1.0f); glVertex2f(1.0f, -1.0f); glVertex2f(1.0f, 0.13f); glVertex2f(-1.0f, -0.17f);
+			glEnd();
+			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, before);
+			glDepthFunc(GL_LEQUAL);
+			glEnable(GL_DEPTH_TEST);
+			glfn.glActiveTexture(GL_TEXTURE5);
+			GLint tex5 = 0;
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex5);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			gAoProjValid = true;
+			applyFxaa(0, 0, 128, 128);
+			GLint func = 0, tex5After = 0;
+			glGetIntegerv(GL_DEPTH_FUNC, &func);
+			const bool depthOn = glIsEnabled(GL_DEPTH_TEST) != 0;
+			glfn.glActiveTexture(GL_TEXTURE5);
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex5After);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glDisable(GL_DEPTH_TEST);
+			glDepthFunc(GL_LESS);
+			gLastTrsVisDist = visWas;
+			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, after);
+			int geoMids = 0, sphereChanged = 0, clearedChanged = 0;
+			for (int y = 0; y < 128; ++y)
+				for (int x = 0; x < 128; ++x) {
+					const int i = (y * 128 + x) * 4;
+					const bool changed = memcmp(after + i, before + i, 3) != 0;
+					if (x < 40) geoMids += after[i] > 8 && after[i] < 247;
+					if (x > 43 && x < 84) sphereChanged += changed;
+					if (x > 87) clearedChanged += changed;
+				}
+			printf("  FXAA + sharpen: geometry edge pixels %d; changed on the sky sphere %d, on cleared depth %d\n",
+				geoMids, sphereChanged, clearedChanged);
+			check(geoMids >= 16 && sphereChanged == 0 && clearedChanged == 0 && func == GL_LEQUAL && depthOn &&
+				tex5After == tex5 && !gAoProjValid && glGetError() == GL_NO_ERROR,
+				"FXAA + sharpen: geometry smoothed, sky sphere and cleared depth left exact, state restored");
+		}
+
 		// Bloom: a 4x4 glow patch (alpha 0, the building shader's mark) on grey spills its colour onto the grey around it.
 		// A shape-like patch written with alpha 0.82 and a translucent quad blended over the grey (alpha 0.75) add
 		// nothing; far grey stays exact; moving the patch by a pixel keeps the spilled light's total.
