@@ -2703,7 +2703,6 @@ static void testOpenGL() {
 		li.ambientColor[0] = 42.0f / 255.0f; li.ambientColor[1] = 22.0f / 255.0f; li.ambientColor[2] = 14.0f / 255.0f;
 		li.mapSunColor[0] = li.mapSunColor[1] = li.mapSunColor[2] = 0.69f;
 		li.mapAmbientColor[0] = li.mapAmbientColor[1] = li.mapAmbientColor[2] = 0.20f;
-		gSkyLightEnabled = true;
 		applySkyLightingInfo(li, true);
 		const float sunMLum = 0.299f * gSkyLightSunMul[0] + 0.587f * gSkyLightSunMul[1] + 0.114f * gSkyLightSunMul[2];
 		const float ambMLum = 0.299f * gSkyLightAmbMul[0] + 0.587f * gSkyLightAmbMul[1] + 0.114f * gSkyLightAmbMul[2];
@@ -2790,15 +2789,13 @@ static void testOpenGL() {
 		glfn.glActiveTexture(GL_TEXTURE1);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, cyan);
 		const bool okLamp = renderWall(lampPx);
-		const char* slOff[] = { "SetSkyLight", "map" };
-		cmdSetSkyLight(NULL, 0, 2, slOff);
+		applySkyLightingInfo(SkyLightingInfo{}, false);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
 		const bool okOff = renderWall(mapPx);
-		const char* slOn[] = { "SetSkyLight", "sky" };
-		cmdSetSkyLight(NULL, 0, 2, slOn);
+		applySkyLightingInfo(li, true);
 		glfn.glActiveTexture(GL_TEXTURE0); glDeleteTextures(1, &tBase); glDeleteTextures(1, &tLight);
 		check(okSun && okLamp && !okOff && sunPx[0] > sunPx[2] * 3 && lampPx[2] > 170,
-			"building shader takes sunset tint on neutral walls, keeps saturated cyan lamp, and skips when SetSkyLight(map)");
+			"building shader takes sunset tint on neutral walls, keeps saturated cyan lamp, and skips when inactive");
 
 		// Review check 1: night sky multiplier stays within 80%-100% of map luminance (alienight & lushsky_night & nitesky).
 		{

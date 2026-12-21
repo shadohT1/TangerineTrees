@@ -30,7 +30,6 @@
 //  TangerineTrees::SetNormals(0..2)
 //  TangerineTrees::SetLighting(0..2)
 //  TangerineTrees::SetSunDir(x, y, z | map)
-//  TangerineTrees::SetSkyLight(0|1 | map|sky)
 //  TangerineTrees::SetHillShadow(0..1)
 //  TangerineTrees::SetSkyBlend(0..1)
 //  TangerineTrees::SetSkyClamp(0|1)
@@ -2169,7 +2168,6 @@ static float gNormalStrength = 0.95f;
 static float gLightingStrength = 0.85f;
 static float gSunDir[3] = { -0.6124f, 0.3536f, 0.7071f }; // DangerousCrossing baked sun (az=60, inc=45)
 static bool gCustomSunDirSet = false;
-static bool gSkyLightEnabled = true; // TangerineTrees::SetSkyLight(0|1)
 struct SkyLightingInfo {
 	unsigned int size;
 	int active;
@@ -5255,7 +5253,7 @@ static void computeChannelMul(const float sky[3], const float mapRef[3], float w
 }
 
 static void applySkyLightingInfo(const SkyLightingInfo& info, bool present) {
-	if (!gSkyLightEnabled || !present || !info.active || info.weight <= 1e-4f) {
+	if (!present || !info.active || info.weight <= 1e-4f) {
 		gSkyLightActive = false;
 		gSkyLightWeight = 0.0f;
 		gSkyLightSunMul[0] = gSkyLightSunMul[1] = gSkyLightSunMul[2] = 1.0f;
@@ -5280,10 +5278,6 @@ static void applySkyLightingInfo(const SkyLightingInfo& info, bool present) {
 }
 
 static void refreshSkyLighting() {
-	if (!gSkyLightEnabled) {
-		applySkyLightingInfo(SkyLightingInfo{}, false);
-		return;
-	}
 	if (!gGetMsLighting) {
 		const ULONGLONG nowMs = GetTickCount64();
 		if (nowMs < gNextMsProbeMs) return;
@@ -7045,7 +7039,7 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	{
 		LARGE_INTEGER now;
 		QueryPerformanceCounter(&now);
-		if (!gSkyLightTick.QuadPart || (gSkySnapFreq.QuadPart > 0 && (now.QuadPart - gSkyLightTick.QuadPart) * 10 > gSkySnapFreq.QuadPart))
+		if (!gSkyLightTick.QuadPart || (gSkySnapFreq.QuadPart > 0 && (now.QuadPart - gSkyLightTick.QuadPart) * 60 > gSkySnapFreq.QuadPart))
 			refreshSkyLighting();
 	}
 	gAtSeed = (float)(((uintptr_t)self >> 4) % 1021); // each building keeps its render image while it exists
@@ -7603,23 +7597,6 @@ static const char* __cdecl cmdSetSunDir(void*, int, int argc, const char** argv)
 	char buf[64];
 	snprintf(buf, sizeof(buf), "(%.3f, %.3f, %.3f)", gSunDir[0], gSunDir[1], gSunDir[2]);
 	print("TangerineTrees: sun direction = %s", buf);
-	return "True";
-}
-
-static const char* __cdecl cmdSetSkyLight(void*, int, int argc, const char** argv) {
-	if (argc < 2 || !argv[1]) {
-		print("TangerineTrees::SetSkyLight(0|1 | map|sky)");
-		return "False";
-	}
-	if (!_stricmp(argv[1], "map") || !_stricmp(argv[1], "off") || !_stricmp(argv[1], "0")) {
-		gSkyLightEnabled = false;
-	} else if (!_stricmp(argv[1], "sky") || !_stricmp(argv[1], "on") || !_stricmp(argv[1], "1")) {
-		gSkyLightEnabled = true;
-	} else {
-		return "False";
-	}
-	if (!gSkyLightEnabled) applySkyLightingInfo(SkyLightingInfo{}, false);
-	print("TangerineTrees: sky lighting from MarmaladeSkies = %s", gSkyLightEnabled ? "on" : "off (map's own)");
 	return "True";
 }
 
@@ -8438,7 +8415,6 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "saturation") v = gSaturation;
 	else if (key == "shadowlift") v = gShadowLift;
 	else if (key == "skyambient") v = gSkyAmbient;
-	else if (key == "skylight") v = gSkyLightEnabled ? 1.0f : 0.0f;
 	else if (key == "edges") v = gEdgeStrength;
 	else if (key == "worldhaze") v = gWorldHazeSync ? 1.0f : 0.0f;
 	else if (key == "skyclamp") v = gSkyClamp ? 1.0f : 0.0f;
@@ -8458,7 +8434,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else {
 		print("TangerineTrees::Get(enabled | preset | presetname | presetcount | aniso | detail | normals | lighting | "
 			"occlusion | skyblend | atmofog | mist | fxaa | sharpen | bloom | bloomdebug | antitile | terraindrop | facets | "
-			"edges | polygrid | picmip | saturation | shadowlift | skyambient | skylight | worldhaze | skyclamp | buildings | "
+			"edges | polygrid | picmip | saturation | shadowlift | skyambient | worldhaze | skyclamp | buildings | "
 			"buildingrelief | buildingglow | buildingshine | buildinglamps | buildingnormals | buildingdetail | buildingdebug)");
 		return "";
 	}
@@ -8530,7 +8506,6 @@ static void resetToDefaults() {
 	gSunDir[2] = 0.7071f;
 	gCustomSunDirSet = false;
 	gHillShadowSunDirty = true;
-	gSkyLightEnabled = true;
 	applyPresetInternal(0, false, false);
 }
 
@@ -8638,7 +8613,6 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("shadowlift", gShadowLift, 0.0f, 1.0f);
 	tryFloat("alpha", gAlpha, 0.0f, 1.0f);
 	if (tryBool("worldhaze", gWorldHazeSync)) gHasSkyAvg = false;
-	tryBool("skylight", gSkyLightEnabled);
 	tryBool("mist", gMist);
 	tryBool("fxaa", gFxaa);
 	tryBool("antitile", gAntiTile);
@@ -8736,7 +8710,6 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gSaturation - p.saturation) > 1e-3f) fprintf(fp, "Saturation=%.2f\n", gSaturation);
 	if (fabsf(gShadowLift - p.shadowLift) > 1e-3f) fprintf(fp, "ShadowLift=%.2f\n", gShadowLift);
 	if (gWorldHazeSync != p.worldHaze) fprintf(fp, "WorldHaze=%s\n", gWorldHazeSync ? "true" : "false");
-	if (!gSkyLightEnabled) fprintf(fp, "SkyLight=false\n");
 	if (fabsf(gAlpha - 0.55f) > 1e-3f) fprintf(fp, "Alpha=%.2f\n", gAlpha);
 	if (!gMist) fprintf(fp, "Mist=false\n");
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
@@ -8890,8 +8863,8 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 			snprintf(line, sizeof(line), "  Buildings loading: not started");
 		print("%s", line);
 	}
-	snprintf(line, sizeof(line), "  Sky light: %s | active=%s w=%.2f | sunMul=(%.2f,%.2f,%.2f) ambMul=(%.2f,%.2f,%.2f)%s | hillShadow=%.2f (%s, %.1fms)",
-		gSkyLightEnabled ? "on" : "off", gSkyLightActive ? "yes" : "no", gSkyLightWeight,
+	snprintf(line, sizeof(line), "  Sky light: active=%s w=%.2f | sunMul=(%.2f,%.2f,%.2f) ambMul=(%.2f,%.2f,%.2f)%s | hillShadow=%.2f (%s, %.1fms)",
+		gSkyLightActive ? "yes" : "no", gSkyLightWeight,
 		gSkyLightSunMul[0], gSkyLightSunMul[1], gSkyLightSunMul[2],
 		gSkyLightAmbMul[0], gSkyLightAmbMul[1], gSkyLightAmbMul[2],
 		gCustomSunDirSet ? " | sunDir=custom" : (*gPlanetShadows ? " | sunDir=map" : (gSkyLightActive ? " | sunDir=sky" : " | sunDir=default")),
@@ -8920,7 +8893,6 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetNormals", cmdSetNormals, 0);
 	addCommand(console, 0, "TangerineTrees::SetLighting", cmdSetLighting, 0);
 	addCommand(console, 0, "TangerineTrees::SetSunDir", cmdSetSunDir, 0);
-	addCommand(console, 0, "TangerineTrees::SetSkyLight", cmdSetSkyLight, 0);
 	addCommand(console, 0, "TangerineTrees::SetSkyBlend", cmdSetSkyBlend, 0);
 	addCommand(console, 0, "TangerineTrees::SetSkyClamp", cmdSetSkyClamp, 0);
 	addCommand(console, 0, "TangerineTrees::SetAtmoFog", cmdSetAtmoFog, 0);
