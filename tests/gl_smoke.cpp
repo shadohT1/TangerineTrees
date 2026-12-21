@@ -3039,7 +3039,7 @@ static void testOpenGL() {
 			glDisable(GL_LIGHT0);
 			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(-10, 10, -10, 10, -10, 10);
 			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
-			gShapeSkyFill = 1.0f; gShapeSpec = 1.5f;
+			gShapeSkyFill = 1.5f; gShapeSpec = 1.5f;
 			printf("  shape spec (def=%d): silver %u->%u (d=%d) red=(%u,%u,%u)->(%u,%u,%u) back=%u->%u dark=%u->%u\n",
 				(int)specDefOk, s0[0], s1[0], (int)s1[0] - (int)s0[0],
 				r0[0], r0[1], r0[2], r1[0], r1[1], r1[2], b0[0], b1[0], d0[0], d1[0]);
@@ -3064,23 +3064,30 @@ static void testOpenGL() {
 			applySkyLightingInfo(li, true);
 			gShapeSkyFill = 1.0f; gShapeSpec = 0.0f; gShapeRim = 0.0f;
 			unsigned char upC[3] = {}, upE[3] = {}, dnC[3] = {}, dnE[3] = {}, stC[3] = {}, stE[3] = {};
+			unsigned char up2[3] = {}, dn2[3] = {};
 			drawQuadAt(1, 0, 0, 1, 0, upC, upE);
 			drawQuadAt(1, 0, 0, -1, 0, dnC, dnE);
 			drawQuadAt(2, 0, 0, 1, 0, stC, stE);
+			gShapeSkyFill = 2.0f;
+			drawQuadAt(1, 0, 0, 1, 0, up2, upE);
+			drawQuadAt(1, 0, 0, -1, 0, dn2, dnE);
+			gShapeSkyFill = 1.5f;
 			auto lumOf = [](const unsigned char p[3]) { return 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]; };
 			const float lUp = lumOf(upC), lDn = lumOf(dnC), lStock = lumOf(stC);
 			const float lMean = 0.5f * (lUp + lDn);
-			printf("  shape sky fill: up=(%u,%u,%u lum=%.1f) dn=(%u,%u,%u lum=%.1f) mean=%.1f stock=%.1f\n",
-				upC[0], upC[1], upC[2], lUp, dnC[0], dnC[1], dnC[2], lDn, lMean, lStock);
-			check(lUp > lDn + 15.0f && upC[2] > upC[0] && fabsf(lMean - lStock) <= 2.5f,
-				"Shape sky fill: top gets sky tint, spherical mean luminance matches stock");
+			const float lUp2 = lumOf(up2), lDn2 = lumOf(dn2), lMean2 = 0.5f * (lUp2 + lDn2);
+			printf("  shape sky fill: f1 up=(%u,%u,%u %.1f) dn=(%u,%u,%u %.1f) mean=%.1f | f2 up=%.1f dn=%.1f mean=%.1f stock=%.1f\n",
+				upC[0], upC[1], upC[2], lUp, dnC[0], dnC[1], dnC[2], lDn, lMean, lUp2, lDn2, lMean2, lStock);
+			check(lUp > lDn + 15.0f && upC[2] > upC[0] && fabsf(lMean - lStock) <= 2.5f &&
+				(lUp2 - lDn2) > (lUp - lDn) + 15.0f && fabsf(lMean2 - lStock) <= 2.5f,
+				"Shape sky fill: top gets sky tint, stronger fill widens contrast while mean luminance matches stock");
 			applySkyLightingInfo(SkyLightingInfo{}, false);
 		}
 
 		// Rim light: default off (0.0), and brightens grazing normal when turned on.
 		{
 			resetToDefaults();
-			const bool defOff = (gShapeRim == 0.0f && gShapeLight && fabsf(gShapeSkyFill - 1.0f) < 1e-4f);
+			const bool defOff = (gShapeRim == 0.0f && gShapeLight && fabsf(gShapeSkyFill - 1.5f) < 1e-4f);
 			gViewRot[6] = 0.0f; gViewRot[7] = 1.0f; gViewRot[8] = 0.0f;
 			const GLfloat ambRim[4] = { 0.30f, 0.30f, 0.30f, 1.0f };
 			glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambRim);

@@ -45,7 +45,7 @@
 //  TangerineTrees::SetSaturation(0..2)
 //  TangerineTrees::SetShadowLift(0..1)
 //  TangerineTrees::SetShapeLight(0|1)
-//  TangerineTrees::SetShapeSkyFill(0..1)
+//  TangerineTrees::SetShapeSkyFill(0..3)
 //  TangerineTrees::SetShapeSpec(0..3)
 //  TangerineTrees::SetShapeRim(0..1)
 //  TangerineTrees::Preset(nameOrIndex) / NextPreset() / ListPresets()
@@ -2670,10 +2670,11 @@ static const char* SHAPE_MAIN_SRC =
 "        evalGlLights(vEyeIn, Np, uLightMask, amb, diff);\n"
 "        if (uSkyFill > 0.001) {\n"
 "            float h = 0.5 + 0.5 * clamp(dot(Np, uUpEye), -1.0, 1.0);\n"
-"            float hemi = mix(1.0 - 0.22 * uSkyFill, 1.0 + 0.22 * uSkyFill, h);\n"
-"            vec3 bounceHue = vec3(1.05, 0.99, 0.90);\n"
+"            float hemiAmp = min(0.22 * uSkyFill, 0.55);\n"
+"            float hemi = mix(1.0 - hemiAmp, 1.0 + hemiAmp, h);\n"
+"            vec3 bounceHue = vec3(1.12, 0.99, 0.80);\n"
 "            bounceHue /= dot(bounceHue, vec3(0.299, 0.587, 0.114));\n"
-"            vec3 fillTint = mix(vec3(1.0), mix(bounceHue, uSkyAmbTint, h), 0.45 * uSkyFill);\n"
+"            vec3 fillTint = mix(vec3(1.0), mix(bounceHue, uSkyAmbTint, h), min(0.45 * uSkyFill, 1.0));\n"
 "            float ftLum = dot(fillTint, vec3(0.299, 0.587, 0.114));\n"
 "            if (ftLum > 1e-4) fillTint /= ftLum;\n"
 "            amb *= hemi * fillTint;\n"
@@ -2785,7 +2786,7 @@ static GLint gLocShapeSkyWeight = -1, gLocShapeVpOrigin = -1, gLocShapeVpSize = 
 	gLocShapeLightMode = -1, gLocShapeLightMask = -1, gLocShapeSkyFill = -1,
 	gLocShapeSkyAmbTint = -1, gLocShapeSpec = -1, gLocShapeSkyRefl = -1, gLocShapeRim = -1;
 static bool gShapeLight = true;    // TangerineTrees::SetShapeLight(0|1)
-static float gShapeSkyFill = 1.0f; // TangerineTrees::SetShapeSkyFill(0..1)
+static float gShapeSkyFill = 1.5f; // TangerineTrees::SetShapeSkyFill(0..3)
 static float gShapeSpec = 1.5f;    // TangerineTrees::SetShapeSpec(0..3)
 static float gShapeRim = 0.0f;     // TangerineTrees::SetShapeRim(0..1), off by default
 static unsigned gShapeMatUploaded = 0; // gMatCode is in the shape program when it matches gMatVersion
@@ -8422,7 +8423,7 @@ static const char* __cdecl cmdSetShapeSkyFill(void*, int, int argc, const char**
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
 	if (v < 0.0f) v = 0.0f;
-	if (v > 1.0f) v = 1.0f;
+	if (v > 3.0f) v = 3.0f;
 	gShapeSkyFill = v;
 	char text[32];
 	snprintf(text, sizeof(text), "%.2f", gShapeSkyFill);
@@ -8807,7 +8808,7 @@ static void resetToDefaults() {
 	gBldNormals = true;
 	gBldDetailRange = 6.0f;
 	gShapeLight = true;
-	gShapeSkyFill = 1.0f;
+	gShapeSkyFill = 1.5f;
 	gShapeSpec = 1.5f;
 	gShapeRim = 0.0f;
 	gSunDir[0] = -0.6124f;
@@ -8935,7 +8936,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryBool("buildingnormals", gBldNormals);
 	tryFloat("buildingdetail", gBldDetailRange, 1.0f, 64.0f);
 	tryBool("shapelight", gShapeLight);
-	tryFloat("shapeskyfill", gShapeSkyFill, 0.0f, 1.0f);
+	tryFloat("shapeskyfill", gShapeSkyFill, 0.0f, 3.0f);
 	tryFloat("shapespec", gShapeSpec, 0.0f, 3.0f);
 	tryFloat("shaperim", gShapeRim, 0.0f, 1.0f);
 
@@ -9047,7 +9048,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (!gBldNormals) fprintf(fp, "BuildingNormals=false\n");
 	if (fabsf(gBldDetailRange - 6.0f) > 1e-3f) fprintf(fp, "BuildingDetail=%.2f\n", gBldDetailRange);
 	if (!gShapeLight) fprintf(fp, "ShapeLight=false\n");
-	if (fabsf(gShapeSkyFill - 1.0f) > 1e-3f) fprintf(fp, "ShapeSkyFill=%.2f\n", gShapeSkyFill);
+	if (fabsf(gShapeSkyFill - 1.5f) > 1e-3f) fprintf(fp, "ShapeSkyFill=%.2f\n", gShapeSkyFill);
 	if (fabsf(gShapeSpec - 1.5f) > 1e-3f) fprintf(fp, "ShapeSpec=%.2f\n", gShapeSpec);
 	if (gShapeRim > 0.0f) fprintf(fp, "ShapeRim=%.2f\n", gShapeRim);
 	if (gCustomSunDirSet)
