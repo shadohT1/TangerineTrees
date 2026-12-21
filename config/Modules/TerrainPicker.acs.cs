@@ -675,25 +675,21 @@ function TerrainPicker::MakeWindow() {
 			HudButton::onClick(Obj::named("TerrainPickerBox" @ %i, "HudButton", %p, 210, %y - 3, %w - 234, 22), "TerrainPicker::Next", %i);
 		}
 		else {
-			// the stock slider art draws its + end on black and its - end clear: a black track under it matches them
-			%back = newObject("TerrainPickerSB" @ %i, FearGui::FGControl, 210, %y, 300, 17);
-			HudKit::addChild("TerrainPickerWin", "TerrainPickerSB" @ %i);
-			%back.opaque = "True";
-			%back.fillColor = "0 0 0";
-			// Inactive sliders draw no knob, and nothing can lie on the track (a control made later takes the
-			// clicks on the part it covers), so an accent line under the track shows the value (PlaceMark).
-			TerrainPicker::Fill("TerrainPickerM" @ %i, 226, %y + 18, 2, 3, $TerrainPicker::Accent);
-			%s = newObject("TerrainPickerS" @ %i, FearGui::FGSlider, 210, %y, 300, 17);
-			HudKit::addChild("TerrainPickerWin", "TerrainPickerS" @ %i);
-			%s.minVal = "0";
-			%s.maxVal = "1";
-			%s.numDiscreteValues = "0";
-			%s.consoleCommand = "TerrainPicker::Slide(" @ %i @ ");";
-			// Inactive: the game lets the arrow keys move keyboard focus between the active controls on screen,
-			// like Tab, and a control with the focus takes every key, so no key map, the menu's included, sees one.
-			// An inactive slider still clicks and drags.
-			%s.active = "False";
-			FGSlider::setDiscretePositions("TerrainPickerS" @ %i, 0);
+			// t1-script-libs' HudSlider draws its own track, bar and knob and never takes the keyboard (the game's
+			// FGSlider took every key once an arrow moved the focus to it). Its number is hidden: the label after it
+			// shows the value in the line's units. The steps are the line's (Slide), not whole numbers.
+			%s = Obj::named("TerrainPickerS" @ %i, "HudSlider", %p, 210, %y, 300, $TerrainPicker::Min[%i] @ " " @ $TerrainPicker::Max[%i]);
+			$TerrainPicker::Slider[%i] = %s;
+			Obj::set(%s, "whole", 0);
+			HudSlider::onChange(%s, "TerrainPicker::Slide", %i);
+			%c = Control::getId("TerrainPickerS" @ %i @ "T");
+			%c.fillColor = $TerrainPicker::Button;
+			%c.borderColor = $TerrainPicker::BoxEdge;
+			Control::getId("TerrainPickerS" @ %i @ "F").fillColor = $TerrainPicker::Accent;
+			%c = Control::getId("TerrainPickerS" @ %i @ "K");
+			%c.fillColor = $TerrainPicker::Accent;
+			%c.borderColor = $TerrainPicker::BoxEdge;
+			Control::setVisible("TerrainPickerS" @ %i @ "V", false);
 			Obj::named("TerrainPickerV" @ %i, "HudLabel", %p, 526, %y, %w - 546, 18);
 		}
 	}
@@ -743,7 +739,12 @@ function TerrainPicker::RowControls(%i) {
 		return "TerrainPickerL" @ %i @ %z @ " TerrainPickerCB" @ %i @ " TerrainPickerCI" @ %i @ " TerrainPickerBox" @ %i @ " TerrainPickerBox" @ %i @ "T";
 	if (%kind == "open")
 		return "TerrainPickerL" @ %i @ %z @ " TerrainPickerBox" @ %i @ " TerrainPickerBox" @ %i @ "T";
-	return "TerrainPickerL" @ %i @ %z @ " TerrainPickerSB" @ %i @ " TerrainPickerS" @ %i @ " TerrainPickerM" @ %i @ " TerrainPickerV" @ %i;
+	// the slider's track, bar, knob, grab handle and click strips (its own number, V, stays hidden)
+	%s = "TerrainPickerS" @ %i;
+	%names = "TerrainPickerL" @ %i @ %z @ " " @ %s @ "T " @ %s @ "F " @ %s @ "K " @ %s @ "G TerrainPickerV" @ %i;
+	for (%k = Obj::get($TerrainPicker::Slider[%i], "n") - 1; %k >= 0; %k--)
+		%names = %names @ " " @ %s @ "C" @ %k;
+	return %names;
 }
 
 function TerrainPicker::ClickTab(%t) {
@@ -766,9 +767,21 @@ function TerrainPicker::ShowTab(%t) {
 		%on = $TerrainPicker::RowTab[%i] == %t && TerrainPicker::Shown(%i);
 		if (%on && %first == -1)
 			%first = %i;
-		%names = TerrainPicker::RowControls(%i);
-		for (%k = 0; getWord(%names, %k) != -1; %k++)
-			Control::setVisible(getWord(%names, %k), %on);
+		// Only lines that change are shown or hidden: a slider line has over 40 controls, and the keys call this
+		// on every press. Opening and minimizing show every control, so they clear $TerrainPicker::Vis (0).
+		%vis = 1;
+		if (%on)
+			%vis = 2;
+		if ($TerrainPicker::Vis[%i] != %vis) {
+			$TerrainPicker::Vis[%i] = %vis;
+			if ($TerrainPicker::Names[%i] == "")
+				$TerrainPicker::Names[%i] = TerrainPicker::RowControls(%i);
+			%names = $TerrainPicker::Names[%i];
+			for (%k = 0; getWord(%names, %k) != -1; %k++)
+				Control::setVisible(getWord(%names, %k), %on);
+			if ($TerrainPicker::Kind[%i] == "slider")
+				Control::setVisible("TerrainPickerS" @ %i @ "V", false);
+		}
 	}
 	if ($TerrainPicker::RowTab[$TerrainPicker::Line] != %t || !TerrainPicker::Shown($TerrainPicker::Line))
 		$TerrainPicker::Line = %first;
@@ -776,50 +789,43 @@ function TerrainPicker::ShowTab(%t) {
 	TerrainPicker::Draw();
 }
 
+// Every line shown or hidden again by the next ShowTab (after the panel showed all its controls).
+function TerrainPicker::ForgetShown() {
+	for (%i = 0; %i < $TerrainPicker::Rows; %i++)
+		$TerrainPicker::Vis[%i] = 0;
+}
+
 function TerrainPicker::Minimize() {
+	TerrainPicker::ForgetShown();
 	HudPanel::toggle($TerrainPicker::Panel);
 	if (Obj::get($TerrainPicker::Panel, "collapsed") != 1)
 		TerrainPicker::ShowTab($TerrainPicker::CurTab);
 }
 
-// Sliders are only placed here (opening, a tab, the keys, a preset), never by a redraw, so a drag is not fought.
+// Sliders are only placed here (opening, a tab, the keys, a preset), never by a redraw or a drag, so a drag is not fought.
 function TerrainPicker::PlaceSlider(%i) {
-	if (!$TerrainPicker::Window || $TerrainPicker::Kind[%i] != "slider")
-		return;
-	%v = TerrainPicker::Value(%i);
-	Control::setValue("TerrainPickerS" @ %i, (%v - $TerrainPicker::Min[%i]) / ($TerrainPicker::Max[%i] - $TerrainPicker::Min[%i]));
-	TerrainPicker::PlaceMark(%i);
-}
-// The mark behind slider %i at its value: where the stock knob's centre sits, 240 to 476 px along the 300 px slider.
-function TerrainPicker::PlaceMark(%i) {
-	if (!$TerrainPicker::Window || $TerrainPicker::Kind[%i] != "slider")
-		return;
-	%f = (TerrainPicker::Value(%i) - $TerrainPicker::Min[%i]) / ($TerrainPicker::Max[%i] - $TerrainPicker::Min[%i]);
-	if (%f < 0)
-		%f = 0;
-	if (%f > 1)
-		%f = 1;
-	%m = Control::getId("TerrainPickerM" @ %i);
-	%m.extent = (floor(%f * 268) + 2) @ " 3";
+	if ($TerrainPicker::Window && $TerrainPicker::Kind[%i] == "slider")
+		HudSlider::set($TerrainPicker::Slider[%i], TerrainPicker::Value(%i));
 }
 
+// The lines on show only: ShowTab places a tab's sliders when it shows them.
 function TerrainPicker::PlaceSliders() {
 	for (%i = 0; %i < $TerrainPicker::Rows; %i++)
-		TerrainPicker::PlaceSlider(%i);
+		if ($TerrainPicker::Vis[%i] == 2)
+			TerrainPicker::PlaceSlider(%i);
 }
 
-// A slider moved: its 0 to 1 position, rounded to the line's steps.
-function TerrainPicker::Slide(%i) {
+// A slider was dragged or clicked to %v: rounded to the line's steps. The knob stays where the mouse put it.
+function TerrainPicker::Slide(%i, %v) {
 	$TerrainPicker::Fresh = false;
 	$TerrainPicker::Line = %i;
 	%min = $TerrainPicker::Min[%i];
 	%step = $TerrainPicker::Step[%i];
-	%v = %min + floor(Control::getValue("TerrainPickerS" @ %i) * ($TerrainPicker::Max[%i] - %min) / %step + 0.5) * %step;
+	%v = %min + floor((%v - %min) / %step + 0.5) * %step;
 	if (%v != TerrainPicker::Value(%i))
 		TerrainPicker::Set(%i, %v);
 	else
 		TerrainPicker::Draw();
-	TerrainPicker::PlaceMark(%i);
 }
 
 // ---- keys ----
@@ -923,14 +929,16 @@ function TerrainPicker::Open() {
 		%handle.fracPos = "0.5 0.5 0"; // the HUD places itself from this, a fraction of the space around it
 	}
 	if ($TerrainPicker::Window) {
-		HudPanel::expand($TerrainPicker::Panel);
+		// Expanding shows every control of every tab (over 1,500), which ShowTab then hides again: only a minimized
+		// window needs it. A closed one keeps each line as it was.
+		if (Obj::get($TerrainPicker::Panel, "collapsed") == 1) {
+			TerrainPicker::ForgetShown();
+			HudPanel::expand($TerrainPicker::Panel);
+		}
 		HudPanel::show($TerrainPicker::Panel);
 		$TerrainPicker::Fresh = true;
 		TerrainPicker::ShowTab($TerrainPicker::RowTab[$TerrainPicker::Line]);
 		cursorOn(MainWindow);
-		// A new slider's track length is only known once it has been drawn, so a value placed before that
-		// sits at the left end: place them again.
-		schedule("TerrainPicker::PlaceSliders();", 0.1);
 	}
 	else {
 		Control::setVisible("TerrainPicker::Hud", true);
@@ -1001,7 +1009,7 @@ function TerrainPicker::Init() {
 	if (!isFunction("import") && isFile("config\\libs\\lib.cs"))
 		exec("libs\\lib.cs");
 	if (isFunction("import"))
-		$TerrainPicker::Window = import("std.hud");
+		$TerrainPicker::Window = import("std.hud") && isFunction("HudSlider::init"); // std.hud 1.8 or newer
 	if (!$TerrainPicker::Window) {
 		Hud::New::Shaded("TerrainPicker::Hud", 0, 0, $TerrainPicker::W, $TerrainPicker::H, TerrainPicker::Wake, TerrainPicker::Close);
 		Control::setVisible("TerrainPicker::Hud", false);
