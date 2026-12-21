@@ -18,6 +18,28 @@ static void check(bool cond, const char* msg) {
 	}
 }
 
+static int gStubTerrainCalls = 0;
+static PFNGLUNIFORM1IPROC realUniform1i;
+static bool contactSamplersClear;
+static bool samplerPairIs(GLuint depth, GLuint scene, GLenum first = GL_TEXTURE5) {
+	GLint active, a, b;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glfn.glActiveTexture(first);
+	glGetIntegerv(GL_SAMPLER_BINDING, &a);
+	glfn.glActiveTexture(first + 1);
+	glGetIntegerv(GL_SAMPLER_BINDING, &b);
+	glfn.glActiveTexture(active);
+	return (GLuint)a == depth && (GLuint)b == scene;
+}
+static void APIENTRY inspectContactMode(GLint location, GLint value) {
+	if (location == gLocAoMode && value == 5)
+		contactSamplersClear = samplerPairIs(0, 0) && samplerPairIs(0, 0, GL_TEXTURE3);
+	realUniform1i(location, value);
+}
+static void __fastcall stubTerrainRender(void*, void*, void*) { ++gStubTerrainCalls; }
+static void APIENTRY noFramebuffers(GLsizei n, GLuint* names) { while (n-- > 0) *names++ = 0; }
+static GLenum APIENTRY incompleteTarget(GLenum) { return 0x8CD6; } // GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+
 static void testLogic() {
 	check(classifyTileName("lCCCC.BMP") == 0, "classify lCCCC.BMP == base");
 	check(classifyTileName("lCCCC4.BMP") == 0, "classify lCCCC4.BMP == base");
@@ -125,16 +147,16 @@ static void testLogic() {
 		clearImageCache();
 	}
 
-	// Verify all 7 visual presets have live sky-fog sync enabled (zero white-fog regression)
+	// Verify all visual presets have live sky-fog sync enabled (zero white-fog regression)
 	{
-		bool allSynced = (kPresetCount == 7);
+		bool allSynced = (kPresetCount == 8);
 		for (int i = 0; i < kPresetCount; ++i) {
 			if (!kPresets[i].worldHaze || kPresets[i].skyBlend < 0.60f) allSynced = false;
 		}
 		check(allSynced && kPresets[5].polyGrid >= 0.99f && kPresets[5].facets > 0.3f &&
 			kPresets[6].picmip >= 4.0f && kPresets[6].saturation < 0.7f &&
 			kPresets[6].shadowLift > 0.2f && kPresets[6].polyGrid == 0.0f,
-			"all 7 built-in presets sync distant fog with live sky, preset 6=hyper grid, preset 7=picmip faded");
+			"all 8 built-in presets sync distant fog with live sky, preset 6=hyper grid, preset 7=picmip faded");
 	}
 
 	// Verify auto-enable default (Mode 5, balanced) and TangerineTrees.ini persistence
@@ -149,6 +171,7 @@ static void testLogic() {
 		gBldDetailRange = 12.0f;
 		gBldLamps = false;
 		gSkyClamp = true;
+		gAoBias = 0.35f; // AO bias persists like the other AO knobs (L3)
 		const std::string iniPath = "Release\\test_tangerine_prefs.ini";
 		check(savePrefsToFile(iniPath), "savePrefsToFile writes clean .ini");
 
@@ -164,6 +187,11 @@ static void testLogic() {
 			"ini round-trip restores preset and fine-tune override");
 		check(!gBldEnabled && fabsf(gBldShine - 0.75f) < 1e-3f && gBldDetailRange == 12.0f && !gBldLamps && gSkyClamp,
 			"ini round-trip restores the building and horizon settings");
+		{
+			const char* getArgs[2] = { "Get", "aobias" };
+			check(fabsf(gAoBias - 0.35f) < 1e-3f && strcmp(cmdGet(NULL, 0, 2, getArgs), "0.35") == 0,
+				"ini round-trip restores AoBias and Get(aobias) reports it");
+		}
 
 		// Verify switching preset in .ini clears stale knobs cleanly
 		std::map<std::string, std::string> nextEntries;
@@ -174,6 +202,74 @@ static void testLogic() {
 			fabsf(gPicmip) < 1e-3f,
 			"switching preset in .ini does not leak stale picmip");
 
+		resetToDefaults();
+		gAo = 0.15f;
+		gSoftParticles = 0.5f;
+		gBldEnabled = false;
+		applyPresetInternal(resolvePresetIndex("quality"), false, true);
+		check(resolvePresetIndex("8") == 7 && gCurrentPreset == 7 && gAniso == 16 && gPicmip == 0 &&
+			gAo == 0.60f && gSunShadow == 0.40f && gHillShadow == 0.40f && gBldEnabled &&
+			gBldRelief == 1.10f && gShapeLight && gFxaa && gSoftParticles == 0.5f,
+			"Quality by name or number enables full detail and shadows without changing smoke");
+		applyPresetInternal(7, false, true);
+		cmdNextPreset(NULL, 0, 0, NULL);
+		check(gCurrentPreset == 0 && gAo == 0.15f && !gBldEnabled && gSunShadow == 0,
+			"cycling past Quality restores the session's shared settings");
+		applyPresetInternal(7, false, true);
+		gAo = gSunShadow = gToneCurve = 0;
+		gHillShadow = 0.3f;
+		gBldRelief = 1.0f;
+		gFxaa = false;
+		check(savePrefsToFile(iniPath), "save Quality with explicit overrides");
+		resetToDefaults();
+		check(gCurrentPreset == 0 && gAo == 0 && gBldEnabled && gFxaa &&
+			loadPrefsFromFile(iniPath) && gCurrentPreset == 7 && gAniso == 16 &&
+			gAo == 0 && gSunShadow == 0 && gToneCurve == 0 && gHillShadow == 0.3f &&
+			gBldRelief == 1.0f && gBldShine == 0.3f && !gFxaa && gSoftParticles == 0.5f,
+			"Quality reset and reload preserve zero and default-valued overrides");
+
+		struct Control {
+			const char* key;
+			decltype(&cmdSetHillShadow) set;
+			const char* maximum;
+			const char* initial;
+			const char* custom;
+			bool clamp;
+		};
+		const Control controls[] = {
+			{"hillshadow", cmdSetHillShadow, "1", "0.3", "0.3005", false},
+			{"shapelight", cmdSetShapeLight, "1", "1", "0", false},
+			{"shapeskyfill", cmdSetShapeSkyFill, "3", "1", "1.0005", true},
+			{"shapespec", cmdSetShapeSpec, "3", "1", "0.9995", true},
+			{"shaperim", cmdSetShapeRim, "1", "0", "0.0005", true},
+			{"softparticles", cmdSetSoftParticles, "3", "0.75", "0.7505", true},
+			{"sunshafts", cmdSetSunShafts, "1", "0.25", "0.2505", true},
+			{"aobias", cmdSetAoBias, "0.9", "0.5", "0.5005", false},
+		};
+		resetToDefaults();
+		for (const auto& c : controls) {
+			auto matches = [&](const char* value) {
+				const char* args[] = {"Get", c.key};
+				return !strcmp(cmdGet(NULL, 0, 2, args), value);
+			};
+			auto set = [&](const char* value) {
+				const char* args[] = {c.key, value};
+				return !strcmp(c.set(NULL, 0, 2, args), "True");
+			};
+			const bool bounds = matches(c.initial) && !set("nan") && !set("inf") && matches(c.initial) &&
+				set("-1") == c.clamp && matches(c.clamp ? "0" : c.initial) &&
+				set("0") && matches("0") && set("4") == c.clamp && matches(c.clamp ? c.maximum : "0") &&
+				set(c.maximum) && matches(c.maximum) && set(c.custom) && matches(c.custom);
+			check(bounds, (std::string("L3 setter bounds and Get for ") + c.key).c_str());
+		}
+		check(savePrefsToFile(iniPath), "L3 save custom controls to test INI");
+		resetToDefaults();
+		check(loadPrefsFromFile(iniPath), "L3 reload custom controls from test INI");
+		for (const auto& c : controls) {
+			const char* args[] = {"Get", c.key};
+			check(!strcmp(cmdGet(NULL, 0, 2, args), c.custom),
+				(std::string("L3 round-trip for ") + c.key).c_str());
+		}
 		DeleteFileA(iniPath.c_str());
 		resetToDefaults();
 	}
@@ -269,6 +365,26 @@ static void testOpenGL() {
 	check(ensureGLReady(), "ensureGLReady compiled & linked unified terrain shader");
 	printf("  GL_VERSION:  %s\n  GL_RENDERER: %s\n  MAX_ANISO:   %.0fx\n",
 		gGlVersionStr.c_str(), gGlRendererStr.c_str(), glfn.maxAniso);
+
+	// M7/L1: the default framebuffer may be complete when creation returned no name.
+	if (gGlReady && glfn.hasFboBlit) {
+		const auto gen = glfn.glGenFramebuffers;
+		const auto status = glfn.glCheckFramebufferStatus;
+		glfn.glGenFramebuffers = noFramebuffers;
+		const bool noName = ensureSceneTarget();
+		glfn.glGenFramebuffers = gen;
+		const GLenum err = glGetError();
+		const bool leakedName = glIsTexture(TEX_ID_SCENE) != 0;
+		glfn.glCheckFramebufferStatus = incompleteTarget;
+		const bool incomplete = ensureSceneTarget();
+		glfn.glCheckFramebufferStatus = status;
+		const bool leakedTarget = gSceneFbo || glIsTexture(TEX_ID_SCENE);
+		const bool retry = ensureSceneTarget() && gSceneFbo && glIsTexture(TEX_ID_SCENE);
+		printf("  M7 target: noName=%d err=0x%x leaks=%d/%d retry=%d\n",
+			(int)noName, err, (int)leakedName, (int)leakedTarget, (int)retry);
+		check(!noName && !err && !leakedName && !incomplete && !leakedTarget && retry && !glGetError(),
+			"M7 failed target creation releases partial resources and permits retry");
+	}
 
 	// Synthetic 256x256 MaterialMap
 	std::vector<uint8_t> matMap(256 * 256 * 2, 0);
@@ -2213,6 +2329,50 @@ static void testOpenGL() {
 			spill40 > 0 && labs(spill41 - spill40) * 20 <= spill40 && drawFbo == 0 && glGetError() == GL_NO_ERROR,
 			"Bloom: only marked glow spills, smoothly as it moves; shapes and translucent draws add nothing; draw FBO restored");
 
+		// L4: a view whose size is not a multiple of 4 must still bloom marks in its last columns and rows. The
+		// quarter targets round up to 32x32 for a 127x127 view and the composite maps by the real view size; a
+		// mark at x/y 124..126 sits past the last full 4x4 block of a truncated 31-wide target and would be lost.
+		{
+			const float shaftsWas = gSunShafts, toneWas = gToneCurve, gradeStrWas = gGradeStrength;
+			const int gradeWas = gGrade, bloomDbgWas = gBloomDebug, aoDbgWas = gAoDebug;
+			const float aoWas = gAo;
+			gSunShafts = 0.0f; gToneCurve = 0.0f; gGrade = 0; gGradeStrength = 0.0f;
+			gBloomDebug = 0; gAoDebug = 0; gAo = 0.0f;
+			auto edgeScene = [&]() {
+				glClearColor(128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, 1.0f);
+				glClear(GL_COLOR_BUFFER_BIT);
+				glEnable(GL_SCISSOR_TEST);
+				glScissor(124, 120, 3, 7);
+				glClearColor(0.1f, 0.4f, 1.0f, 0.0f);
+				glClear(GL_COLOR_BUFFER_BIT);
+				glDisable(GL_SCISSOR_TEST);
+			};
+			auto blueSpill = [](const uint8_t* on, const uint8_t* off) {
+				long s = 0;
+				for (int y = 114; y <= 119; ++y)
+					for (int x = 114; x <= 123; ++x) {
+						const int i = (y * 127 + x) * 4;
+						s += (int)on[i + 2] - (int)off[i + 2];
+					}
+				return s;
+			};
+			gBloom = 0.0f;
+			edgeScene();
+			applyFxaa(0, 0, 127, 127);
+			glReadPixels(0, 0, 127, 127, GL_RGBA, GL_UNSIGNED_BYTE, line);
+			gBloom = 1.0f;
+			edgeScene();
+			applyFxaa(0, 0, 127, 127);
+			glReadPixels(0, 0, 127, 127, GL_RGBA, GL_UNSIGNED_BYTE, bl);
+			const long spillEdge = blueSpill(bl, line);
+			printf("  bloom odd size: glow mark at 124..126 x 120..126, spilled blue beside it %ld (targets %d x %d)\n",
+				spillEdge, (int)gBloomW, (int)gBloomH);
+			gSunShafts = shaftsWas; gToneCurve = toneWas; gGrade = gradeWas; gGradeStrength = gradeStrWas;
+			gBloomDebug = bloomDbgWas; gAoDebug = aoDbgWas; gAo = aoWas;
+			check(spillEdge > 100 && gBloomW == 32 && gBloomH == 32 && glGetError() == GL_NO_ERROR,
+				"Bloom: a 127x127 view still spills glow marks in its last columns and rows (L4)");
+		}
+
 		// Effects mark by coverage: on grey (alpha 1) an additive beam at source alpha 0.5 leaves alpha 0.5 and its
 		// colour as stock; a darkening effect is not marked; an unblended one marks fully and is unblended again after.
 		auto fxQuad = [&](int x, bool cover, bool blend, GLenum s, GLenum d, float r, float g, float b, float a,
@@ -2710,6 +2870,51 @@ static void testOpenGL() {
 			sunMLum >= 0.80f - 1e-3f && sunMLum < 1.0f && ambMLum >= 0.80f - 1e-3f && ambMLum < 1.0f,
 			"sunset sky warms and dims bright day map luminance (80%-100%)");
 
+		gNextMsProbeMs = GetTickCount64() + 2000;
+		refreshSkyLighting();
+		check(!gSkyLightActive && gSkyLightWeight == 0 && gSkyLightSunMul[2] == 1 && gSkyLightAmbMul[0] == 1,
+			"H7 missing provider clears stale sky lighting even during probe cooldown");
+		gNextMsProbeMs = 0;
+
+		{ // M9: Mode 0 still draws the stock terrain but skips the provider probe and post matrix capture.
+			const int modeWas = gMode;
+			const float aoWas = gAo;
+			void* origWas = gOrigTerrainRender;
+			gOrigTerrainRender = (void*)stubTerrainRender;
+			gAo = 0.6f;
+			glMatrixMode(GL_PROJECTION);
+			glPushMatrix();
+			glLoadIdentity();
+			glFrustum(-1.0, 1.0, -1.0, 1.0, 1.0, 100.0);
+			glMatrixMode(GL_MODELVIEW);
+			auto run = [&](int mode, bool& probed, bool& captured) {
+				gMode = mode;
+				gNextMsProbeMs = 0;
+				gAoProjValid = false;
+				gStubTerrainCalls = 0;
+				hookTerrainRender(NULL, NULL, NULL);
+				probed = gNextMsProbeMs != 0; // no provider here, so a probe arms the cooldown
+				captured = gAoProjValid;
+			};
+			bool probed0, captured0, probed5, captured5;
+			run(0, probed0, captured0);
+			const int calls0 = gStubTerrainCalls;
+			run(5, probed5, captured5);
+			const int calls5 = gStubTerrainCalls;
+			glMatrixMode(GL_PROJECTION);
+			glPopMatrix();
+			glMatrixMode(GL_MODELVIEW);
+			gOrigTerrainRender = origWas;
+			gMode = modeWas;
+			gAo = aoWas;
+			gAoProjValid = false;
+			gNextMsProbeMs = 0;
+			printf("  M9 mode0 probed=%d captured=%d calls=%d; mode5 probed=%d captured=%d calls=%d\n",
+				probed0, captured0, calls0, probed5, captured5, calls5);
+			check(calls0 == 1 && !probed0 && !captured0 && calls5 == 1 && probed5 && captured5 && glGetError() == GL_NO_ERROR,
+				"M9 Mode 0 draws stock terrain without probing the sky provider or capturing post matrices");
+		}
+
 		// Night map with bright day sky must never brighten past 1.0 luminance.
 		li.sunColor[0] = 184.0f / 255.0f; li.sunColor[1] = 179.0f / 255.0f; li.sunColor[2] = 170.0f / 255.0f;
 		li.ambientColor[0] = 54.0f / 255.0f; li.ambientColor[1] = 67.0f / 255.0f; li.ambientColor[2] = 71.0f / 255.0f;
@@ -2897,6 +3102,18 @@ static void testOpenGL() {
 			vTop == 255 && vWrap < 30,
 			"hill shadows match sun direction, clear when overhead, and wrap across map border");
 
+		// Oblique ray from (250,252) crosses both seams and reaches (6,2)
+		// after 12 squares east and 6 north. Neither axis alone reaches the ridge.
+		std::fill(h.begin(), h.end(), 0.0f);
+		for (int y = 1; y <= 3; ++y)
+			for (int x = 5; x <= 7; ++x)
+				h[y * 257 + x] = 80.0f;
+		const float oblique[3] = { 2, 1, 1 };
+		buildHillShadows(h.data(), 8.0f, true, oblique, sh);
+		auto hillAt = [&](int x, int y) { return sh[2 * y * kHillShadowSize + 2 * x]; };
+		check(hillAt(250, 252) < 30 && hillAt(250, 246) > 240 && hillAt(250, 2) > 240,
+			"M1 oblique hill shadow crosses both seams and leaves adjacent rays lit");
+
 		// Review check 4: hill shadows default to 0.3 (and reset to 0.3), and only rebuild on map/sq/SetSunDir change.
 		{
 			resetToDefaults();
@@ -2908,22 +3125,62 @@ static void testOpenGL() {
 			gHillShadowEpoch = gCacheEpoch;
 			gHillShadowBlock = fakeBlock;
 			gHillShadowSq = 8;
+			const float sunZ[3] = { 0.0f, 0.0f, 1.0f };
+			const float sunDrift[3] = { 0.3f, 0.0f, 0.954f };
+			const float sunTiny[3] = { 0.01f, 0.0f, 0.99995f };
+			const float sunMoved[3] = { 0.7071f, 0.0f, 0.7071f };
 			gHillShadowSun[0] = 0.0f; gHillShadowSun[1] = 0.0f; gHillShadowSun[2] = 1.0f;
 			gHillShadowSunDirty = false;
-			const bool noRebuildOnDrift = !hillShadowNeedsRebuild(fakeBlock, 8);
-			const bool rebuildOnMap = hillShadowNeedsRebuild(otherBlock, 8);
-			const bool rebuildOnSq = hillShadowNeedsRebuild(fakeBlock, 16);
+			gHillShadowSunReal = false;
+			const bool noRebuildOnDrift = !hillShadowNeedsRebuild(fakeBlock, 8, sunDrift, false);
+			const bool rebuildOnRealTransition = hillShadowNeedsRebuild(fakeBlock, 8, sunZ, true);
+			gHillShadowSunReal = true;
+			const bool noRebuildOnTinyReal = !hillShadowNeedsRebuild(fakeBlock, 8, sunTiny, true);
+			const bool rebuildOnRealMove = hillShadowNeedsRebuild(fakeBlock, 8, sunMoved, true);
+			const bool rebuildOnMap = hillShadowNeedsRebuild(otherBlock, 8, sunZ, true);
+			const bool rebuildOnSq = hillShadowNeedsRebuild(fakeBlock, 16, sunZ, true);
+			const auto savedShadows = gPlanetShadows;
+			const char noMap = 0;
+			gPlanetShadows = &noMap;
+			applySkyLightingInfo(SkyLightingInfo{}, false);
+			float fallback[3], selected[3];
+			bool real = false;
+			pickEffectiveSunDir(fallback, real);
 			const char* sdArgs[] = { "SetSunDir", "0", "1", "0" };
 			cmdSetSunDir(NULL, 0, 4, sdArgs);
-			const bool rebuildOnSunCmd = hillShadowNeedsRebuild(fakeBlock, 8);
+			const bool rebuildOnSunCmd = hillShadowNeedsRebuild(fakeBlock, 8, sunZ, true);
 			const char* sdReset[] = { "SetSunDir", "map" };
 			cmdSetSunDir(NULL, 0, 2, sdReset);
+			pickEffectiveSunDir(selected, real);
+			check(!real && !memcmp(selected, fallback, sizeof(fallback)),
+				"M1 clearing custom sun restores the original fallback on sunless maps");
 			gHillShadowSunDirty = false;
+			gHillShadowSunReal = false;
+			SkyLightingInfo sky = {};
+			sky.active = 1; sky.weight = 1; sky.sunDir[0] = 1;
+			applySkyLightingInfo(sky, true);
+			pickEffectiveSunDir(selected, real);
+			check(!real && selected[0] == 1 && hillShadowNeedsRebuild(fakeBlock, 8, selected, real),
+				"M1 late sky direction invalidates fallback hills without a map sun");
+			gHillShadowFromSky = true;
+			check(!hillShadowNeedsRebuild(fakeBlock, 8, sunDrift, false),
+				"M1 stable sky source tolerates animated direction drift");
+			sky.sunDir[0] = 0;
+			applySkyLightingInfo(sky, true);
+			pickEffectiveSunDir(selected, real);
+			check(!real && !memcmp(selected, fallback, sizeof(fallback)) &&
+				hillShadowNeedsRebuild(fakeBlock, 8, selected, real),
+				"M1 missing provider direction cannot reuse an earlier sky sun");
+			gHillShadowFromSky = false;
+			applySkyLightingInfo(SkyLightingInfo{}, false);
+			gPlanetShadows = savedShadows;
 			gHillShadowEpoch = 0; gHillShadowBlock = NULL; gHillShadowSq = 0;
-			printf("  hill shadow default=%.2f noDrift=%d map=%d sq=%d cmd=%d\n",
-				defHs, (int)noRebuildOnDrift, (int)rebuildOnMap, (int)rebuildOnSq, (int)rebuildOnSunCmd);
-			check(defaultVal && noRebuildOnDrift && rebuildOnMap && rebuildOnSq && rebuildOnSunCmd,
-				"hill shadows default to 0.3 and rebuild only on map, square size, or SetSunDir change");
+			printf("  hill shadow default=%.2f noDrift=%d realTrans=%d tiny=%d realMove=%d map=%d sq=%d cmd=%d\n",
+				defHs, (int)noRebuildOnDrift, (int)rebuildOnRealTransition, (int)noRebuildOnTinyReal,
+				(int)rebuildOnRealMove, (int)rebuildOnMap, (int)rebuildOnSq, (int)rebuildOnSunCmd);
+			check(defaultVal && noRebuildOnDrift && rebuildOnRealTransition && noRebuildOnTinyReal &&
+				rebuildOnRealMove && rebuildOnMap && rebuildOnSq && rebuildOnSunCmd,
+				"hill shadows default to 0.3 and rebuild on map, sq, SetSunDir, real-sun transition, or material sun move");
 		}
 	}
 
@@ -3191,6 +3448,22 @@ static void testOpenGL() {
 		unsigned char aOff[3][3] = {}, aOn[3][3] = {};
 		drawBillboard(false, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, false, aOff);
 		const bool restoredAlpha = drawBillboard(true, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, false, aOn);
+		// Source alpha is 0.8. Accept it before softening, even when the fade puts it below 0.5.
+		unsigned char accepted[3][3] = {}, rejected[3][3] = {};
+		glEnable(GL_ALPHA_TEST);
+		glAlphaFunc(GL_GREATER, 0.5f);
+		drawBillboard(true, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, false, accepted);
+		GLfloat restoredRef = 0;
+		glGetFloatv(GL_ALPHA_TEST_REF, &restoredRef);
+		const bool testRestored = glIsEnabled(GL_ALPHA_TEST) && fabsf(restoredRef - 0.5f) < 0.001f;
+		glAlphaFunc(GL_GREATER, 0.9f);
+		drawBillboard(true, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, false, rejected);
+		glDisable(GL_ALPHA_TEST);
+		printf("  M5 alpha cutoff: untested=%u accepted=%u rejected=%u restored=%d\n",
+			aOn[1][0], accepted[1][0], rejected[1][0], (int)testRestored);
+		check(testRestored && abs((int)accepted[1][0] - aOn[1][0]) <= 1 &&
+			rejected[1][0] + 10 < accepted[1][0] && rejected[2][0] + 80 < accepted[2][0],
+			"M5 tests source alpha once before softening and restores GL_ALPHA_TEST");
 		unsigned char add1Off[3][3] = {}, add1On[3][3] = {};
 		drawBillboard(false, GL_ONE, GL_ONE, false, add1Off);
 		drawBillboard(true, GL_ONE, GL_ONE, false, add1On);
@@ -3213,6 +3486,81 @@ static void testOpenGL() {
 			(int)addSOn[0][0] < (int)addSOff[0][0] - 80 && abs((int)addSOn[2][0] - (int)addSOff[2][0]) <= 2 &&
 			dwOn[0][0] == aOff[0][0] && glGetError() == GL_NO_ERROR,
 			"Soft particles additive: fades RGB without dark halo, skips opaque depth-write draws");
+		// M5: premultiplied alpha fades RGB; unsupported blend and non-GREATER alpha test are rejected;
+		// projection change with the same viewport refreshes depth copy.
+		unsigned char pmOff[3][3] = {}, pmOn[3][3] = {};
+		drawBillboard(false, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, false, pmOff);
+		drawBillboard(true, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, false, pmOn);
+		glEnable(GL_BLEND);
+		glDepthMask(GL_FALSE);
+		glBlendFunc(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA);
+		SoftFxState stRej = {};
+		const bool badBlendRejected = !beginSoftFx(stRej);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glEnable(GL_ALPHA_TEST);
+		glAlphaFunc(GL_LESS, 0.5f);
+		const bool badAlphaTestRejected = !beginSoftFx(stRej);
+		glDisable(GL_ALPHA_TEST);
+		glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-1.5, 1.5, -1.5, 1.5, 1, 100);
+		glMatrixMode(GL_MODELVIEW);
+		const bool projTriggered = beginSoftFx(stRej);
+		if (projTriggered) endSoftFx(stRej);
+		const bool projUpdated = projTriggered && fabsf(gFxProj[0] - (1.0f / 1.5f)) < 1e-4f;
+		auto trySoft = [&]() {
+			SoftFxState state;
+			if (!beginSoftFx(state)) return false;
+			endSoftFx(state);
+			return true;
+		};
+		const HGLRC savedContext = gLastContext;
+		gLastContext = NULL;
+		const bool wrongContext = trySoft();
+		gLastContext = savedContext;
+		// With separate targets the current read depth belongs to another view.
+		GLuint colorOnly = 0, fxColor = 0;
+		glfn.glGenFramebuffers(1, &colorOnly);
+		glGenTextures(1, &fxColor);
+		glBindTexture(GL_TEXTURE_2D, fxColor);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 128, 128, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glBindTexture(GL_TEXTURE_2D, tWhite);
+		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, colorOnly);
+		glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fxColor, 0);
+		const bool splitSource = trySoft();
+		glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, colorOnly);
+		const bool noDepth = trySoft();
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glfn.glDeleteFramebuffers(1, &colorOnly);
+		glDeleteTextures(1, &fxColor);
+		const bool recovered = trySoft();
+		printf("  M5 depth: wrongContext=%d split=%d noDepth=%d recovered=%d\n",
+			(int)wrongContext, (int)splitSource, (int)noDepth, (int)recovered);
+		check(!wrongContext && !splitSource && !noDepth && recovered && glGetError() == GL_NO_ERROR,
+			"M5 rejects foreign contexts and mismatched or missing depth, then resumes on the original target");
+		// A building may have drawn the backdrop before terrain in the new camera.
+		const int backdropWas = gBackdrop;
+		void* terrainWas = gOrigTerrainRender;
+		gOrigTerrainRender = (void*)stubTerrainRender;
+		gBackdrop = BackdropDone;
+		hookTerrainRender(NULL, NULL, NULL);
+		const bool invalidated = !gFxDepthValid && trySoft();
+		gFxDepthValid = false;
+		gFxDepthFailed = true;
+		const bool stopped = !trySoft();
+		hookTerrainRender(NULL, NULL, NULL);
+		check(invalidated && stopped && trySoft(),
+			"M5 new terrain view drops cached depth and retries after a failed view even with backdrop drawn");
+		gOrigTerrainRender = terrainWas;
+		gBackdrop = backdropWas;
+		gAoProjValid = false;
+		glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-1, 1, -1, 1, 1, 100);
+		glMatrixMode(GL_MODELVIEW);
+		glDepthMask(GL_TRUE);
+		glDisable(GL_BLEND);
+		printf("  M5 soft fx: pmOff=%u pmOn=%u badBlendRej=%d badAlphaRej=%d projRefresh=%d\n",
+			pmOff[0][0], pmOn[0][0], (int)badBlendRejected, (int)badAlphaTestRejected, (int)projUpdated);
+		check((int)pmOn[0][0] < (int)pmOff[0][0] - 80 && abs((int)pmOn[2][0] - (int)pmOff[2][0]) <= 2 &&
+			badBlendRejected && badAlphaTestRejected && projUpdated,
+			"M5 soft particles: premul fades RGB, rejects unsupported blend/alpha-test, refreshes on projection change");
 		glDeleteTextures(1, &tWhite);
 		glfn.glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, 0);
 		glfn.glActiveTexture(GL_TEXTURE0);
@@ -3295,15 +3643,16 @@ static void testOpenGL() {
 			gSkyHorizAvg[0] = hr; gSkyHorizAvg[1] = hg; gSkyHorizAvg[2] = hb; gHasSkyAvg = true;
 			gFrameStockHaze[0] = hr; gFrameStockHaze[1] = hg; gFrameStockHaze[2] = hb; gHasFrameStockHaze = true;
 		};
-		auto drawScene = [&](bool farWallOnly, bool occRightHalf, bool nearLeftStrip) {
+		auto drawScene = [&](bool farWallOnly, bool occRightHalf, bool nearLeftStrip, bool roof = false, float sky = 0.25f) {
 			glViewport(0, 0, W, H);
 			glMatrixMode(GL_PROJECTION); glLoadMatrixf(testProj);
 			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
-			glClearColor(0.25f, 0.25f, 0.25f, 120.0f / 255.0f); // alpha=120 simulates a bloom mark
+			glClearColor(sky, sky, sky, 120.0f / 255.0f); // alpha=120 simulates a bloom mark
 			glClearDepth(1.0);
+			glDepthMask(GL_TRUE); // the last scene left it off, which would keep its depth through the clear
 			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 			glDisable(GL_LIGHTING); glDisable(GL_TEXTURE_2D); glDisable(GL_BLEND);
-			glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE);
+			glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS);
 			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 			// Optional wall beyond 0.85 * visDist (at z=-270m, past 255m cutoff).
 			if (farWallOnly) {
@@ -3339,6 +3688,16 @@ static void testOpenGL() {
 				glVertex3f(-5.0f, -16.7f, -25.0f);
 				glVertex3f(-5.0f, -3.3f, -25.0f);
 				glVertex3f(-25.0f, -3.3f, -25.0f);
+				glEnd();
+			}
+			// M4: a roof 3 m away covering only the sun's place on screen, open sky all round it.
+			if (roof) {
+				glColor4f(0.10f, 0.10f, 0.10f, 120.0f / 255.0f);
+				glBegin(GL_QUADS);
+				glVertex3f(-0.6f, -0.6f, -3.0f);
+				glVertex3f(0.6f, -0.6f, -3.0f);
+				glVertex3f(0.6f, 0.6f, -3.0f);
+				glVertex3f(-0.6f, 0.6f, -3.0f);
 				glEnd();
 			}
 			glDepthMask(GL_FALSE); glDisable(GL_DEPTH_TEST);
@@ -3392,6 +3751,42 @@ static void testOpenGL() {
 		drawScene(false, false, false);
 		runShafts(0.25f, true, dirOffscreen, offscrBuf);
 		const bool offscrRan = gShaftsLastRan;
+		// M3: missing visibility range must skip shafts rather than using 1e30 as the sky cutoff.
+		{
+			const float savedVis = gLastTrsVisDist;
+			const float savedHaze = gLastTrsHazeDist;
+			const int savedMode = gMode;
+			void* savedTerrain = gOrigTerrainRender;
+			gLastTrsHazeDist = 75;
+			gMode = 5;
+			gOrigTerrainRender = (void*)stubTerrainRender;
+			glMatrixMode(GL_PROJECTION); glLoadMatrixf(testProj);
+			glMatrixMode(GL_MODELVIEW);
+			hookTerrainRender(NULL, NULL, NULL); // new projection, no usable terrain state
+			const bool staleCleared = gAoProjValid && !gLastTrsVisDist && !gLastTrsHazeDist;
+			gOrigTerrainRender = savedTerrain;
+			gMode = savedMode;
+			std::vector<uint8_t> noVisBuf;
+			drawScene(false, false, false);
+			runShafts(0.25f, true, dirAhead, noVisBuf);
+			const bool noVisSkipped = !gShaftsLastRan && strcmp(gShaftsLastSkip, "no vis range") == 0;
+			gLastTrsVisDist = savedVis;
+			gLastTrsHazeDist = savedHaze;
+			setSky(184.0f / 255.0f, 179.0f / 255.0f, 170.0f / 255.0f, 192.0f / 255.0f, 214.0f / 255.0f, 212.0f / 255.0f);
+			check(staleCleared && noVisSkipped && noVisBuf == offBuf,
+				"M3 sun shafts skip when a new view has no visibility range after valid terrain");
+		}
+		// M7: failed flag must take precedence over a nonzero program handle.
+		{
+			const bool savedBF = gBloomFailed, savedSF = gShaftsFailed;
+			const GLuint savedBP = gBloomProg, savedSP = gShaftsProg;
+			gBloomProg = 1; gBloomFailed = true;
+			gShaftsProg = 1; gShaftsFailed = true;
+			const bool failClosed = !ensureBloom() && !ensureSunShafts();
+			gBloomProg = savedBP; gBloomFailed = savedBF;
+			gShaftsProg = savedSP; gShaftsFailed = savedSF;
+			check(failClosed, "M7 ensureBloom and ensureSunShafts check failure flag before nonzero program");
+		}
 
 		bool stateOk = false;
 		drawScene(false, false, false);
@@ -3404,6 +3799,9 @@ static void testOpenGL() {
 		drawScene(true, false, false);
 		runShafts(0.25f, true, dirAhead, farBuf);
 		// Solid right-half occluder at 20m must block rays relative to open left sky.
+		std::vector<unsigned char> occBase, nearBase;
+		drawScene(false, true, false);
+		runShafts(0, true, dirAhead, occBase);
 		drawScene(false, true, false);
 		runShafts(0.25f, true, dirAhead, occBuf);
 		// Warm sunset sky (stock_lushsky_night) vs dim overcast (stock_alienight).
@@ -3416,17 +3814,62 @@ static void testOpenGL() {
 		// Close wall (1.5m) vs mid wall (25m) fade.
 		setSky(184.0f / 255.0f, 179.0f / 255.0f, 170.0f / 255.0f, 192.0f / 255.0f, 214.0f / 255.0f, 212.0f / 255.0f);
 		drawScene(false, false, true);
+		runShafts(0, true, dirAhead, nearBase);
+		drawScene(false, false, true);
 		runShafts(0.60f, true, dirAhead, nearBuf);
+		// M4: a black sky gives no rays; a close roof over the sun stops rays through the open sky beside it.
+		std::vector<unsigned char> darkBase, darkBuf, roofBase, roofBuf, openBuf;
+		drawScene(false, false, false);
+		runShafts(0.60f, true, dirAhead, openBuf);
+		drawScene(false, false, false, false, 0.0f);
+		darkBase.resize((size_t)W * H * 4);
+		glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, darkBase.data());
+		runShafts(0.60f, true, dirAhead, darkBuf);
+		drawScene(false, false, false, true);
+		roofBase.resize((size_t)W * H * 4);
+		glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, roofBase.data());
+		runShafts(0.60f, true, dirAhead, roofBuf);
+		int darkMax = 0, roofAdd = 0;
+		for (size_t p = 0; p < darkBuf.size(); p += 4)
+			for (int ch = 0; ch < 3; ++ch) darkMax = (std::max)(darkMax, (int)darkBuf[p + ch] - (int)darkBase[p + ch]);
+		for (int x = 8; x <= 40; x += 8) roofAdd = (std::max)(roofAdd, (int)pxAt(roofBuf, x, 64)[0] - (int)pxAt(roofBase, x, 64)[0]);
+		const int openAdd = (int)pxAt(openBuf, 32, 64)[0] - (int)pxAt(baseBuf, 32, 64)[0];
+		int openMax = 0, mx = 0, my = 0;
+		for (int yy = 0; yy < H; ++yy)
+			for (int xx = 0; xx < W; ++xx) {
+				const int d = (int)pxAt(openBuf, xx, yy)[0] - (int)pxAt(baseBuf, xx, yy)[0];
+				if (d > openMax) { openMax = d; mx = xx; my = yy; }
+			}
+		// The open frame after the roof one must radiate again: each frame's depth is its own.
+		std::vector<unsigned char> reopenBuf;
+		drawScene(false, false, false);
+		runShafts(0.60f, true, dirAhead, reopenBuf);
+		const int reopenAdd = (int)pxAt(reopenBuf, 32, 64)[0] - (int)pxAt(baseBuf, 32, 64)[0];
+		printf("  M4 shafts: black sky max+%d | roof over sun, open sky beside it +%d (no roof +%d, after roof +%d; max +%d at %d,%d)\n",
+			darkMax, roofAdd, openAdd, reopenAdd, openMax, mx, my);
+		check(darkMax <= 1 && roofAdd <= 1 && openAdd >= 4 && abs(reopenAdd - openAdd) <= 1,
+			"M4 sun shafts: none from a black sky or through open sky beside a close roof over the sun");
+		// DX LT lushsky_night: black around the projected sun, bright clouds elsewhere, no roof.
+		drawScene(false, false, false);
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(W / 4, H / 4, W / 2, H / 2);
+		glClearColor(0, 0, 0, 120.0f / 255.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glDisable(GL_SCISSOR_TEST);
+		glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, darkBase.data());
+		runShafts(1.0f, true, dirAhead, darkBuf);
+		check(gShaftsLastRan && darkBuf == darkBase,
+			"M4 bright clouds cannot light shafts from a dark patch of sky at the sun");
 
 		const int dayAdd = (int)pxAt(dayBuf, 64, 64)[0] - (int)pxAt(baseBuf, 64, 64)[0];
 		const int farAdd = (int)pxAt(farBuf, 64, 64)[0] - (int)pxAt(baseBuf, 64, 64)[0];
-		const int occLeft = (int)pxAt(occBuf, 40, 64)[0] - (int)pxAt(baseBuf, 40, 64)[0];
-		const int occRight = (int)pxAt(occBuf, 108, 64)[0] - 26;
+		const int occLeft = (int)pxAt(occBuf, 40, 64)[0] - pxAt(occBase, 40, 64)[0];
+		const int occRight = (int)pxAt(occBuf, 108, 64)[0] - pxAt(occBase, 108, 64)[0];
 		const int sunR = (int)pxAt(sunsetBuf, 64, 64)[0] - (int)pxAt(baseBuf, 64, 64)[0];
 		const int sunB = (int)pxAt(sunsetBuf, 64, 64)[2] - (int)pxAt(baseBuf, 64, 64)[2];
 		const int nightAdd = (int)pxAt(nightBuf, 64, 64)[0] - (int)pxAt(baseBuf, 64, 64)[0];
-		const int nearAdd = (int)pxAt(nearBuf, 40, 96)[0] - 26;
-		const int midAdd = (int)pxAt(nearBuf, 40, 32)[0] - 26;
+		const int nearAdd = (int)pxAt(nearBuf, 40, 96)[0] - pxAt(nearBase, 40, 96)[0];
+		const int midAdd = (int)pxAt(nearBuf, 40, 32)[0] - pxAt(nearBase, 40, 32)[0];
 		printf("  sun shafts: day+%d far+%d | occ L+%d R+%d | sunset+(%d,..,%d) night+%d | near+%d mid+%d | alpha=%u state=%d\n",
 			dayAdd, farAdd, occLeft, occRight, sunR, sunB, nightAdd, nearAdd, midAdd,
 			pxAt(dayBuf, 64, 64)[3], (int)stateOk);
@@ -3435,14 +3878,69 @@ static void testOpenGL() {
 			"Sun shafts skip with zero pixel delta when off, sunless, behind camera, or far off-screen");
 		check(dayAdd >= 8 && dayAdd <= 24 && abs(farAdd - dayAdd) <= 2,
 			"Sun shafts are subtle at default 0.25 and treat geometry past 0.85*visDist as sky");
-		check(occLeft > occRight + 4 && occRight <= 2,
+		check(occLeft > occRight + 4 && abs(occRight) <= 2,
 			"Sun shafts occlude behind solid foreground geometry while open sky radiates");
 		check(sunR > sunB && nightAdd <= dayAdd / 2 && nightAdd >= 1,
 			"Sun shafts tint warm under sunset skies and stay dim under dark overcast skies");
-		check(nearAdd <= 1 && midAdd > nearAdd + 4,
+		check(abs(nearAdd) <= 1 && midAdd > nearAdd + 4,
 			"Sun shafts fade out on close surfaces (<2m) to keep weapons and indoor walls clean");
 		check(stateOk && pxAt(dayBuf, 64, 64)[3] == 120 && glGetError() == GL_NO_ERROR,
 			"Sun shafts restore GL state (active tex, program, FBO, blend, writemask, samplers) and preserve alpha");
+
+		// H1/M7: move the bright half of the far wall between consecutive frames.
+		// Compare against matching shafts-off frames with the same remaining passes.
+		{
+			using GenSamplers = void (APIENTRY*)(GLsizei, GLuint*);
+			using DeleteSamplers = void (APIENTRY*)(GLsizei, const GLuint*);
+			auto gen = (GenSamplers)validGLProc(wglGetProcAddress("glGenSamplers"));
+			auto del = (DeleteSamplers)validGLProc(wglGetProcAddress("glDeleteSamplers"));
+			GLuint samplers[3] = {};
+			if (glfn.hasSamplers && gen && del) {
+				gen(3, samplers);
+				for (int i = 0; i < 3; ++i) glfn.glBindSampler(5 + i, samplers[i]);
+			}
+			gAo = 0.6f; gSunShadow = 0.4f; gFxaa = true; gSharpen = 0.3f; gBloom = 0.1f;
+			for (int tone = 0; tone < 2; ++tone) {
+				gToneCurve = tone ? 0.2f : 0.0f;
+				std::vector<uint8_t> frames[2][2];
+				bool valid = true;
+				for (int on = 0; on < 2; ++on) for (int side = 0; side < 2; ++side) {
+					drawScene(true, false, false);
+					glEnable(GL_SCISSOR_TEST);
+					for (int half = 0; half < 2; ++half) {
+						const float v = half == side ? 0.55f : 0.0f;
+						glScissor(half * W / 2, 0, W / 2, H);
+						glClearColor(v, v, v, (half == side ? 40.0f : 120.0f) / 255.0f);
+						glClear(GL_COLOR_BUFFER_BIT);
+					}
+					glDisable(GL_SCISSOR_TEST);
+					auto& pixels = frames[on][side];
+					runShafts(on ? 0.6f : 0.0f, true, dirAhead, pixels);
+					valid &= gShaftsLastRan == (on != 0);
+					for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x)
+						valid &= pxAt(pixels, x, y)[3] == (x / (W / 2) == side ? 40 : 120);
+					if (samplers[0]) for (int i = 0; i < 3; ++i) {
+						GLint bound = 0;
+						glfn.glActiveTexture(GL_TEXTURE5 + i);
+						glGetIntegerv(GL_SAMPLER_BINDING, &bound);
+						valid &= (GLuint)bound == samplers[i];
+					}
+					glfn.glActiveTexture(GL_TEXTURE0);
+				}
+				for (int side = 0; side < 2; ++side) {
+					auto delta = [&](int x) {
+						return (int)pxAt(frames[1][side], x, 64)[0] - pxAt(frames[0][side], x, 64)[0];
+					};
+					const int bright = delta(side ? 96 : 32), dark = delta(side ? 32 : 96);
+					printf("  H1 combined tone=%d side=%d bright=%d dark=%d samplers=%d state=%d\n",
+						tone, side, bright, dark, (int)(samplers[0] != 0), (int)valid);
+					valid &= bright > 5 && abs(dark) <= 2;
+				}
+				check(valid && glGetError() == GL_NO_ERROR,
+					"H1 moving sky drives shafts immediately with AO, FXAA, sharpening and bloom, preserving alpha and samplers");
+			}
+			if (samplers[0]) del(3, samplers);
+		}
 
 		// Restore globals & delete test GL objects.
 		gFxaa = oldFxaa; gSharpen = oldSharp; gBloom = oldBloom; gAo = oldAo; gSunShadow = oldShadow;
@@ -3457,6 +3955,469 @@ static void testOpenGL() {
 		glfn.glDeleteFramebuffers(1, &fbo);
 		glDeleteTextures(1, &colTex); glDeleteTextures(1, &depTex);
 		glDeleteTextures(1, &dummy5); glDeleteTextures(1, &dummy7);
+	}
+
+	// H1 regression: after ambient occlusion, the FXAA / sharpen scene copy must land in TEX_ID_FXAA (not the AO
+	// scratch texture left bound on unit 7), so bloom and sun shafts read this frame's colour and glow marks.
+	{
+		const int W = 64, H = 64;
+		GLuint fbo = 0, colTex = 0, depTex = 0;
+		glfn.glGenFramebuffers(1, &fbo);
+		glGenTextures(1, &colTex); glGenTextures(1, &depTex);
+		glBindTexture(GL_TEXTURE_2D, colTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, depTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, W, H, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		GLint prevFbo = 0;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colTex, 0);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00 /* GL_DEPTH_ATTACHMENT */, GL_TEXTURE_2D, depTex, 0);
+
+		const float oldAo = gAo, oldShadow = gSunShadow, oldTone = gToneCurve, oldGradeStr = gGradeStrength;
+		const float oldSharp = gSharpen, oldBloom = gBloom, oldShafts = gSunShafts;
+		const int oldGrade = gGrade, oldBloomDbg = gBloomDebug, oldAoDbg = gAoDebug;
+		const bool oldFxaa = gFxaa;
+		gAo = 0.6f; gSunShadow = 0.0f; gAoDebug = 0; gSunShafts = 0.0f; gGrade = 0;
+		gBloom = 1.0f; gBloomDebug = 1; // the bloom input's glow marks, white on black, in place of the view
+		float proj[16] = {};
+		proj[0] = 1.0f; proj[5] = 1.0f; proj[10] = -1.004f; proj[11] = -1.0f; proj[14] = -2.004f;
+		const GLint vp[4] = { 0, 0, W, H };
+		// One frame: background colour everywhere, a full glow mark (alpha 0; unmarked is 1) on the left or right half only.
+		auto frame = [&](float r, float g, float b, bool markRight) {
+			glDisable(GL_SCISSOR_TEST);
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+			glViewport(0, 0, W, H);
+			glClearColor(r, g, b, 1.0f);
+			glClearDepth(1.0);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glEnable(GL_SCISSOR_TEST);
+			glScissor(markRight ? W / 2 : 0, 0, W / 2, H);
+			glClearColor(r, g, b, 0.0f);
+			glClear(GL_COLOR_BUFFER_BIT);
+			glDisable(GL_SCISSOR_TEST);
+			memcpy(gAoProj, proj, sizeof(proj));
+			memcpy(gAoVp, vp, sizeof(vp));
+			gAoProjValid = true;
+			applyFxaa(0, 0, W, H);
+		};
+		auto px = [&](int x, int y, unsigned char out[4]) { glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out); };
+		auto sceneTexCenter = [&](unsigned char out[4]) {
+			std::vector<unsigned char> buf((size_t)W * H * 4);
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+			glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+			glBindTexture(GL_TEXTURE_2D, 0);
+			memcpy(out, &buf[((size_t)(H / 2) * W + W / 4) * 4], 4);
+		};
+		struct Variant { const char* name; bool fxaa; float sharpen; float tone; };
+		const Variant variants[] = {
+			{ "fxaa", true, 0.0f, 0.0f }, { "sharpen", false, 0.3f, 0.0f }, { "fxaa+sharpen", true, 0.3f, 0.0f },
+			{ "fxaa+sharpen+grade", true, 0.3f, 0.2f },
+		};
+		for (const Variant& v : variants) {
+			gFxaa = v.fxaa; gSharpen = v.sharpen; gToneCurve = v.tone; gGradeStrength = 0.0f;
+			frame(0.0f, 1.0f, 0.0f, true); // allocates TEX_ID_FXAA at this size
+			{ // sentinel: a stale texture would read back green with a glow mark everywhere
+				std::vector<unsigned char> green((size_t)W * H * 4);
+				for (size_t i = 0; i < green.size(); i += 4) { green[i] = 0; green[i + 1] = 255; green[i + 2] = 0; green[i + 3] = 0; }
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+				glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, green.data());
+				glBindTexture(GL_TEXTURE_2D, 0);
+			}
+			unsigned char aL[4], aR[4], bL[4], bR[4], texA[4] = {}, texB[4] = {};
+			frame(1.0f, 0.0f, 0.0f, false); // red, glow on the left
+			px(W / 4, H / 2, aL); px(3 * W / 4, H / 2, aR);
+			if (v.tone <= 0.0f) sceneTexCenter(texA);
+			frame(0.0f, 0.0f, 1.0f, true); // blue, glow moved to the right
+			px(W / 4, H / 2, bL); px(3 * W / 4, H / 2, bR);
+			if (v.tone <= 0.0f) sceneTexCenter(texB);
+			const GLenum err = glGetError();
+			printf("  H1 %s: frameA marks L=%u R=%u, frameB marks L=%u R=%u, scene tex A=(%u,%u,%u) B=(%u,%u,%u) err=0x%x\n",
+				v.name, aL[0], aR[0], bL[0], bR[0], texA[0], texA[1], texA[2], texB[0], texB[1], texB[2], err);
+			char msg[160];
+			snprintf(msg, sizeof(msg), "H1 %s with AO: bloom reads this frame's glow marks (old mark gone at once)", v.name);
+			check(aL[0] > 200 && aR[0] < 40 && bL[0] < 40 && bR[0] > 200 && err == GL_NO_ERROR, msg);
+			if (v.tone <= 0.0f) {
+				snprintf(msg, sizeof(msg), "H1 %s with AO: TEX_ID_FXAA holds this frame's colour and glow alpha", v.name);
+				check(texA[0] > 200 && texA[1] < 40 && texA[2] < 40 && texA[3] < 40 &&
+					texB[0] < 40 && texB[1] < 40 && texB[2] > 200 && texB[3] > 200, msg);
+			}
+		}
+		gAo = oldAo; gSunShadow = oldShadow; gToneCurve = oldTone; gGradeStrength = oldGradeStr;
+		gSharpen = oldSharp; gBloom = oldBloom; gSunShafts = oldShafts; gGrade = oldGrade;
+		gBloomDebug = oldBloomDbg; gAoDebug = oldAoDbg; gFxaa = oldFxaa;
+		gAoProjValid = false;
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+		glfn.glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &colTex); glDeleteTextures(1, &depTex);
+	}
+
+	// H2 regression: the depth copy shared by AO and the sky test has one size. AO at one size, then an FXAA-only frame
+	// at another (which resizes the shared depth), then AO back at the first size: the returning AO frame must match
+	// the first one, with the depth texture at the view's size and no GL error. Both directions.
+	{
+		const int S = 64;
+		GLuint fbo = 0, colTex = 0, depTex = 0;
+		glfn.glGenFramebuffers(1, &fbo);
+		glGenTextures(1, &colTex); glGenTextures(1, &depTex);
+		glBindTexture(GL_TEXTURE_2D, colTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, depTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, S, S, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		GLint prevFbo = 0;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colTex, 0);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00 /* GL_DEPTH_ATTACHMENT */, GL_TEXTURE_2D, depTex, 0);
+
+		const float oldAo = gAo, oldShadow = gSunShadow, oldTone = gToneCurve, oldGradeStr = gGradeStrength;
+		const float oldSharp = gSharpen, oldBloom = gBloom, oldShafts = gSunShafts;
+		const int oldGrade = gGrade, oldAoDbg = gAoDebug;
+		const bool oldFxaa = gFxaa;
+		gSunShadow = 0.0f; gAoDebug = 0; gSunShafts = 0.0f; gGrade = 0; gToneCurve = 0.0f; gGradeStrength = 0.0f;
+		gBloom = 0.0f; gSharpen = 0.0f;
+		if (glfn.glUseProgram) glfn.glUseProgram(0);
+		for (int u = 7; u >= 0; --u) { glfn.glActiveTexture(GL_TEXTURE0 + u); glDisable(GL_TEXTURE_2D); }
+		glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glDisable(GL_FOG); glDisable(GL_ALPHA_TEST); glDisable(GL_CULL_FACE);
+		// The AO test's floor and wall, in a view s x s at the window origin; AO alone or FXAA alone after it.
+		auto frame = [&](int s, bool ao, std::vector<uint8_t>& out, bool process = true) {
+			gAo = ao ? 1.0f : 0.0f;
+			gFxaa = !ao;
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+			glViewport(0, 0, S, S);
+			glClearColor(0.4f, 0.5f, 0.6f, 0.5f);
+			glClearDepth(1.0);
+			glDepthMask(GL_TRUE);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glViewport(0, 0, s, s);
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 100.0);
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			glEnable(GL_DEPTH_TEST);
+			glDepthFunc(GL_LEQUAL);
+			glColor4f(0.8f, 0.8f, 0.8f, 1.0f);
+			glBegin(GL_QUADS);
+			glVertex3f(-10.0f, -1.0f, -0.5f); glVertex3f(40.0f, -1.0f, -0.5f); glVertex3f(40.0f, -1.0f, -40.0f); glVertex3f(-10.0f, -1.0f, -40.0f);
+			glVertex3f(-10.0f, -1.0f, -2.0f); glVertex3f(0.0f, -1.0f, -2.0f); glVertex3f(0.0f, 3.0f, -2.0f); glVertex3f(-10.0f, 3.0f, -2.0f);
+			glEnd();
+			glDisable(GL_DEPTH_TEST);
+			captureAoView();
+			glMatrixMode(GL_PROJECTION); glLoadIdentity();
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			if (process) applyFxaa(0, 0, s, s);
+			out.resize((size_t)s * s * 4);
+			glReadPixels(0, 0, s, s, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+		};
+		auto depthSize = [&](GLint& w, GLint& h) {
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_DEPTH);
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+			glBindTexture(GL_TEXTURE_2D, 0);
+		};
+		const int sizes[2][2] = { { 64, 48 }, { 48, 64 } };
+		for (const auto& sz : sizes) {
+			const int a = sz[0], b = sz[1];
+			std::vector<uint8_t> raw, ref, mid, ret;
+			while (glGetError() != GL_NO_ERROR) {}
+			frame(a, true, raw, false);
+			frame(a, true, ref);
+			const GLenum errRef = glGetError();
+			frame(b, false, mid);
+			GLint midW = 0, midH = 0;
+			depthSize(midW, midH);
+			frame(a, true, ret);
+			const GLenum errRet = glGetError();
+			GLint retW = 0, retH = 0;
+			depthSize(retW, retH);
+			int maxDiff = 0, darkened = 0;
+			for (size_t i = 0; i < ref.size(); ++i) maxDiff = (std::max)(maxDiff, abs((int)ref[i] - (int)ret[i]));
+			for (int i = 0; i < a * a; ++i) darkened += ref[i * 4] + 8 < raw[i * 4];
+			printf("  H2 AO %d -> FXAA %d -> AO %d: depth after FXAA %dx%d, after AO %dx%d, max diff %d, AO pixels %d, "
+				"err 0x%x/0x%x\n", a, b, a, midW, midH, retW, retH, maxDiff, darkened, errRef, errRet);
+			char msg[160];
+			snprintf(msg, sizeof(msg), "H2 AO %d after an FXAA-only %d frame: shared depth resized, AO matches, no GL error", a, b);
+			check(midW == b && midH == b && retW == a && retH == a && maxDiff <= 1 && darkened > 0 &&
+				errRef == GL_NO_ERROR && errRet == GL_NO_ERROR, msg);
+		}
+		// The last AO frame left valid 48x48 corner depth. A color-only view at the
+		// same size must not inherit that shadow or issue an invalid depth copy.
+		std::vector<uint8_t> refDepth, rawColor, missingDepth, restoredDepth;
+		frame(48, true, refDepth);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00 /* GL_DEPTH_ATTACHMENT */, GL_TEXTURE_2D, 0, 0);
+		frame(48, true, rawColor, false);
+		frame(48, true, missingDepth);
+		const GLenum noAoDepth = glGetError();
+		int ghosts = 0;
+		for (int i = 0; i < 48 * 48; ++i) ghosts += missingDepth[i * 4] < rawColor[i * 4];
+		std::vector<uint8_t> filtered;
+		frame(48, false, filtered);
+		const GLenum noSkyDepth = glGetError();
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00, GL_TEXTURE_2D, depTex, 0);
+		frame(48, true, restoredDepth);
+		printf("  H2 depthless: dark=%d AO=0x%x FXAA=0x%x recovered=%d\n",
+			ghosts, noAoDepth, noSkyDepth, (int)(refDepth == restoredDepth));
+		check(rawColor == missingDepth && !noAoDepth && !noSkyDepth && refDepth == restoredDepth && glGetError() == GL_NO_ERROR,
+			"H2 color-only views skip stale depth and resume AO on reattachment");
+		gAo = oldAo; gSunShadow = oldShadow; gToneCurve = oldTone; gGradeStrength = oldGradeStr;
+		gSharpen = oldSharp; gBloom = oldBloom; gSunShafts = oldShafts; gGrade = oldGrade;
+		gAoDebug = oldAoDbg; gFxaa = oldFxaa;
+		gAoProjValid = false;
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+		glfn.glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &colTex); glDeleteTextures(1, &depTex);
+	}
+
+	// H4 AO normal reconstruction: near edge over far flat plane, sky gap above, and screen borders.
+	// Unchecked border clamping and sky/discontinuous neighbors can produce NaN or tilted normals and dark marks.
+	{
+		check(ensureGLReady(), "H4 AO normal guard GL ready");
+		const int S = 64;
+		GLuint fbo = 0, colTex = 0, depTex = 0;
+		glfn.glGenFramebuffers(1, &fbo);
+		glGenTextures(1, &colTex); glGenTextures(1, &depTex);
+		glBindTexture(GL_TEXTURE_2D, colTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, depTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, S, S, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		GLint prevFbo = 0;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colTex, 0);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00 /* GL_DEPTH_ATTACHMENT */, GL_TEXTURE_2D, depTex, 0);
+
+		const float oldAo = gAo, oldShadow = gSunShadow, oldTone = gToneCurve, oldGradeStr = gGradeStrength;
+		const float oldSharp = gSharpen, oldBloom = gBloom, oldShafts = gSunShafts;
+		const int oldGrade = gGrade, oldAoDbg = gAoDebug;
+		const bool oldFxaa = gFxaa;
+		gAo = 1.0f; gSunShadow = 0.0f; gSunShafts = 0.0f; gGrade = 0; gToneCurve = 0.0f; gGradeStrength = 0.0f;
+		gBloom = 0.0f; gSharpen = 0.0f; gFxaa = false;
+		if (glfn.glUseProgram) glfn.glUseProgram(0);
+		for (int u = 7; u >= 0; --u) { glfn.glActiveTexture(GL_TEXTURE0 + u); glDisable(GL_TEXTURE_2D); }
+		glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glDisable(GL_FOG); glDisable(GL_ALPHA_TEST); glDisable(GL_CULL_FACE);
+
+		auto drawScene = [&](int dbg, std::vector<uint8_t>& out, float blocker = 0.0f,
+			float drop = 0, bool laterFloor = false, bool capture = true, bool stock = false, bool dark = false) {
+			gAoDebug = dbg;
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+			glViewport(0, 0, S, S);
+			glClearColor(0.5f, 0.6f, 0.8f, 1.0f);
+			glClearDepth(1.0);
+			glDepthMask(GL_TRUE);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 200.0);
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			glEnable(GL_DEPTH_TEST);
+			glDepthFunc(GL_LEQUAL);
+			glColor4f(0.8f, 0.8f, 0.8f, 1.0f);
+			glBegin(GL_QUADS);
+			// Far flat plane facing camera across bottom 3/4 (top 1/4 stays sky, depth = 1.0)
+			glVertex3f(-40.0f, -40.0f, -20.0f); glVertex3f(40.0f, -40.0f, -20.0f);
+			glVertex3f(40.0f, 10.0f, -20.0f); glVertex3f(-40.0f, 10.0f, -20.0f);
+			// Slightly tilted strip on the right half so right-border clamping beats the valid left neighbor
+			glVertex3f(0.0f, -40.0f, -15.0f); glVertex3f(40.0f, -40.0f, -19.0f);
+			glVertex3f(40.0f, -2.0f, -19.0f); glVertex3f(0.0f, -2.0f, -15.0f);
+			// Near floating bar creating a sharp depth jump over the far plane
+			glVertex3f(-2.0f, -0.5f, -4.0f); glVertex3f(2.0f, -0.5f, -4.0f);
+			glVertex3f(2.0f, 0.5f, -4.0f); glVertex3f(-2.0f, 0.5f, -4.0f);
+			if (blocker > 0 || stock) {
+				// Test above the original bar. Ray rises 0.2 m per metre to the right.
+				glEnd();
+				captureAoView();
+				if (laterFloor) captureGroundDepth(drop);
+				glBegin(GL_QUADS);
+				glVertex3f(-7, 1, -6-drop); glVertex3f(7, 1, -6-drop);
+				glVertex3f(7, 6, -6-drop); glVertex3f(-7, 6, -6-drop);
+				if (dark) {
+					glColor4f(.32f, .32f, .32f, 1);
+					glVertex3f(-5, 1, -6-drop); glVertex3f(-.8f, 1, -6-drop);
+					glVertex3f(-.8f, 5, -6-drop); glVertex3f(-5, 5, -6-drop);
+					glColor4f(.8f, .8f, .8f, 1);
+				}
+				glEnd();
+				if (capture && !laterFloor) captureGroundDepth(drop);
+				glBegin(GL_QUADS);
+				if (blocker > 0) {
+					glVertex3f(0, 1, -blocker); glVertex3f(1, 1, -blocker);
+					glVertex3f(1, 4, -blocker); glVertex3f(0, 4, -blocker);
+				}
+			}
+			glEnd();
+			if (stock) {
+				// A translucent dark card just in front of the floor: darkens the receiver's colour like a
+				// stock shadow without touching depth, normals or the contact march.
+				glDepthMask(GL_FALSE);
+				glEnable(GL_BLEND);
+				glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+				glColor4f(0.0f, 0.0f, 0.0f, 0.6f);
+				glBegin(GL_QUADS);
+				glVertex3f(-5.0f, 1.0f, -5.95f); glVertex3f(-0.8f, 1.0f, -5.95f);
+				glVertex3f(-0.8f, 5.0f, -5.95f); glVertex3f(-5.0f, 5.0f, -5.95f);
+				glEnd();
+				glDisable(GL_BLEND);
+				glDepthMask(GL_TRUE);
+			}
+			glDisable(GL_DEPTH_TEST);
+			if (blocker <= 0) captureAoView();
+			glMatrixMode(GL_PROJECTION); glLoadIdentity();
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			applyFxaa(0, 0, S, S);
+			out.resize((size_t)S * S * 4);
+			glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+		};
+
+		std::vector<uint8_t> aoImg, normImg;
+		drawScene(1, aoImg);
+		drawScene(2, normImg);
+		int darkFar = 0, badBorderNorm = 0, badSkyEdgeNorm = 0;
+		// Check far plane rows below sky (y in [0..42]) and away from the bar silhouette
+		for (int y = 0; y < 44; ++y) {
+			for (int x = 0; x < S; ++x) {
+				if (y >= 26 && y <= 37 && x >= 12 && x <= 51) continue; // near bar area
+				const uint8_t v = aoImg[(y * S + x) * 4];
+				if (v < 250) darkFar++;
+			}
+		}
+		// Left (x=0) and right (x=S-1) borders on the far/tilted plane must have valid +Z normals (B >= 200)
+		for (int y = 0; y < 43; ++y) {
+			const uint8_t bL = normImg[(y * S + 0) * 4 + 2];
+			const uint8_t bR = normImg[(y * S + (S - 1)) * 4 + 2];
+			if (bL < 200 || bR < 200) badBorderNorm++;
+		}
+		// Top row of the far plane directly below sky (y in [44..47]) — check no NaN/tilted normal (B >= 245)
+		for (int y = 44; y < 48; ++y) {
+			for (int x = 0; x < S; ++x) {
+				const uint8_t r = normImg[(y * S + x) * 4 + 0];
+				const uint8_t g = normImg[(y * S + x) * 4 + 1];
+				const uint8_t b = normImg[(y * S + x) * 4 + 2];
+				if (b < 245 || r < 110 || g < 110) badSkyEdgeNorm++;
+			}
+		}
+		printf("  H4 AO normal guard: darkFar=%d badBorderNorm=%d badSkyEdgeNorm=%d\n",
+			darkFar, badBorderNorm, badSkyEdgeNorm);
+		check(darkFar == 0 && badBorderNorm == 0 && badSkyEdgeNorm == 0,
+			"H4 AO normal reconstruction: no dark marks on far plane or bad border/sky-edge normals");
+
+		const char enabled = 1;
+		const float dir[] = {-0.98f, 0, -0.2f};
+		const auto savedDir = gPlanetShadowDir;
+		const auto savedFlag = gPlanetShadows;
+		float savedRot[9];
+		memcpy(savedRot, gViewRot, sizeof(savedRot));
+		for (int i = 0; i < 9; ++i) gViewRot[i] = i % 4 == 0 ? 1.0f : 0.0f;
+		gPlanetShadowDir = dir; gPlanetShadows = &enabled;
+		gAo = 0; gSunShadow = 0.4f;
+		drawScene(1, aoImg, 4.5f);
+		drawScene(1, normImg, 5.6f);
+		const int sample = (46 * S + 27) * 4;
+		printf("  H4 contact: separated=%d close=%d\n", aoImg[sample], normImg[sample]);
+		check(aoImg[sample] >= 250 && normImg[sample] < 210,
+			"H4 contact rejects a detached foreground silhouette and retains close contact");
+		const auto original = normImg;
+		std::vector<uint8_t> uncorrected;
+		drawScene(1, uncorrected, 5.6f, 0.30f, false, false);
+		drawScene(1, aoImg, 5.6f, 0.30f);
+		drawScene(1, normImg, 5.6f, 0.30f, true);
+		int before = 0, after = 0, floorDiff = 0;
+		for (int y = 42; y < 50; ++y) for (int x = 12; x < 32; ++x) {
+			const int i = (y * S + x) * 4;
+			before += abs(uncorrected[i] - original[i]);
+			after += abs(aoImg[i] - original[i]);
+			floorDiff += abs(normImg[i] - uncorrected[i]);
+		}
+		printf("  M2 contact: error before=%d after=%d later floor delta=%d\n", before, after, floorDiff);
+		check(before > 500 && after < before / 4 && floorDiff == 0,
+			"M2 contact follows the original receiver only for dropped terrain");
+
+		// Stock-aware contact combine (AO mode 5): the dark same-depth patch stands in for a receiver the
+		// stock shadow already darkened. Contact must yield there but still shade lit receivers.
+		std::vector<uint8_t> litOnly, litContact, stockOnly, bothShadow;
+		drawScene(0, litOnly, 0.0f);
+		const float tinyDrop = 0.001f; // enable terrain capture without shifting the contact footprint
+		drawScene(0, litContact, 5.6f, tinyDrop);
+		drawScene(0, stockOnly, 0.0f, tinyDrop, false, true, true);
+		drawScene(0, bothShadow, 5.6f, tinyDrop, false, true, true);
+		// px25 sits inside the dark card where the blocker shadow lands; px30 is lit floor under the same shadow.
+		const int iA = (42 * S + 25) * 4, iB = (42 * S + 30) * 4, iC = (45 * S + 25) * 4, iD = (45 * S + 30) * 4;
+		printf("  stock combine: shadowed stock=%d both=%d | lit contact=%d both=%d litOnly=%d\n",
+			stockOnly[iA], bothShadow[iA], litContact[iB], bothShadow[iB], litOnly[iB]);
+		printf("    row45: stock=%d both=%d | lit contact=%d both=%d\n",
+			stockOnly[iC], bothShadow[iC], litContact[iD], bothShadow[iD]);
+		check(abs(bothShadow[iA] - stockOnly[iA]) <= 14 && abs(bothShadow[iC] - stockOnly[iC]) <= 14,
+			"contact shadow yields where the stock shadow already darkened the receiver");
+		check(abs(bothShadow[iB] - litContact[iB]) <= 14 && abs(bothShadow[iD] - litContact[iD]) <= 14 &&
+			litOnly[iB] - litContact[iB] > 20 && litOnly[iD] - litContact[iD] > 20,
+			"contact shadow still shades receivers the stock shadow missed");
+		std::vector<uint8_t> darkFloor, noCapture, later;
+		drawScene(0, darkFloor, 5.6f, tinyDrop, false, true, false, true);
+		drawScene(0, noCapture, 5.6f, tinyDrop, false, false, true);
+		drawScene(0, later, 5.6f, tinyDrop, true, true, true);
+		printf("  H4 material=%d missing=%d later=%d stock=%d\n",
+			darkFloor[iA], noCapture[iA], later[iA], stockOnly[iA]);
+		check(darkFloor[iA] + 15 < stockOnly[iA] && abs(darkFloor[iA] - noCapture[iA]) <= 2 &&
+			abs(later[iA] - noCapture[iA]) <= 2,
+			"H4 dark terrain, missing capture and replaced receivers retain contact shading");
+		if (glfn.hasSamplers) {
+			using SamplerGen = void (APIENTRY*)(GLsizei, GLuint*);
+			using SamplerDelete = void (APIENTRY*)(GLsizei, const GLuint*);
+			auto gen = (SamplerGen)validGLProc(wglGetProcAddress("glGenSamplers"));
+			auto del = (SamplerDelete)validGLProc(wglGetProcAddress("glDeleteSamplers"));
+			check(gen && del, "contact sampler test entry points available");
+			if (gen && del) {
+				GLuint samplers[4] = {};
+				gen(4, samplers);
+				for (int i = 0; i < 4; ++i) glfn.glBindSampler(3 + i, samplers[i]);
+				contactSamplersClear = false;
+				realUniform1i = glfn.glUniform1i;
+				glfn.glUniform1i = inspectContactMode;
+				std::vector<uint8_t> sampled;
+				drawScene(0, sampled, 5.6f, tinyDrop, false, true, true);
+				glfn.glUniform1i = realUniform1i;
+				check(contactSamplersClear && samplerPairIs(samplers[0], samplers[1], GL_TEXTURE3) &&
+					samplerPairIs(samplers[2], samplers[3]) &&
+					sampled == bothShadow, "contact combine isolates and restores depth and scene samplers");
+				del(4, samplers);
+			}
+		}
+		gGroundDrop = 0;
+		// A same-size texture can still contain the previous view when the copy fails.
+		glMatrixMode(GL_PROJECTION); glPushMatrix();
+		glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 200.0);
+		captureAoView();
+		glPopMatrix(); glMatrixMode(GL_MODELVIEW);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00 /* GL_DEPTH_ATTACHMENT */, GL_TEXTURE_2D, 0, 0);
+		captureGroundDepth(0.30f);
+		const float missing = gGroundDrop;
+		const GLenum missingError = glGetError();
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00, GL_TEXTURE_2D, depTex, 0);
+		captureGroundDepth(0.30f);
+		printf("  M2 depth unavailable: lift=%g err=0x%x recovered=%g\n", missing, missingError, gGroundDrop);
+		check(missing == 0 && missingError == GL_NO_ERROR && gGroundDrop == 0.30f && glGetError() == GL_NO_ERROR,
+			"M2 skips stale receiver depth and recovers after depth reattachment");
+		gGroundDrop = 0;
+		memcpy(gViewRot, savedRot, sizeof(savedRot));
+		gPlanetShadowDir = savedDir; gPlanetShadows = savedFlag;
+
+		gAo = oldAo; gSunShadow = oldShadow; gToneCurve = oldTone; gGradeStrength = oldGradeStr;
+		gSharpen = oldSharp; gBloom = oldBloom; gSunShafts = oldShafts; gGrade = oldGrade;
+		gAoDebug = oldAoDbg; gFxaa = oldFxaa;
+		gAoProjValid = false;
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+		glfn.glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &colTex); glDeleteTextures(1, &depTex);
 	}
 
 	// Alt-Tab regression: AO, grade, and LUT handles must reset on context recreation (reused HGLRC),
@@ -3549,13 +4510,61 @@ static void testOpenGL() {
 			abs((int)after[0] - (int)before[0]) <= 2 && after[0] > 80 && glGetError() == GL_NO_ERROR,
 			"Alt-Tab context recreation rebuilds AO, grade, and LUT instead of rendering black");
 
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+		glfn.glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &colTex); glDeleteTextures(1, &depTex);
+
+		// No terrain draw between the context switch and HUD. A green LUT proves
+		// the pass ran on the new red framebuffer, even if GL reuses object names.
+		const int modeBeforeHud = gMode;
+		gMode = 5;
+		int control[0x200 / sizeof(int)] = {};
+		gAoProjValid = true;
+		gGroundDrop = 0.3f;
+		gShaftsLastRan = true;
+		postBeforeHud(control);
+		check(!gAoProjValid && !gGroundDrop && !gShaftsLastRan,
+			"M8 clipped HUD consumes camera, receiver and shaft state without a post draw");
+		gMode = 0;
+		gAoProjValid = true;
+		gGroundDrop = 0.3f;
+		postBeforeHud(control);
+		check(!gAoProjValid && !gGroundDrop, "M8 disabled HUD discards the preceding terrain view");
+		gMode = 5;
+		HGLRC replacement = wglCreateContext(hdc);
+		const bool switched = replacement && wglMakeCurrent(hdc, replacement);
+		check(switched, "M8 switched to an independent WGL context");
+		if (switched) {
+			wglDeleteContext(hglrc);
+			hglrc = replacement;
+			control[0x1f8 / sizeof(int)] = W;
+			control[0x1fc / sizeof(int)] = H;
+			gGradeStrength = 1.0f;
+			gToneCurve = gSharpen = gBloom = 0;
+			gFxaa = false;
+			for (size_t i = 0; i < gLutRgba.size(); i += 4) {
+				gLutRgba[i] = gLutRgba[i + 2] = 0;
+				gLutRgba[i + 1] = 255;
+			}
+			glViewport(0, 0, W, H);
+			glClearColor(1, 0, 0, 1);
+			glClear(GL_COLOR_BUFFER_BIT);
+			postBeforeHud(control);
+			unsigned char pixel[4] = {};
+			glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+			printf("  M8 first HUD: rgb=%u,%u,%u lut=%d\n", pixel[0], pixel[1], pixel[2], (int)gLutTexValid);
+			check(gLastContext == replacement && gLutTexValid && !gLutDirty && !gAoProg &&
+				pixel[0] < 5 && pixel[1] > 250 && pixel[2] < 5 && glGetError() == GL_NO_ERROR,
+				"M8 first indoor HUD rebuilds grade and uploads the retained LUT without terrain");
+		} else if (replacement) {
+			wglDeleteContext(replacement);
+			wglMakeCurrent(hdc, hglrc);
+		}
+		gMode = modeBeforeHud;
 		gAo = oldAo; gSunShadow = oldShadow; gToneCurve = oldTone; gGrade = oldGrade; gGradeStrength = oldGradeStr;
 		gLutN = oldLutN; gLutRgba = oldLutRgba; gLutNames = oldLutNames; gLutDirty = oldLutDirty;
 		gFxaa = oldFxaa; gSharpen = oldSharp; gBloom = oldBloom; gSunShafts = oldShafts;
 		gAoProjValid = false;
-		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
-		glfn.glDeleteFramebuffers(1, &fbo);
-		glDeleteTextures(1, &colTex); glDeleteTextures(1, &depTex);
 	}
 
 	releaseGLResources();

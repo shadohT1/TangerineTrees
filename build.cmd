@@ -11,7 +11,12 @@ cd /d "%~dp0" || exit /b 1
 if not exist Release mkdir Release || exit /b 1
 set "OUT=TangerineTrees.dll"
 if /i "%~1"=="check" set "OUT=Release\TangerineTrees.dll"
-set "CXX=cl /nologo /O2 /MT /W4 /EHsc /FoRelease\"
+set "CXX=cl /nologo /O2 /MT /W4 /EHsc"
+if /i "%~1"=="groundbench" (
+    %CXX% /DTT_GROUND_BENCH /FoRelease\GroundBench.obj /LD TangerineTrees.cpp /link /OUT:Release\GroundBench.dll opengl32.lib ole32.lib windowscodecs.lib user32.lib gdi32.lib || exit /b 1
+    exit /b 0
+)
+set "CXX=%CXX% /FoRelease\"
 %CXX% /LD TangerineTrees.cpp /link /OUT:%OUT% opengl32.lib ole32.lib windowscodecs.lib || exit /b 1
 echo Built %~dp0%OUT%
 if /i not "%~1"=="check" exit /b 0

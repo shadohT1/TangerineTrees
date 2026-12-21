@@ -1,6 +1,6 @@
 // TangerineTrees: OpenGL terrain inspection and remaster plugin for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v0.6.5 — In-game Terrain Menu + Horizon Haze Bank + Structure Fog + Two-Layer Sky-Blended Fog + All 6 Palettes + Presets + C1 Seam Feathering):
+// Features (v0.7.0):
 //  - Hooks SimTerrain::RenderImage::render via its vtable slot (0x00667940 -> 0x00534ef0),
 //    chaining cleanly with prior hooks and returning immediately to untouched stock rendering
 //    whenever disabled (Mode 0).
@@ -84,7 +84,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
-static const char* VERSION = "0.6.5";
+static const char* VERSION = "0.7.0";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
@@ -2172,7 +2172,8 @@ static bool gAnisoDirty = false;
 static float gDetailStrength = 0.85f;
 static float gNormalStrength = 0.95f;
 static float gLightingStrength = 0.85f;
-static float gSunDir[3] = { -0.6124f, 0.3536f, 0.7071f }; // DangerousCrossing baked sun (az=60, inc=45)
+static const float kFallbackSunDir[3] = { -0.6124f, 0.3536f, 0.7071f }; // DangerousCrossing baked sun (az=60, inc=45)
+static float gSunDir[3] = {}; // only used while a custom direction is set
 static bool gCustomSunDirSet = false;
 struct SkyLightingInfo {
 	unsigned int size;
@@ -2186,10 +2187,10 @@ struct SkyLightingInfo {
 	float mapAmbientColor[3];
 };
 typedef int(__cdecl* GetMsLightingFn)(SkyLightingInfo* out);
-static GetMsLightingFn gGetMsLighting = NULL;
 static ULONGLONG gNextMsProbeMs = 0;
 static bool gSkyLightActive = false;
-static float gSkyLightSunDir[3] = { -0.6124f, 0.3536f, 0.7071f };
+static bool gSkySunValid = false;
+static float gSkyLightSunDir[3] = {};
 static float gSkyLightSunColor[3] = { 0.70f, 0.70f, 0.70f };
 static float gSkyLightSunMul[3] = { 1.0f, 1.0f, 1.0f };
 static float gSkyLightAmbMul[3] = { 1.0f, 1.0f, 1.0f };
@@ -2253,6 +2254,8 @@ static const GLuint TEX_ID_AO_B = 0x54540010u;      // ambient occlusion's half-
 static const GLuint TEX_ID_LUT = 0x54540011u;       // the colour grade's look-up table, as its strip image
 static const GLuint TEX_ID_HILLSHADOW = 0x54540012u; // 512x512 R8 height-grid hill shadows
 static const GLuint TEX_ID_FX_DEPTH = 0x54540013u;   // copy of opaque scene depth for soft particles
+static const GLuint TEX_ID_GROUND_DEPTH = 0x54540014u;
+static const GLuint TEX_ID_GROUND_COLOR = 0x54540015u;
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -2451,7 +2454,10 @@ static const char* BLD_LIGHT_SRC =
 "    vec3 F0 = mix(vec3(0.04), base, metal);\n"
 "    float a = rough * rough;\n"
 "    float p = max(2.0 / max(a * a, 1e-4) - 2.0, 1.0);\n"
-"    vec3 H = normalize(Ld + V);\n"
+"    vec3 hv = Ld + V;\n"
+"    float h2 = dot(hv, hv);\n"
+"    if (h2 <= 1e-12) return vec3(0.0);\n"
+"    vec3 H = hv * inversesqrt(h2);\n"
 "    float nh = max(dot(nb, H), 0.0);\n"
 "    vec3 Fs = F0 + (1.0 - F0) * pow(1.0 - max(dot(V, H), 0.0), 5.0);\n"
 "    return (p + 2.0) / 8.0 * pow(nh, p) * Fs;\n"
@@ -2737,7 +2743,10 @@ static const char* SHAPE_MAIN_SRC =
 "                float ndl = max(dot(Np, L), 0.0);\n"
 "                diff += gl_LightSource[i].diffuse.rgb * (ndl * att);\n"
 "                if (ndl <= 0.0) continue;\n"
-"                vec3 H = normalize(L + V);\n"
+"                vec3 hv = L + V;\n"
+"                float h2 = dot(hv, hv);\n"
+"                if (h2 <= 1e-12) continue;\n"
+"                vec3 H = hv * inversesqrt(h2);\n"
 "                float nh = max(dot(Np, H), 0.0);\n"
 "                float vh = max(dot(V, H), 0.0);\n"
 "                vec3 F = F0 + (1.0 - F0) * pow(1.0 - vh, 5.0);\n"
@@ -2861,6 +2870,7 @@ static GLint gLocSoftBase = -1, gLocSoftDepth = -1, gLocSoftVpOrigin = -1, gLocS
 static GLsizei gFxDepthW = 0, gFxDepthH = 0;
 static GLint gFxVp[4] = {};
 static float gFxProj[16] = {};
+static GLint gFxReadFbo = 0, gFxReadBuf = GL_BACK;
 static bool gFxDepthValid = false, gFxDepthFailed = false;
 static float gSoftParticles = 0.75f; // TangerineTrees::SetSoftParticles(0..3), fade distance in metres
 static bool gInSoftFx = false;
@@ -3037,10 +3047,16 @@ static GLuint gAoProg = 0, gAoFbo = 0;
 static bool gAoFailed = false;
 static GLint gAoW = 0, gAoH = 0;       // TEX_ID_AO_* allocated size (the view's)
 static GLint gLocAoTex = -1, gLocAoMode = -1, gLocAoProj = -1, gLocAoProjOff = -1, gLocAoVp = -1, gLocAoOrigin = -1, gLocAoWin = -1,
-	gLocAoRadius = -1, gLocAoStrength = -1, gLocAoBias = -1, gLocAoSun = -1, gLocAoShadow = -1, gLocAoFade = -1, gLocAoDir = -1;
+	gLocAoRadius = -1, gLocAoStrength = -1, gLocAoBias = -1, gLocAoSun = -1, gLocAoShadow = -1, gLocAoFade = -1, gLocAoDir = -1,
+	gLocAoScene = -1, gLocAoSceneDepth = -1, gLocGroundColor = -1;
+static bool gGroundColorValid = false;
+static GLsizei gGroundColorW = 0, gGroundColorH = 0;
 static float gAoProj[16] = {};          // the 3D view's projection, taken at the terrain pass
 static GLint gAoVp[4] = {};             // and its viewport (window pixels)
 static bool gAoProjValid = false;       // set by this frame's terrain pass when it is a perspective view
+static GLsizei gGroundW = 0, gGroundH = 0;
+static GLint gGroundFbo = 0, gLocGroundDepth = -1, gLocGroundLift = -1;
+static float gGroundDrop = 0;
 static float gToneCurve = 0.0f;        // S-shaped tone curve on brightness, 0..1 (0 = off)
 static int gGrade = 0;                 // colour grade: 0 off, else 1 + index into gLutNames
 static float gGradeStrength = 1.0f;    // how much of the grade is mixed in, 0..1
@@ -3049,6 +3065,7 @@ static bool gLutScanned = false;
 static std::vector<uint8_t> gLutRgba;  // the chosen grade's strip, gLutN * gLutN wide and gLutN high
 static int gLutN = 0;
 static bool gLutDirty = false;         // gLutRgba waits to be uploaded (commands do not call OpenGL)
+static bool gLutTexValid = false;      // TEX_ID_LUT holds an upload in this context
 static GLuint gGradeProg = 0;
 static bool gGradeFailed = false;
 static GLint gLocGradeTex = -1, gLocGradeLut = -1, gLocGradeRcp = -1, gLocGradeOrigin = -1, gLocGradeCurve = -1,
@@ -3066,6 +3083,8 @@ static const void* gHillShadowBlock = NULL;
 static int gHillShadowSq = 0;
 static float gHillShadowSun[3] = { 0.0f, 0.0f, 0.0f };
 static bool gHillShadowSunDirty = false;
+static bool gHillShadowSunReal = false;
+static bool gHillShadowFromSky = false;
 static double gHillShadowBuildMs = 0.0;
 enum { BackdropPending, BackdropDone, BackdropUsed };
 static int gBackdrop = BackdropPending; // Pending at frame start, Done before the first building or terrain, Used after terrain
@@ -3189,6 +3208,8 @@ static void resetGLHandlesForNewContext() {
 	gShapeMatUploaded = 0;
 	gSoftFxProg = 0;
 	gFxDepthW = gFxDepthH = 0;
+	gFxReadFbo = 0;
+	gFxReadBuf = GL_BACK;
 	gFxDepthValid = false;
 	gFxDepthFailed = false;
 	gVbo = 0;
@@ -3224,7 +3245,12 @@ static void resetGLHandlesForNewContext() {
 	gGradeProg = 0;
 	gGradeFailed = false;
 	gLutDirty = (gLutN > 0 && !gLutRgba.empty());
+	gLutTexValid = false;
 	gSkyDepthW = gSkyDepthH = 0;
+	gGroundW = gGroundH = 0;
+	gGroundColorW = gGroundColorH = 0;
+	gGroundColorValid = false;
+	gGroundDrop = 0;
 	gFxaaTexW = gFxaaTexH = 0;
 	gMistDist = 0.0f;
 	gMapNormalsEpoch = 0;
@@ -3233,6 +3259,8 @@ static void resetGLHandlesForNewContext() {
 	gHillShadowBlock = NULL;
 	gHillShadowSq = 0;
 	gHillShadowSunDirty = false;
+	gHillShadowSunReal = false;
+	gHillShadowFromSky = false;
 	gSkyPbo[0] = gSkyPbo[1] = 0;
 	gSkyPboPrimed[0] = gSkyPboPrimed[1] = false;
 	gSkyPboIdx = 0;
@@ -3290,6 +3318,8 @@ static void releaseGLResources() {
 		if (gShaftsFbo) glfn.glDeleteFramebuffers(1, &gShaftsFbo);
 		if (gAoProg) glfn.glDeleteProgram(gAoProg);
 		if (gAoFbo) glfn.glDeleteFramebuffers(1, &gAoFbo);
+		if (gGroundW) glDeleteTextures(1, &TEX_ID_GROUND_DEPTH);
+		if (gGroundColorW) glDeleteTextures(1, &TEX_ID_GROUND_COLOR);
 		if (gAoW) {
 			const GLuint ids[3] = { TEX_ID_AO_DEPTH, TEX_ID_AO_A, TEX_ID_AO_B };
 			glDeleteTextures(3, ids);
@@ -3297,7 +3327,8 @@ static void releaseGLResources() {
 			glDeleteTextures(1, &TEX_ID_AO_DEPTH);
 		}
 		if (gGradeProg) glfn.glDeleteProgram(gGradeProg);
-		if (gLutN > 0 && !gLutDirty) glDeleteTextures(1, &TEX_ID_LUT);
+		if (gLutTexValid) glDeleteTextures(1, &TEX_ID_LUT);
+		if (gBldReliefTex) glDeleteTextures(1, &gBldReliefTex);
 		if (gBloomW) {
 			const GLuint ids[2] = { TEX_ID_BLOOM_A, TEX_ID_BLOOM_B };
 			glDeleteTextures(2, ids);
@@ -3367,6 +3398,8 @@ static bool isContextObjectsLost() {
 	return (glfn.glIsProgram && !glfn.glIsProgram(gTerrainProg)) ||
 		(glfn.glIsVertexArray && !glfn.glIsVertexArray(gVao));
 }
+
+static bool createViewTarget(GLuint texture, GLuint& fbo);
 
 static bool ensureGLReady() {
 	HGLRC cur = wglGetCurrentContext();
@@ -3611,37 +3644,8 @@ static bool ensureGLReady() {
 	gNormalArrayTex = TEX_ID_NORMALS;
 	gDetailArrayTex = TEX_ID_DETAIL;
 	if (glfn.hasFboBlit) {
-		GLint prevActive = GL_TEXTURE0, prevTex6 = 0, prevDrawFbo = 0, prevUnpackBuf = 0;
-		glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
-		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
-		if (glfn.hasPbo) {
-			glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevUnpackBuf);
-			if (prevUnpackBuf != 0) glfn.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-		}
-		gSkyTex = TEX_ID_SKY;
-		glfn.glActiveTexture(GL_TEXTURE6);
-		glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex6);
-		glBindTexture(GL_TEXTURE_2D, gSkyTex);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kSkyTexW, kSkyTexH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-		glfn.glGenFramebuffers(1, &gSkyFbo);
-		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gSkyFbo);
-		glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gSkyTex, 0);
-		GLenum fboStatus = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
-		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
-		glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex6);
-		glfn.glActiveTexture((GLenum)prevActive);
-		if (glfn.hasPbo && prevUnpackBuf != 0) {
-			glfn.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)prevUnpackBuf);
-		}
-		if (fboStatus != GL_FRAMEBUFFER_COMPLETE) {
-			if (gSkyFbo) glfn.glDeleteFramebuffers(1, &gSkyFbo);
-			gSkyFbo = 0;
-			gSkyTex = 0;
-		} else if (glfn.hasPbo) {
+		gSkyTex = createViewTarget(TEX_ID_SKY, gSkyFbo) ? TEX_ID_SKY : 0;
+		if (gSkyTex && glfn.hasPbo) {
 			GLint prevPackBuf = 0;
 			glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackBuf);
 			glfn.glGenBuffers(2, gSkyPbo);
@@ -4565,16 +4569,17 @@ static void writeMaterialsDump() {
 // dissolves into exactly this, so hills emerge from haze instead of fading in over open sky. It is the same
 // height in every direction (one pair of heights per map), so it never shows terrain shape.
 
-static bool ensureSceneTarget() {
-	if (gSceneFbo) return true;
-	if (!glfn.hasFboBlit) return false;
+static bool createViewTarget(GLuint texture, GLuint& fbo) {
+	// A failed generation must never turn into an attachment on the default framebuffer.
+	glfn.glGenFramebuffers(1, &fbo);
+	if (!fbo) return false;
 	GLint prevDrawFbo = 0, prevActive = GL_TEXTURE0;
 	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
 	glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
 	glfn.glActiveTexture(GL_TEXTURE6);
 	GLint prevTex6 = 0;
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex6);
-	glBindTexture(GL_TEXTURE_2D, TEX_ID_SCENE);
+	glBindTexture(GL_TEXTURE_2D, texture);
 	{
 		ScopedGlUploadState glGuard;
 		glfn.glActiveTexture(GL_TEXTURE6);
@@ -4585,18 +4590,22 @@ static bool ensureSceneTarget() {
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	glfn.glGenFramebuffers(1, &gSceneFbo);
-	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gSceneFbo);
-	glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX_ID_SCENE, 0);
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+	glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
 	const bool ok = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
 	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex6);
 	glfn.glActiveTexture((GLenum)prevActive);
 	if (!ok) {
-		glfn.glDeleteFramebuffers(1, &gSceneFbo);
-		gSceneFbo = 0;
+		glfn.glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &texture);
+		fbo = 0;
 	}
 	return ok;
+}
+
+static bool ensureSceneTarget() {
+	return gSceneFbo || (glfn.hasFboBlit && createViewTarget(TEX_ID_SCENE, gSceneFbo));
 }
 
 // Terrain pass: remember what the next drawMist needs. visDist 0 = nothing to draw.
@@ -4897,8 +4906,8 @@ static const char* kBloomFS =
 "}\n";
 
 static bool ensureBloom() {
-	if (gBloomProg) return true;
 	if (gBloomFailed) return false;
+	if (gBloomProg) return true;
 	gBloomProg = buildProgram(kFxaaVS, kBloomFS);
 	if (gBloomProg) glfn.glGenFramebuffers(1, &gBloomFbo);
 	if (!gBloomProg || !gBloomFbo) {
@@ -4955,6 +4964,27 @@ static const char* kSunShaftsFS =
 "    vec2 uv = (vec2(ip) + 0.5) / vec2(dSize);\n"
 "    return linDist(uv, d) >= uSkyDist ? 1.0 : 0.0;\n"
 "}\n"
+// How open the sun's direction is: 0 when something within a few metres (a roof, a doorway's lintel) covers the
+// sun's place on screen, or the screen edge toward a sun above it. Hills and bases further out still cut rays (M4).
+"float sunOpen() {\n"
+"    ivec2 dSize = textureSize(uDepth, 0);\n"
+"    vec2 c = clamp(uSunUv, vec2(0.0), vec2(1.0));\n"
+// Bright clouds away from a black sun position can still feed the radial sum. At the sun the first
+// radial pass has zero travel, so it gives the local sky mask. Exclude silhouettes and faded borders.
+"    vec2 border = min(c, 1.0 - c);\n"
+"    float interior = smoothstep(0.04, 0.08, min(border.x, border.y));\n"
+"    float source = smoothstep(0.0, 0.05, texture(uTex, c).r);\n"
+"    float light = mix(1.0, source, interior * skyAt(ivec2(c * vec2(dSize))));\n"
+"    float open = 0.0;\n"
+"    for (int j = -1; j <= 1; ++j)\n"
+"        for (int i = -1; i <= 1; ++i) {\n"
+"            vec2 suv = clamp(c + vec2(float(i) / uAspect, float(j)) * 0.02, vec2(0.0), vec2(1.0));\n"
+"            ivec2 ip = clamp(ivec2(suv * vec2(dSize)), ivec2(0), dSize - 1);\n"
+"            float d = texelFetch(uDepth, ip, 0).r;\n"
+"            open += d >= 1.0 ? 1.0 : smoothstep(4.0, 10.0, linDist((vec2(ip) + 0.5) / vec2(dSize), d));\n"
+"        }\n"
+"    return light * open / 9.0;\n"
+"}\n"
 "void main() {\n"
 "    if (uMode == 0) {\n"
 "        vec2 uv = gl_FragCoord.xy * uDstRcp;\n"
@@ -4962,7 +4992,7 @@ static const char* kSunShaftsFS =
 "        float mask = 0.25 * (skyAt(c + ivec2(-1, -1)) + skyAt(c + ivec2(1, -1)) +\n"
 "            skyAt(c + ivec2(-1, 1)) + skyAt(c + ivec2(1, 1)));\n"
 "        float skyLum = dot(texture(uTex, clamp(uv, vec2(0.0), vec2(1.0))).rgb, vec3(0.299, 0.587, 0.114));\n"
-"        float lumMod = 0.15 + 0.85 * smoothstep(0.02, 0.65, skyLum);\n"
+"        float lumMod = smoothstep(0.02, 0.65, skyLum); // a black sky gives no rays (M4)\n"
 "        float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));\n"
 "        float edgeFade = smoothstep(0.0, 0.04, edge);\n"
 "        fragColor = vec4(vec3(mask * lumMod * edgeFade), 1.0);\n"
@@ -4993,7 +5023,7 @@ static const char* kSunShaftsFS =
 "            vec2 dAsp = (uv - uSunUv) * vec2(uAspect, 1.0);\n"
 "            float r2 = dot(dAsp, dAsp);\n"
 "            float mie = exp(-r2 * 3.2) + 0.18 * exp(-r2 * 0.65);\n"
-"            ray *= mie;\n"
+"            ray *= mie * sunOpen();\n"
 "        }\n"
 "        fragColor = vec4(vec3(ray), 1.0);\n"
 "    } else {\n"
@@ -5021,8 +5051,8 @@ static const char* kSunShaftsFS =
 "}\n";
 
 static bool ensureSunShafts() {
-	if (gShaftsProg) return true;
 	if (gShaftsFailed) return false;
+	if (gShaftsProg) return true;
 	gShaftsProg = glfn.glUniform4fv ? buildProgram(kFxaaVS, kSunShaftsFS) : 0;
 	if (gShaftsProg) glfn.glGenFramebuffers(1, &gShaftsFbo);
 	if (!gShaftsProg || !gShaftsFbo) {
@@ -5067,14 +5097,20 @@ static bool ensureQuarterTargets(GLint bw, GLint bh, GLuint fbo, GLint prevDrawF
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 		}
-		gBloomW = bw;
-		gBloomH = bh;
+		gBloomW = 0;
+		gBloomH = 0;
 	}
+	bool ok = true;
 	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+	for (GLuint id : { TEX_ID_BLOOM_A, TEX_ID_BLOOM_B }) {
+		glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id, 0);
+		if (glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) ok = false;
+	}
 	glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX_ID_BLOOM_A, 0);
-	const bool ok = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
-	return ok;
+	if (!ok) { gBloomW = gBloomH = 0; return false; }
+	if (gBloomW != bw || gBloomH != bh) { gBloomW = bw; gBloomH = bh; }
+	return true;
 }
 
 static float clampUnit(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
@@ -5140,6 +5176,11 @@ static const char* kAoFS =
 "uniform vec2 uDir;\n"
 "uniform vec3 uSun;\n"     // toward the sun, view space
 "uniform float uShadow;\n" // sun shadows' strength, 0 = none
+"uniform sampler2D uGroundDepth;\n"
+"uniform vec3 uGroundLift;\n"
+"uniform sampler2D uScene;\n"      // mode 5: this frame's colour copy, stock shadows already in it
+"uniform sampler2D uSceneDepth;\n" // mode 5: the shared depth copy
+"uniform sampler2D uGroundColor;\n" // same receiver before the stock shadow
 "out vec4 fragColor;\n"
 "ivec2 size;\n"
 "float depthAt(ivec2 p) { return texelFetch(uTex, clamp(p, ivec2(0), size - 1), 0).r; }\n"
@@ -5149,6 +5190,25 @@ static const char* kAoFS =
 "    return vec3((ndc + uProjOff) * dist / uProj.xy, -dist);\n"
 "}\n"
 "vec3 posAt(ivec2 p) { return viewPos(p, depthAt(p)); }\n"
+"vec3 axisDiff(ivec2 p, vec3 P, float dist, ivec2 step, out bool ok) {\n"
+"    ivec2 qa = p + step, qb = p - step;\n"
+"    bool va = all(greaterThanEqual(qa, ivec2(0))) && all(lessThan(qa, size));\n"
+"    bool vb = all(greaterThanEqual(qb, ivec2(0))) && all(lessThan(qb, size));\n"
+"    float da = va ? depthAt(qa) : 1.0;\n"
+"    float db = vb ? depthAt(qb) : 1.0;\n"
+"    va = va && da < 1.0;\n"
+"    vb = vb && db < 1.0;\n"
+"    if (!va && !vb) { ok = false; return vec3(0.0); }\n"
+"    vec3 A = va ? viewPos(qa, da) : P;\n"
+"    vec3 B = vb ? viewPos(qb, db) : P;\n"
+"    float za = va ? abs(A.z - P.z) : 1e30;\n"
+"    float zb = vb ? abs(B.z - P.z) : 1e30;\n"
+"    bool useA = za <= zb;\n"
+"    float best = useA ? za : zb;\n"
+"    if (best > max(uRadius * 2.0, dist * 0.5)) { ok = false; return vec3(0.0); }\n"
+"    ok = true;\n"
+"    return useA ? A - P : P - B;\n"
+"}\n"
 "uint hash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }\n"
 "float decode(vec2 gb) { return (gb.x * 255.0 + gb.y) / 256.0 * uFade.y; }\n"
 "void main() {\n"
@@ -5163,10 +5223,16 @@ static const char* kAoFS =
 "        vec2 enc = vec2(floor(x) / 255.0, fract(x));\n"
 "        float rPx = min(uRadius * uProj.x * uVp.z * 0.5 / dist, 64.0);\n"
 "        if (rPx < 1.0 || dist >= uFade.y) { fragColor = vec4(1.0, enc, 1.0); return; }\n"
-"        vec3 R = posAt(p + ivec2(1, 0)), L = posAt(p - ivec2(1, 0)), U = posAt(p + ivec2(0, 1)), D = posAt(p - ivec2(0, 1));\n"
-"        vec3 dx = abs(R.z - P.z) < abs(P.z - L.z) ? R - P : P - L;\n"
-"        vec3 dy = abs(U.z - P.z) < abs(P.z - D.z) ? U - P : P - D;\n"
-"        vec3 N = normalize(cross(dx, dy));\n"
+"        bool okX = false, okY = false;\n"
+"        vec3 dx = axisDiff(p, P, dist, ivec2(1, 0), okX);\n"
+"        vec3 dy = axisDiff(p, P, dist, ivec2(0, 1), okY);\n"
+"        vec3 c = cross(dx, dy);\n"
+"        float cc = dot(c, c);\n"
+"        if (!okX || !okY || !(cc > 1e-12)) {\n"
+"            fragColor = uMode == 3 ? vec4(0.5, 0.5, 1.0, 1.0) : vec4(1.0, enc, 1.0);\n"
+"            return;\n"
+"        }\n"
+"        vec3 N = c * inversesqrt(cc);\n"
 "        if (dot(N, P) > 0.0) N = -N;\n"
 "        if (uMode == 3) { fragColor = vec4(N * 0.5 + 0.5, 1.0); return; }\n"
 "        uint h = hash(uint(p.x) * 1973u + uint(p.y) * 9277u);\n"
@@ -5184,16 +5250,32 @@ static const char* kAoFS =
 "                if (dq >= 1.0) continue;\n"
 "                vec3 V = viewPos(q, dq) - P;\n"
 "                float vv = dot(V, V);\n"
-"                horizon = max(horizon, clamp(dot(N, V) * inversesqrt(vv + 1e-6) - uBias, 0.0, 1.0) / (1.0 - uBias) * clamp(1.0 - vv / r2, 0.0, 1.0));\n"
+"                horizon = max(horizon, clamp(dot(N, V) * inversesqrt(vv + 1e-6) - uBias, 0.0, 1.0) / max(1.0 - uBias, 1e-4) * clamp(1.0 - vv / r2, 0.0, 1.0));\n"
 "            }\n"
 "            occ += horizon;\n"
 "        }\n"
 "        float ao = clamp(1.0 - occ / float(DIRS) * uStrength, 0.0, 1.0);\n"
+"        if (!(ao >= 0.0 && ao <= 1.0)) ao = 1.0;\n"
+"        float contact = 1.0;\n" // sun-shadow factor kept apart from AO: mode 5 weighs it against the stock shadow
 "        float nearby = 1.0 - smoothstep(60.0, 120.0, dist);\n" // contact shadows: farther, thin objects shade themselves and the sky's depth is a surface
 "        if (uShadow > 0.0 && nearby > 0.0 && dot(N, uSun) > 0.05) {\n" // a sun-facing surface: march 5 m toward the sun
 "            vec3 Q0 = P + N * (0.02 + dist * 0.002);\n"
-"            for (int s = 1; s <= 16; ++s) {\n"
-"                vec3 Q = Q0 + uSun * ((float(s) - jitter) * (5.0 / 16.0));\n"
+// The stock bitmap sits on the original terrain. Intersect this pixel's view ray with
+// the lifted tangent plane. Leave later draws (players, floors) alone.
+"            float lift = dot(N, uGroundLift);\n"
+"            float incidence = dot(N, -P);\n"
+"            if (lift > 0.0 && d == texelFetch(uGroundDepth, p, 0).r) {\n"
+// At grazing angles an angular cutoff jumps back to the dropped plane. Fade out
+// before extrapolating beyond the 5 m contact range or halfway to the eye.
+"                float fraction = lift / max(incidence, lift);\n"
+"                float limit = min(0.5, 5.0 / length(P));\n"
+"                nearby *= 1.0 - smoothstep(0.8 * limit, limit, fraction);\n"
+"                Q0 -= P * min(fraction, limit);\n"
+"            }\n"
+"            const float stride = 5.0 / 16.0;\n"
+"            float bias = 0.03 + dist * 0.003;\n"
+"            for (int s = 1; s <= 16 && nearby > 0.0; ++s) {\n"
+"                vec3 Q = Q0 + uSun * ((float(s) - jitter) * stride);\n"
 "                if (Q.z > -0.05) break;\n"
 "                vec2 ndc = vec2(uProj.x * Q.x + uProjOff.x * Q.z, uProj.y * Q.y + uProjOff.y * Q.z) / -Q.z;\n"
 "                ivec2 q = ivec2((ndc * 0.5 + 0.5) * uVp.zw + uVp.xy - uWin);\n"
@@ -5201,34 +5283,112 @@ static const char* kAoFS =
 "                float dq = depthAt(q);\n"
 "                if (dq >= 1.0) continue;\n"
 "                float front = -Q.z - uProj.w / (dq * 2.0 - 1.0 + uProj.z);\n" // how far the scene there is in front of the ray
-"                if (front > 0.03 + dist * 0.003 && front < 2.0) { ao *= 1.0 - uShadow * nearby; break; }\n"
+// Allow one march step past the bias. A thicker depth slab projects detached silhouettes onto the ground.
+"                if (front > bias && front < bias + stride) { contact = 1.0 - uShadow * nearby; break; }\n"
 "            }\n"
 "        }\n"
-"        fragColor = vec4(mix(ao, 1.0, smoothstep(uFade.x, uFade.y, dist)), enc, 1.0);\n"
+"        float fade = smoothstep(uFade.x, uFade.y, dist);\n"
+"        fragColor = vec4(mix(ao, 1.0, fade), enc, mix(contact, 1.0, fade));\n"
 "    } else if (uMode == 1) {\n"
 "        vec4 c = texelFetch(uTex, p, 0);\n"
-"        float z = decode(c.gb), sum = c.r, wsum = 1.0;\n"
+"        float z = decode(c.gb), sum = c.r, sumA = c.a, wsum = 1.0;\n"
 "        for (int k = -4; k <= 4; ++k) {\n"
 "            if (k == 0) continue;\n"
 "            vec4 t = texelFetch(uTex, clamp(p + ivec2(uDir) * k, ivec2(0), size - 1), 0);\n"
 "            float w = exp(-float(k * k) / 18.0) * clamp(1.0 - abs(decode(t.gb) - z) / max(z, 0.01) * 20.0, 0.0, 1.0);\n"
 "            sum += t.r * w;\n"
+"            sumA += t.a * w;\n"
 "            wsum += w;\n"
 "        }\n"
-"        fragColor = vec4(sum / wsum, c.gb, 1.0);\n"
+"        fragColor = vec4(sum / wsum, c.gb, sumA / wsum);\n"
 "    } else if (uMode == 4) {\n"
 "        fragColor = vec4(texelFetch(uTex, p, 0).rgb, 1.0);\n"
+"    } else if (uMode == 5) {\n" // stock-aware combine: contact darkening yields where the frame is already shadowed
+"        ivec2 p = ivec2(gl_FragCoord.xy - uOrigin);\n"
+"        ivec2 sz = textureSize(uTex, 0);\n"
+"        p = clamp(p, ivec2(0), sz - 1);\n"
+"        vec4 ao = texelFetch(uTex, p, 0);\n"
+"        float k = ao.a;\n"
+"        float m = ao.r * k;\n"
+"        if (k < 1.0 && texelFetch(uSceneDepth, p, 0).r == texelFetch(uGroundDepth, p, 0).r) {\n"
+"            const vec3 weights = vec3(0.2126, 0.7152, 0.0722);\n"
+"            float ref = dot(texelFetch(uGroundColor, p, 0).rgb, weights);\n"
+"            float lum = dot(texelFetch(uScene, p, 0).rgb, weights);\n"
+"            if (lum < ref && lum > 0.0) m = ao.r * min(1.0, k * ref / lum);\n"
+"        }\n"
+"        fragColor = vec4(vec3(m), 1.0);\n"
 "    } else {\n"
-"        fragColor = vec4(vec3(texelFetch(uTex, p, 0).r), 1.0);\n"
+"        vec4 t = texelFetch(uTex, p, 0);\n"
+"        fragColor = vec4(vec3(t.r * t.a), 1.0);\n"
 "    }\n"
 "}\n";
 
 // Ambient occlusion rebuilds positions from the depth buffer with the 3D view's own projection, taken while the view is
 // drawn (a perspective one: the commander map's is orthographic).
 static void captureAoView() {
+	gGroundDrop = 0;
 	glGetFloatv(GL_PROJECTION_MATRIX, gAoProj);
 	glGetIntegerv(GL_VIEWPORT, gAoVp);
 	gAoProjValid = gAoProj[11] == -1.0f && gAoProj[15] == 0.0f && gAoProj[0] > 0.0f && gAoVp[2] > 0 && gAoVp[3] > 0;
+}
+
+#ifdef TT_GROUND_BENCH
+// Only in GroundBench.dll. Both labels refresh until tickBench takes its first timestamp.
+static bool holdGroundColor, groundContactSeen, groundCopied, groundLocked;
+static float groundMatrix[16], groundReference[16], groundProjection[16];
+#endif
+
+static void captureGroundDepth(float drop) {
+	gGroundDrop = 0;
+	gGroundColorValid = false;
+	if (!gGlReady || !gAoProjValid || drop <= 0 || gSunShadow <= 0 || !*gPlanetShadows) return;
+	GLint read, active, tex;
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &gGroundFbo);
+	if (read != gGroundFbo) return;
+	GLint depthBits = 0;
+	glGetIntegerv(GL_DEPTH_BITS, &depthBits);
+	if (!depthBits) return;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glfn.glActiveTexture(GL_TEXTURE6);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+	glBindTexture(GL_TEXTURE_2D, TEX_ID_GROUND_DEPTH);
+	const GLsizei w = gAoVp[2], h = gAoVp[3];
+	if (w != gGroundW || h != gGroundH) {
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, gAoVp[0], gAoVp[1], w, h, 0);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &gGroundW);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &gGroundH);
+	} else {
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, gAoVp[0], gAoVp[1], w, h);
+	}
+	// A failed subimage copy leaves the old view's pixels and dimensions intact.
+	if (glGetError() == GL_NO_ERROR && w == gGroundW && h == gGroundH) gGroundDrop = drop;
+	if (gGroundDrop > 0 && !gAoDebug) {
+		GLint src, dst;
+		glGetIntegerv(GL_READ_BUFFER, &src);
+		glGetIntegerv(GL_DRAW_BUFFER, &dst);
+		if (src == dst && src != GL_NONE) {
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_GROUND_COLOR);
+			if (w != gGroundColorW || h != gGroundColorH) {
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+				glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, gAoVp[0], gAoVp[1], w, h, 0);
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &gGroundColorW);
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &gGroundColorH);
+			} else {
+#ifdef TT_GROUND_BENCH
+				groundCopied = !holdGroundColor;
+				if (!holdGroundColor)
+#endif
+				glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, gAoVp[0], gAoVp[1], w, h);
+			}
+			gGroundColorValid = glGetError() == GL_NO_ERROR && w == gGroundColorW && h == gGroundColorH;
+		}
+	}
+	glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+	glfn.glActiveTexture((GLenum)active);
 }
 
 static bool ensureAo() {
@@ -5253,8 +5413,13 @@ static bool ensureAo() {
 	gLocAoBias = glfn.glGetUniformLocation(gAoProg, "uBias");
 	gLocAoSun = glfn.glGetUniformLocation(gAoProg, "uSun");
 	gLocAoShadow = glfn.glGetUniformLocation(gAoProg, "uShadow");
+	gLocGroundDepth = glfn.glGetUniformLocation(gAoProg, "uGroundDepth");
+	gLocGroundLift = glfn.glGetUniformLocation(gAoProg, "uGroundLift");
 	gLocAoFade = glfn.glGetUniformLocation(gAoProg, "uFade");
 	gLocAoDir = glfn.glGetUniformLocation(gAoProg, "uDir");
+	gLocAoScene = glfn.glGetUniformLocation(gAoProg, "uScene");
+	gLocAoSceneDepth = glfn.glGetUniformLocation(gAoProg, "uSceneDepth");
+	gLocGroundColor = glfn.glGetUniformLocation(gAoProg, "uGroundColor");
 	return true;
 }
 
@@ -5317,7 +5482,12 @@ static void pickEffectiveSunDir(float out[3], bool& sunReal);
 // (gSunShafts > 0, gated on sunReal and forward view), then bloom (gBloom > 0) added over it, then the colour grade.
 // Restores every state it touches.
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
-	const bool view = gAoProjValid;
+	// Depth is copied from the draw target. A color-only target would leave the
+	// previous view's depth in the shared texture even at identical dimensions.
+	const bool captured = gAoProjValid;
+	GLint depthBits = 0;
+	if (captured) glGetIntegerv(GL_DEPTH_BITS, &depthBits);
+	const bool view = captured && depthBits > 0;
 	const bool ao = (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) && view && ensureAo();
 	gAoProjValid = false; // the next frame's terrain pass sets it again
 	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
@@ -5332,7 +5502,9 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	if (gSunShafts <= 0.0f) {
 		gShaftsLastSkip = "off";
 	} else if (!view) {
-		gShaftsLastSkip = "no view/indoors";
+		gShaftsLastSkip = captured ? "no depth" : "no view/indoors";
+	} else if (!(gLastTrsVisDist > 1.0f)) {
+		gShaftsLastSkip = "no vis range";
 	} else if (!gViewTick.QuadPart) {
 		gShaftsLastSkip = "no camera rot";
 	} else if (!glfn.glUniform4fv) {
@@ -5397,8 +5569,20 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_POLYGON_BIT | GL_TEXTURE_BIT |
 		GL_CURRENT_BIT | GL_VIEWPORT_BIT | GL_SCISSOR_BIT | GL_STENCIL_BUFFER_BIT);
 	GLint prevSampler6 = 0; // the units' bindings come back with glPopAttrib (GL_TEXTURE_BIT); samplers do not
-	if (grade) {
+	const float drop = ao && gGroundFbo == prevDrawFbo && x == gAoVp[0] && y == gAoVp[1] &&
+		w == gGroundW && h == gGroundH ? gGroundDrop : 0.0f;
+	// The contact combine reads depth and pre-AO colour even with all later passes off.
+	const bool contact = drop > 0 && gGroundColorValid && !gAoDebug && gSunShadow > 0.0f && *gPlanetShadows;
+	const bool needDepth5 = skyDist > 0.0f || shafts;
+	GLint prevSampler5 = 0;
+	if ((contact || needDepth5) && glfn.hasSamplers) {
+		glfn.glActiveTexture(GL_TEXTURE5);
+		glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler5);
+		if (prevSampler5) glfn.glBindSampler(5, 0);
+	}
+	if (grade || drop > 0 || contact) {
 		glfn.glActiveTexture(GL_TEXTURE6);
+		if (drop > 0) glBindTexture(GL_TEXTURE_2D, TEX_ID_GROUND_DEPTH);
 		if (glfn.hasSamplers) {
 			glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler6);
 			if (prevSampler6) glfn.glBindSampler(6, 0);
@@ -5412,7 +5596,9 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	}
 
 	// Copy the view from the buffer being drawn.
+	GLint prevDrawReadBuf = prevReadBuf;
 	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevDrawFbo);
+	if (prevDrawFbo != prevReadFbo) glGetIntegerv(GL_READ_BUFFER, &prevDrawReadBuf);
 	glReadBuffer((GLenum)prevDrawBuf);
 	glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
 	if (gFxaaTexW != w || gFxaaTexH != h) {
@@ -5457,21 +5643,42 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	};
 	bool copied = false; // TEX_ID_FXAA holds the view (its alpha, the bloom mark, is never changed by these passes)
 	bool depthCopied = false; // TEX_ID_AO_DEPTH holds this frame's depth buffer
+	// TEX_ID_AO_DEPTH, shared by AO and the sky test, on the active unit, sized to the view: gSkyDepthW/H is its one
+	// size, independent of the AO colour targets'. Reallocating it drops any copy taken this frame.
+	auto bindSharedDepth = [&](GLenum unit) {
+		glfn.glActiveTexture(unit);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_DEPTH);
+		if (gSkyDepthW == w && gSkyDepthH == h) return;
+		{
+			ScopedGlUploadState glGuard;
+			glfn.glActiveTexture(unit);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+		}
+		glfn.glActiveTexture(unit);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+		gSkyDepthW = w;
+		gSkyDepthH = h;
+		depthCopied = false;
+	};
 	if (ao) {
 		bool ok = true;
 		if (gAoW != w || gAoH != h) {
 			{
 				ScopedGlUploadState glGuard;
 				glfn.glActiveTexture(GL_TEXTURE7);
-				glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_DEPTH);
-				glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
 				for (GLuint id : { TEX_ID_AO_A, TEX_ID_AO_B }) {
 					glBindTexture(GL_TEXTURE_2D, id);
 					glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 				}
 			}
 			glfn.glActiveTexture(GL_TEXTURE7);
-			for (GLuint id : { TEX_ID_AO_DEPTH, TEX_ID_AO_A, TEX_ID_AO_B }) {
+			for (GLuint id : { TEX_ID_AO_A, TEX_ID_AO_B }) {
 				glBindTexture(GL_TEXTURE_2D, id);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -5479,10 +5686,9 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-				if (id == TEX_ID_AO_DEPTH) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
 			}
-			gAoW = gSkyDepthW = w; // TEX_ID_AO_DEPTH is shared with the sky test
-			gAoH = gSkyDepthH = h;
+			gAoW = w;
+			gAoH = h;
 			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gAoFbo);
 			glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX_ID_AO_A, 0);
 			ok = glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
@@ -5493,15 +5699,19 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			}
 		}
 		if (ok) {
-			glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_DEPTH);
+			bindSharedDepth(GL_TEXTURE7);
 			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
 			depthCopied = true;
 			const float* m = gAoProj;
 			const float proj[4] = { m[0], m[5], m[10], m[14] }, vp[4] = { (float)gAoVp[0], (float)gAoVp[1],
 				(float)gAoVp[2], (float)gAoVp[3] };
-			// Occlusion fades out with the haze; with no terrain range known, over 300..600 m.
-			const float fadeFar = gLastTrsVisDist > 1.0f ? gLastTrsVisDist : 600.0f;
-			const float fadeNear = gLastTrsHazeDist > 0.0f && gLastTrsHazeDist < fadeFar ? gLastTrsHazeDist : fadeFar * 0.5f;
+			// Occlusion multiplies already-fogged colour, so fade it as haze begins rather than across the whole visible
+			// range, and cap it like contact shadows (60..120 m): farther away a 1.5 m radius only catches coarse
+			// terrain creases and skybox seams.
+			const float visFar = gLastTrsVisDist > 1.0f ? gLastTrsVisDist : 120.0f;
+			const float hazeStart = gLastTrsHazeDist > 0.0f && gLastTrsHazeDist < visFar ? gLastTrsHazeDist : visFar * 0.5f;
+			const float fadeFar = (std::max)(1.0f, (std::min)((std::min)(visFar, hazeStart * 1.1f), 120.0f));
+			const float fadeNear = (std::min)(hazeStart * 0.5f, fadeFar * 0.5f);
 			glfn.glUseProgram(gAoProg);
 			glfn.glUniform1i(gLocAoTex, 7);
 			glfn.glUniform4fv(gLocAoProj, 1, proj);
@@ -5526,6 +5736,8 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			}
 			glfn.glUniform3f(gLocAoSun, sunEye[0], sunEye[1], sunEye[2]);
 			glfn.glUniform1f(gLocAoShadow, shadow);
+			glfn.glUniform1i(gLocGroundDepth, drop > 0 ? 6 : 7);
+			glfn.glUniform3f(gLocGroundLift, drop * gViewRot[6], drop * gViewRot[7], drop * gViewRot[8]);
 			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gAoFbo);
 			auto pass = [&](GLuint src, GLuint dst, int mode, float dx, float dy) {
 				glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
@@ -5551,46 +5763,58 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			glfn.glUniform2f(gLocAoOrigin, (float)x, (float)y);
 			glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_A);
 			glfn.glUniform1i(gLocAoMode, gAoDebug == 2 ? 4 : 2);
+			GLint groundSamplers[2] = {};
+			if (contact && shadow > 0.0f) {
+#ifdef TT_GROUND_BENCH
+				groundContactSeen = true;
+#endif
+				// Compare the same terrain pixel before and after the stock shadow. A nearby brighter
+				// material says nothing about shadowing here, even if it has the same depth.
+				for (int i = 0; i < 2; ++i) {
+					glfn.glActiveTexture(GL_TEXTURE3 + i);
+					if (glfn.hasSamplers) {
+						glGetIntegerv(GL_SAMPLER_BINDING, &groundSamplers[i]);
+						if (groundSamplers[i]) glfn.glBindSampler(3 + i, 0);
+					}
+					glBindTexture(GL_TEXTURE_2D, i ? TEX_ID_GROUND_COLOR : TEX_ID_GROUND_DEPTH);
+				}
+				glfn.glUniform1i(gLocGroundDepth, 3);
+				glfn.glUniform1i(gLocGroundColor, 4);
+				// TEX_ID_FXAA is re-copied below by FXAA/sharpen/shafts/bloom/grade, so the pre-AO copy is safe.
+				glfn.glActiveTexture(GL_TEXTURE6);
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+				glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+				bindSharedDepth(GL_TEXTURE5);
+				glfn.glActiveTexture(GL_TEXTURE7);
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_A);
+				glfn.glUniform1i(gLocAoMode, 5);
+				glfn.glUniform1i(gLocAoScene, 6);
+				glfn.glUniform1i(gLocAoSceneDepth, 5);
+			}
 			if (!gAoDebug) {
 				glEnable(GL_BLEND);
+				if (glfn.hasSeparateBlendEq) glfn.glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
 				glBlendFunc(GL_ZERO, GL_SRC_COLOR);
 			}
 			fullScreen();
+			for (int i = 0; i < 2; ++i)
+				if (groundSamplers[i]) glfn.glBindSampler(3 + i, (GLuint)groundSamplers[i]);
 			glDisable(GL_BLEND);
 		}
 	}
-	const bool needDepth5 = skyDist > 0.0f || shafts;
-	GLint prevSampler5 = 0;
 	if (needDepth5) { // the view's depth on unit 5 for the sky test and sun shafts
-		glfn.glActiveTexture(GL_TEXTURE5);
-		if (glfn.hasSamplers) {
-			glGetIntegerv(GL_SAMPLER_BINDING, &prevSampler5);
-			if (prevSampler5) glfn.glBindSampler(5, 0);
-		}
-		glBindTexture(GL_TEXTURE_2D, TEX_ID_AO_DEPTH);
-		if (gSkyDepthW != w || gSkyDepthH != h) {
-			{
-				ScopedGlUploadState glGuard;
-				glfn.glActiveTexture(GL_TEXTURE5);
-				glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
-			}
-			glfn.glActiveTexture(GL_TEXTURE5);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
-			gSkyDepthW = w;
-			gSkyDepthH = h;
-			depthCopied = false;
-		}
+		bindSharedDepth(GL_TEXTURE5);
 		if (!depthCopied) {
 			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
 			depthCopied = true;
 		}
 		glfn.glActiveTexture(GL_TEXTURE7);
+	}
+	// Ambient occlusion leaves its scratch texture on unit 7: the scene copies below must land in TEX_ID_FXAA, which
+	// sun shafts and bloom read as this frame's view and glow marks.
+	if (fxaa || sharpen) {
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
 	}
 	if (fxaa) {
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
@@ -5614,7 +5838,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		fullScreen();
 	}
 	if (shafts) {
-		const GLint bw = w / 4, bh = h / 4;
+		const GLint bw = (w + 3) / 4, bh = (h + 3) / 4;
 		if (!ensureQuarterTargets(bw, bh, gShaftsFbo, prevDrawFbo)) {
 			gShaftsFailed = true;
 			gShaftsLastSkip = "render target";
@@ -5664,6 +5888,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			glfn.glUniform1i(gLocShaftMode, 3);
 			glfn.glUniform2f(gLocShaftOrigin, (float)x, (float)y);
 			glEnable(GL_BLEND);
+			if (glfn.hasSeparateBlendEq) glfn.glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
 			glBlendFunc(GL_ONE, GL_ONE);
 			fullScreen();
 			glDisable(GL_BLEND);
@@ -5671,14 +5896,14 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			gShaftsLastSkip = "";
 		}
 	}
-	if (needDepth5 && prevSampler5) glfn.glBindSampler(5, (GLuint)prevSampler5);
+	if (prevSampler5) glfn.glBindSampler(5, (GLuint)prevSampler5);
 	if (bloom) {
 		if (!copied) {
 			glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
 			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
 			copied = true;
 		}
-		const GLint bw = w / 4, bh = h / 4;
+		const GLint bw = (w + 3) / 4, bh = (h + 3) / 4;
 		bool ok = ensureQuarterTargets(bw, bh, gBloomFbo, prevDrawFbo);
 		if (!ok) {
 			gBloomFailed = true;
@@ -5706,7 +5931,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			glViewport(x, y, w, h);
 			glBindTexture(GL_TEXTURE_2D, TEX_ID_BLOOM_A);
 			glfn.glUniform1i(gLocBloomMode, 2);
-			glfn.glUniform2f(gLocBloomRcp, 1.0f / (float)(bw * 4), 1.0f / (float)(bh * 4));
+			glfn.glUniform2f(gLocBloomRcp, 1.0f / (float)w, 1.0f / (float)h);
 			glfn.glUniform2f(gLocBloomOrigin, (float)x, (float)y);
 			glfn.glUniform1f(gLocBloomAmount, gBloomDebug == 2 ? 1.0f : gBloom);
 			if (gBloomDebug == 1) { // the marks alone, white on black
@@ -5714,6 +5939,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 				glfn.glUniform1i(gLocBloomMode, 3);
 			} else if (gBloomDebug != 2) { // 2: the bloom alone, in place of the view
 				glEnable(GL_BLEND);
+				if (glfn.hasSeparateBlendEq) glfn.glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
 				glBlendFunc(GL_ONE, GL_ONE);
 			}
 			fullScreen();
@@ -5741,6 +5967,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 			gLutDirty = false;
+			gLutTexValid = true;
 		}
 		glfn.glActiveTexture(GL_TEXTURE7);
 		glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
@@ -5754,16 +5981,21 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		glfn.glUniform1f(gLocGradeAmount, gGradeStrength);
 		glfn.glUniform1f(gLocGradeN, gGrade > 0 && gLutN > 0 ? (float)gLutN : 0.0f);
 		fullScreen();
-		if (prevSampler6) glfn.glBindSampler(6, (GLuint)prevSampler6);
 		glfn.glActiveTexture(GL_TEXTURE7);
 	}
+	if (prevSampler6) glfn.glBindSampler(6, (GLuint)prevSampler6);
 
 	glfn.glUseProgram((GLuint)prevProgram);
 	glfn.glBindVertexArray((GLuint)prevVao);
 	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
 	if (prevSampler) glfn.glBindSampler(7, (GLuint)prevSampler);
-	glReadBuffer((GLenum)prevReadBuf);
-	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFbo);
+	if (prevDrawFbo != prevReadFbo) {
+		glReadBuffer((GLenum)prevDrawReadBuf);
+		glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFbo);
+		glReadBuffer((GLenum)prevReadBuf);
+	} else {
+		glReadBuffer((GLenum)prevReadBuf);
+	}
 	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
 	glPopAttrib();
 	glfn.glActiveTexture((GLenum)prevActive);
@@ -5791,7 +6023,7 @@ static void uploadMapNormals(const void* block, int squareSize) {
 }
 
 // Computes and uploads the 512x512 R8 hill-shadow texture once per map or sun direction change.
-static void uploadHillShadows(const void* block, int squareSize, const float sunDir[3]) {
+static void uploadHillShadows(const void* block, int squareSize, const float sunDir[3], bool sunReal) {
 	LARGE_INTEGER t0, t1, freq;
 	QueryPerformanceFrequency(&freq);
 	QueryPerformanceCounter(&t0);
@@ -5813,6 +6045,8 @@ static void uploadHillShadows(const void* block, int squareSize, const float sun
 	gHillShadowSq = squareSize;
 	memcpy(gHillShadowSun, sunDir, sizeof(gHillShadowSun));
 	gHillShadowSunDirty = false;
+	gHillShadowSunReal = sunReal;
+	gHillShadowFromSky = !sunReal && !gCustomSunDirSet && gSkySunValid;
 	QueryPerformanceCounter(&t1);
 	gHillShadowBuildMs = freq.QuadPart > 0 ? (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart : 0.0;
 }
@@ -5868,8 +6102,17 @@ struct TerrainDrop {
 
 static float fxBloomStrength(const char* name, size_t n); // bloom per effect, below
 static void noteSeenEffect(const char* name, size_t n);
-static bool hillShadowNeedsRebuild(const void* block, int squareSize) {
-	return gHillShadowEpoch != gCacheEpoch || gHillShadowBlock != block || gHillShadowSq != squareSize || gHillShadowSunDirty;
+static bool hillShadowNeedsRebuild(const void* block, int squareSize, const float sunDir[3], bool sunReal) {
+	if (gHillShadowEpoch != gCacheEpoch || gHillShadowBlock != block || gHillShadowSq != squareSize || gHillShadowSunDirty)
+		return true;
+	if (gHillShadowSunReal != sunReal) return true;
+	// Rebuild on a change of source, not on continuous animation of the sky.
+	if (!sunReal && gHillShadowFromSky != (!gCustomSunDirSet && gSkySunValid)) return true;
+	if (sunReal) {
+		const float dot = gHillShadowSun[0] * sunDir[0] + gHillShadowSun[1] * sunDir[1] + gHillShadowSun[2] * sunDir[2];
+		if (dot < 0.999f) return true; // ~2.5 deg change in real map sun
+	}
+	return false;
 }
 
 static void computeChannelMul(const float sky[3], const float mapRef[3], float weight, float out[3]) {
@@ -5915,6 +6158,7 @@ static void computeChannelMul(const float sky[3], const float mapRef[3], float w
 }
 
 static void applySkyLightingInfo(const SkyLightingInfo& info, bool present) {
+	gSkySunValid = false;
 	if (!present || !info.active || info.weight <= 1e-4f) {
 		gSkyLightActive = false;
 		gSkyLightWeight = 0.0f;
@@ -5936,32 +6180,36 @@ static void applySkyLightingInfo(const SkyLightingInfo& info, bool present) {
 		gSkyLightSunDir[0] = info.sunDir[0] * inv;
 		gSkyLightSunDir[1] = info.sunDir[1] * inv;
 		gSkyLightSunDir[2] = info.sunDir[2] * inv;
+		gSkySunValid = true;
 	}
 	gSkyLightWeight = info.weight;
 	gSkyLightActive = true;
 }
 
 static void refreshSkyLighting() {
-	if (!gGetMsLighting) {
-		const ULONGLONG nowMs = GetTickCount64();
-		if (nowMs < gNextMsProbeMs) return;
-		gNextMsProbeMs = nowMs + 2000;
-		HMODULE ms = GetModuleHandleA("MarmaladeSkies.dll");
-		if (ms) gGetMsLighting = (GetMsLightingFn)GetProcAddress(ms, "MarmaladeSkies_GetLighting");
-	}
-	if (!gGetMsLighting) {
-		applySkyLightingInfo(SkyLightingInfo{}, false);
-		return;
-	}
+	const ULONGLONG nowMs = GetTickCount64();
 	SkyLightingInfo info = {};
 	info.size = sizeof(info);
-	const bool ok = gGetMsLighting(&info) != 0;
-	applySkyLightingInfo(info, ok);
-	QueryPerformanceCounter(&gSkyLightTick);
+	// Hold the provider through the call. A reload can reuse the same base address.
+	HMODULE ms = NULL;
+	if (nowMs >= gNextMsProbeMs) {
+		if (GetModuleHandleExA(0, "MarmaladeSkies.dll", &ms)) {
+			const auto getLighting = (GetMsLightingFn)GetProcAddress(ms, "MarmaladeSkies_GetLighting");
+			if (getLighting) {
+				applySkyLightingInfo(info, getLighting(&info) != 0);
+				FreeLibrary(ms);
+				QueryPerformanceCounter(&gSkyLightTick);
+				return;
+			}
+			FreeLibrary(ms);
+		}
+		gNextMsProbeMs = nowMs + 2000;
+	}
+	applySkyLightingInfo(info, false);
 }
 
 // Sun direction for micro-relief and facets: explicit SetSunDir wins, else the map's Planet sun
-// (matching baked lightmaps and shadows), else the sky's sun direction, else gSunDir.
+// (matching baked lightmaps and shadows), else the sky's sun direction, else the baked fallback.
 static void pickEffectiveSunDir(float out[3], bool& sunReal) {
 	sunReal = false;
 	if (gCustomSunDirSet) {
@@ -5977,11 +6225,7 @@ static void pickEffectiveSunDir(float out[3], bool& sunReal) {
 			return;
 		}
 	}
-	if (gSkyLightActive) {
-		memcpy(out, gSkyLightSunDir, sizeof(gSkyLightSunDir));
-		return;
-	}
-	memcpy(out, gSunDir, sizeof(gSunDir));
+	memcpy(out, gSkySunValid ? gSkyLightSunDir : kFallbackSunDir, sizeof(kFallbackSunDir));
 }
 
 static void renderTerrainPass(void* renderImage, char* surface) {
@@ -6021,7 +6265,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	QueryPerformanceCounter(&t0);
 
 	// Collect exact stock geometry across all 3 LOD tiers from TerrainRenderState.
-	// Fast indexed path for Mode 5 (when triangle edge lines are off, i.e. all 7 presets):
+	// Fast indexed path for Mode 5 when triangle edge lines are off:
 	// uploads only unique vertices (~6x smaller VBO + 6x fewer vertex shader invocations).
 	const bool useIndexed = (gMode == 5 && gEdgeStrength <= 0.001f && vertCount <= 65535 && gEbo != 0);
 	const bool needSmoothNormals = (gMode == 5 &&
@@ -6033,8 +6277,8 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	bool effSunReal = false;
 	pickEffectiveSunDir(effSunNow, effSunReal);
 	const bool wantHillShadow = (gMode == 5 && gHillShadow > 0.001f);
-	if (wantHillShadow && hillShadowNeedsRebuild(block, squareSize))
-		uploadHillShadows(block, squareSize, effSunNow);
+	if (wantHillShadow && hillShadowNeedsRebuild(block, squareSize, effSunNow, effSunReal))
+		uploadHillShadows(block, squareSize, effSunNow, effSunReal);
 	const bool hillShadowOn = wantHillShadow && gHillShadowEpoch != 0;
 
 	gVerts.clear();
@@ -7723,9 +7967,14 @@ static void endScreenMark(const ScreenMarkState& st) {
 	glfn.glBlendColor(st.color[0], st.color[1], st.color[2], st.color[3]);
 }
 
-struct SoftFxState { GLint program, active, tex6, sampler6; };
+struct SoftFxState { GLint program, active, tex6, sampler6; bool alphaTest; };
+static void resetSoftFxView() {
+	gFxDepthValid = false;
+	gFxDepthFailed = false; // avoid retrying every batch, but let the next view recover
+}
 static bool beginSoftFx(SoftFxState& st) {
 	if (!gSoftFxProg || gSoftParticles <= 0.0f || gFxDepthFailed) return false;
+	if (!gGlReady || !gLastContext || wglGetCurrentContext() != gLastContext) return false;
 	if (!glIsEnabled(GL_BLEND) || !glIsEnabled(GL_DEPTH_TEST) || !glIsEnabled(GL_TEXTURE_2D)) return false;
 	GLboolean depthWrite = GL_TRUE;
 	glGetBooleanv(GL_DEPTH_WRITEMASK, &depthWrite);
@@ -7733,15 +7982,31 @@ static bool beginSoftFx(SoftFxState& st) {
 	GLint srcRgb = 0, dstRgb = 0;
 	glGetIntegerv(GL_BLEND_SRC_RGB, &srcRgb);
 	glGetIntegerv(GL_BLEND_DST_RGB, &dstRgb);
-	const bool isAlpha = (dstRgb == GL_ONE_MINUS_SRC_ALPHA);
-	const bool isAdd = (dstRgb == GL_ONE);
+	const bool isAlpha = (dstRgb == GL_ONE_MINUS_SRC_ALPHA) && (srcRgb == GL_SRC_ALPHA || srcRgb == GL_ONE);
+	const bool isAdd = (dstRgb == GL_ONE) && (srcRgb == GL_ONE || srcRgb == GL_SRC_ALPHA);
 	if (!isAlpha && !isAdd) return false;
+	float alphaRef = -1.0f;
+	if (glIsEnabled(GL_ALPHA_TEST)) {
+		GLint alphaFunc = GL_ALWAYS;
+		glGetIntegerv(GL_ALPHA_TEST_FUNC, &alphaFunc);
+		if (alphaFunc != GL_GREATER) return false;
+		glGetFloatv(GL_ALPHA_TEST_REF, &alphaRef);
+	}
 	GLint vp[4] = {};
 	glGetIntegerv(GL_VIEWPORT, vp);
 	if (vp[2] < 16 || vp[3] < 16) return false;
 	float proj[16] = {};
 	glGetFloatv(GL_PROJECTION_MATRIX, proj);
 	if (fabsf(proj[15]) > 1e-4f || proj[14] >= -1e-6f || proj[10] >= -0.5f) return false;
+	GLint readFbo = 0, readBuf = GL_BACK, drawFbo = 0, depthBits = 0;
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+	glGetIntegerv(GL_DEPTH_BITS, &depthBits);
+	if (readFbo != drawFbo || !depthBits) {
+		gFxDepthValid = false;
+		return false;
+	}
+	glGetIntegerv(GL_READ_BUFFER, &readBuf);
 
 	glGetIntegerv(GL_CURRENT_PROGRAM, &st.program);
 	glGetIntegerv(GL_ACTIVE_TEXTURE, &st.active);
@@ -7752,13 +8017,26 @@ static bool beginSoftFx(SoftFxState& st) {
 		glGetIntegerv(GL_SAMPLER_BINDING, &st.sampler6);
 		if (st.sampler6) glfn.glBindSampler(6, 0);
 	}
+	auto restoreTex6 = [&]() {
+		glBindTexture(GL_TEXTURE_2D, (GLuint)st.tex6);
+		if (glfn.hasSamplers && st.sampler6) glfn.glBindSampler(6, (GLuint)st.sampler6);
+		glfn.glActiveTexture((GLenum)st.active);
+	};
 	glBindTexture(GL_TEXTURE_2D, TEX_ID_FX_DEPTH);
 	if (gFxDepthW != vp[2] || gFxDepthH != vp[3]) {
+		while (glGetError() != GL_NO_ERROR) {}
 		{
 			ScopedGlUploadState glGuard;
 			glfn.glActiveTexture(GL_TEXTURE6);
 			glBindTexture(GL_TEXTURE_2D, TEX_ID_FX_DEPTH);
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, vp[2], vp[3], 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+		}
+		if (glGetError() != GL_NO_ERROR) {
+			gFxDepthW = gFxDepthH = 0;
+			gFxDepthValid = false;
+			gFxDepthFailed = true;
+			restoreTex6();
+			return false;
 		}
 		glfn.glActiveTexture(GL_TEXTURE6);
 		glBindTexture(GL_TEXTURE_2D, TEX_ID_FX_DEPTH);
@@ -7774,16 +8052,24 @@ static bool beginSoftFx(SoftFxState& st) {
 		gFxDepthValid = false;
 	}
 	const bool vpChanged = (vp[0] != gFxVp[0] || vp[1] != gFxVp[1] || vp[2] != gFxVp[2] || vp[3] != gFxVp[3]);
-	if (!gFxDepthValid || vpChanged) {
+	const bool projChanged = memcmp(proj, gFxProj, sizeof(proj)) != 0;
+	const bool srcChanged = (readFbo != gFxReadFbo || readBuf != gFxReadBuf);
+	if (!gFxDepthValid || vpChanged || projChanged || srcChanged) {
+		while (glGetError() != GL_NO_ERROR) {}
 		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vp[0], vp[1], vp[2], vp[3]);
+		if (glGetError() != GL_NO_ERROR) {
+			gFxDepthValid = false;
+			gFxDepthFailed = true;
+			restoreTex6();
+			return false;
+		}
 		memcpy(gFxVp, vp, sizeof(vp));
 		memcpy(gFxProj, proj, sizeof(proj));
+		gFxReadFbo = readFbo;
+		gFxReadBuf = readBuf;
 		gFxDepthValid = true;
 	}
 	glfn.glActiveTexture((GLenum)st.active);
-
-	float alphaRef = -1.0f;
-	if (glIsEnabled(GL_ALPHA_TEST)) glGetFloatv(GL_ALPHA_TEST_REF, &alphaRef);
 	int fogMode = 0;
 	float fogCol[4] = {}, fogStart = 0.0f, fogEnd = 1.0f, fogDensity = 0.0f;
 	if (glIsEnabled(GL_FOG)) {
@@ -7804,14 +8090,18 @@ static bool beginSoftFx(SoftFxState& st) {
 	if (gLocSoftVpSize >= 0) glfn.glUniform2f(gLocSoftVpSize, (float)vp[2], (float)vp[3]);
 	if (gLocSoftProjZ >= 0) glfn.glUniform2f(gLocSoftProjZ, proj[10], proj[14]);
 	if (gLocSoftDist >= 0) glfn.glUniform1f(gLocSoftDist, gSoftParticles);
-	if (gLocSoftScaleRgb >= 0) glfn.glUniform1i(gLocSoftScaleRgb, (isAdd && srcRgb != GL_SRC_ALPHA) ? 1 : 0);
+	if (gLocSoftScaleRgb >= 0) glfn.glUniform1i(gLocSoftScaleRgb, (srcRgb == GL_ONE) ? 1 : 0);
 	if (gLocSoftAlphaRef >= 0) glfn.glUniform1f(gLocSoftAlphaRef, alphaRef);
 	if (gLocSoftFogMode >= 0) glfn.glUniform1i(gLocSoftFogMode, fogMode);
 	if (gLocSoftFogColor >= 0) glfn.glUniform3f(gLocSoftFogColor, fogCol[0], fogCol[1], fogCol[2]);
 	if (gLocSoftFogParams >= 0) glfn.glUniform3f(gLocSoftFogParams, fogStart, fogEnd, fogDensity);
+	// The shader tests source alpha. Testing the faded output again cuts off the soft edge.
+	st.alphaTest = alphaRef >= 0.0f;
+	if (st.alphaTest) glDisable(GL_ALPHA_TEST);
 	return true;
 }
 static void endSoftFx(const SoftFxState& st) {
+	if (st.alphaTest) glEnable(GL_ALPHA_TEST);
 	glfn.glUseProgram((GLuint)st.program);
 	GLint active = GL_TEXTURE0;
 	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
@@ -7834,7 +8124,8 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	{
 		LARGE_INTEGER now;
 		QueryPerformanceCounter(&now);
-		if (!gSkyLightTick.QuadPart || (gSkySnapFreq.QuadPart > 0 && (now.QuadPart - gSkyLightTick.QuadPart) * 60 > gSkySnapFreq.QuadPart))
+		if (gMode > 0 && (!gSkyLightTick.QuadPart ||
+			(gSkySnapFreq.QuadPart > 0 && (now.QuadPart - gSkyLightTick.QuadPart) * 60 > gSkySnapFreq.QuadPart)))
 			refreshSkyLighting();
 	}
 	gAtSeed = (float)(((uintptr_t)self >> 4) % 1021); // each building keeps its render image while it exists
@@ -8100,13 +8391,20 @@ static bool patchDetailCall() {
 static void* const CONTROL_RENDER = (void*)0x00546890;   // SimGui::Control::onRender
 static BYTE* const TS_HUD_CALL = (BYTE*)0x00557cb3;       // e8 rel32, after push eax/ecx/edx/ebp, mov ecx, esi
 typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, int a, int* b, int* c);
+#endif
 
-static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
-	gFxDepthValid = false;
-	if (gGlReady && wglGetCurrentContext() == gLastContext && isContextObjectsLost()) {
-		resetGLHandlesForNewContext(); // Alt-Tab wiped objects even if deep indoors (no terrain draw yet)
-	}
-	if ((gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f || gBloom > 0.0f || gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive()) && gMode > 0 && gGlReady && ctl && wglGetCurrentContext() == gLastContext) {
+static void discardPostView() {
+	gAoProjValid = false;
+	gGroundDrop = 0;
+}
+
+static void postBeforeHud(const void* ctl) {
+	resetSoftFxView();
+	const bool wantPost = (gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f || gBloom > 0.0f ||
+		gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive()) && gMode > 0;
+	// ensureGLReady also detects a reused context handle and lost objects, so a HUD-first frame (indoors,
+	// or right after Alt-Tab) rebuilds here instead of waiting for the terrain pass to restore post (M8).
+	if (wantPost && ctl && ensureGLReady() && wglGetCurrentContext() == gLastContext) {
 		// The control's rectangle in window pixels (Control::localToGlobalCoord: positions summed up the parents).
 		// The top control (the canvas content) spans the window, so its extent is the window's size.
 		const char* p = (const char*)ctl;
@@ -8122,10 +8420,21 @@ static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a
 		const int x0 = (std::max)(0, left), x1 = (std::min)(winW, left + w);
 		const int y0 = (std::max)(0, top), y1 = (std::min)(winH, top + h);
 		if (x1 > x0 && y1 > y0) applyFxaa(x0, winH - y1, x1 - x0, y1 - y0);
+		else {
+			gShaftsLastRan = false;
+			gShaftsLastSkip = "clipped view";
+		}
 	} else {
 		gShaftsLastRan = false;
 		gShaftsLastSkip = gMode <= 0 ? "mode 0" : (gSunShafts <= 0.0f ? "off" : "no post");
 	}
+	// Even a disabled or fully clipped view owns its terrain snapshot.
+	discardPostView();
+}
+
+#ifndef TANGERINE_TEST
+static void __fastcall hookTsHudRender(void* ctl, void* edx, int* surface, int a, int* b, int* c) {
+	postBeforeHud(ctl);
 	((ControlRenderFn)CONTROL_RENDER)(ctl, edx, surface, a, b, c);
 }
 
@@ -8158,9 +8467,14 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	// share the exact same atmospheric horizon haze as the terrain behind them!
 	gHasSkyTex = gSkyBlitValid;
 	gHasFrameStockHaze = false;
-	refreshSkyLighting();
-	if (gBackdrop != BackdropDone) { gSceneValid = false; gFxDepthValid = false; }
-	if (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f) captureAoView(); // sky test & sun shafts
+	// Mode 0 is stock: no provider probe and no post matrices (M9). The haze restore below still runs.
+	if (gMode > 0) refreshSkyLighting();
+	if (gBackdrop != BackdropDone) gSceneValid = false;
+	resetSoftFxView(); // identical viewport and projection can still be a different camera
+	// renderTerrainPass may return before reading this view's visibility and haze.
+	gLastTrsVisDist = gLastTrsHazeDist = 0.0f;
+	if (gMode > 0 && (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f))
+		captureAoView(); // sky test & sun shafts
 	if (rc && self) {
 		char* camPre = *((char**)rc + 1);
 		char* surfPre = *(char**)rc;
@@ -8223,9 +8537,12 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 		}
 	}
 
-	if (rc && self) { // the camera's own matrix, for sun-facing building relief
+	if (gMode > 0 && rc && self) { // the camera's own matrix: building relief, contact shadows, sun shafts
 		float m[16];
 		glGetFloatv(GL_MODELVIEW_MATRIX, m);
+#ifdef TT_GROUND_BENCH
+		memcpy(groundMatrix, m, sizeof(m));
+#endif
 		for (int c = 0; c < 3; ++c)
 			for (int i = 0; i < 3; ++i) gViewRot[c * 3 + i] = m[c * 4 + i];
 		QueryPerformanceCounter(&gViewTick);
@@ -8260,6 +8577,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	}
 
 	renderTerrainPass(self, surface);
+	if (drop.on) captureGroundDepth(gTerrainDrop);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -9100,7 +9418,34 @@ static void tickDumpTextures() {
 }
 
 static void tickBench() {
+#ifdef TT_GROUND_BENCH
+	const bool contactSeen = groundContactSeen, copied = groundCopied;
+	groundContactSeen = groundCopied = false;
+#endif
 	if (!gBench.active || gBench.freq.QuadPart <= 0) return;
+#ifdef TT_GROUND_BENCH
+	const HWND window = WindowFromDC(wglGetCurrentDC());
+	RECT client = {};
+	if (!groundLocked) {
+		memcpy(groundReference, groundMatrix, sizeof(groundMatrix));
+		memcpy(groundProjection, gAoProj, sizeof(gAoProj));
+		groundLocked = true;
+	}
+	const bool groundMoved = memcmp(groundMatrix, groundReference, sizeof(groundMatrix)) != 0 ||
+		memcmp(gAoProj, groundProjection, sizeof(gAoProj)) != 0;
+	if (!window || window != GetForegroundWindow() || !IsWindowVisible(window) || IsIconic(window) ||
+		!GetClientRect(window, &client) || client.right != 1920 || client.bottom != 1080 ||
+		gAoVp[2] != 1920 || gAoVp[3] != 1080 || !gHasTileArray || !gHasNormalArray ||
+		!gHasDetailArray || !gHasSkyTex || groundMoved || !contactSeen || copied == holdGroundColor) {
+		char reason[256];
+		snprintf(reason, sizeof(reason), "GroundBench rejected %s: moved=%d contact=%d copied=%d hold=%d client=%ldx%ld",
+			gBench.label.c_str(), groundMoved, contactSeen, copied, holdGroundColor, client.right, client.bottom);
+		print("%s", reason);
+		gBench.active = holdGroundColor = false;
+		return;
+	}
+	holdGroundColor = gBench.label.compare(0, 5, "hold#") == 0;
+#endif
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
 	if (!gBench.hasPrev) {
@@ -9115,6 +9460,11 @@ static void tickBench() {
 	gBench.passMs.push_back(gMode > 0 ? gStats.lastRenderMs : 0.0);
 
 	if ((int)gBench.frameMs.size() >= gBench.targetFrames) {
+#ifdef TT_GROUND_BENCH
+		print("GroundBench %s: primed, static foreground 1920x1080 contact, refresh=%s",
+			gBench.label.c_str(), holdGroundColor ? "off" : "on");
+		holdGroundColor = false;
+#endif
 		gBench.active = false;
 		double sumF = 0.0, sumP = 0.0;
 		for (size_t i = 0; i < gBench.frameMs.size(); ++i) {
@@ -9183,6 +9533,7 @@ struct VisualPreset {
 	float saturation;
 	float shadowLift;
 	bool worldHaze;
+	bool quality = false;
 };
 
 static const VisualPreset kPresets[] = {
@@ -9193,9 +9544,34 @@ static const VisualPreset kPresets[] = {
 	{ "atmospheric", "Deep MarmaladeSkies shadow fill & horizon blend",   8.0f, 0.75f, 1.15f, 1.00f, 1.65f, 0.96f, 1.40f, 0.85f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true },
 	{ "hyper",       "Hyper-competitive capper: crisp 8m grid + sharp 512",8.0f, 0.75f, 0.80f, 0.65f, 0.45f, 0.75f, 0.30f, 0.10f, 0.35f, 0.00f, 1.00f, 0.0f, 1.00f, 0.00f, true },
 	{ "picmip",      "Quake picmip: faded matte ground, slope shading, no grid", 8.0f, 0.00f, 0.00f, 0.00f, 0.35f, 0.75f, 0.30f, 0.08f, 0.42f, 0.00f, 0.00f, 4.5f, 0.52f, 0.45f, true },
+	{ "quality",     "Full detail, 16x filtering, building relief, AO and shadows", 16.0f, 0.95f, 1.10f, 1.00f, 0.90f, 0.95f, 1.10f, 0.50f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true, true },
 };
 static const int kPresetCount = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
 static int gCurrentPreset = 0;
+
+// Only Quality takes over these controls. Cycling through it must not change the
+// settings shared by the original seven presets. Keep their values for this session.
+struct QualitySettings {
+	float ao, sun, hill, tone, relief, shine;
+	bool buildings, normals, lamps, antiTile, shapeLight, fxaa;
+};
+static const QualitySettings kQuality = { 0.60f, 0.40f, 0.40f, 0.20f, 1.10f, 0.30f, true, true, true, true, true, true };
+static QualitySettings gBeforeQuality;
+
+static void setQualitySettings(const QualitySettings& q) {
+	gAo = q.ao;
+	gSunShadow = q.sun;
+	gHillShadow = q.hill;
+	gToneCurve = q.tone;
+	gBldRelief = q.relief;
+	gBldShine = q.shine;
+	gBldEnabled = q.buildings;
+	gBldNormals = q.normals;
+	gBldLamps = q.lamps;
+	gAntiTile = q.antiTile;
+	gShapeLight = q.shapeLight;
+	gFxaa = q.fxaa;
+}
 
 static void syncStatusVars() {
 	setConsoleVarSafe("TangerineTrees::Mode", modeName(gMode));
@@ -9233,6 +9609,14 @@ static void applyPresetInternal(int idx, bool announce, bool autoEnable) {
 	if (idx < 0) idx = 0;
 	if (idx >= kPresetCount) idx = kPresetCount - 1;
 	const VisualPreset& p = kPresets[idx];
+	if (p.quality) {
+		if (!kPresets[gCurrentPreset].quality)
+			gBeforeQuality = { gAo, gSunShadow, gHillShadow, gToneCurve, gBldRelief, gBldShine,
+				gBldEnabled, gBldNormals, gBldLamps, gAntiTile, gShapeLight, gFxaa };
+		setQualitySettings(kQuality);
+	} else if (kPresets[gCurrentPreset].quality) {
+		setQualitySettings(gBeforeQuality);
+	}
 	gCurrentPreset = idx;
 	gAniso = p.aniso;
 	gAnisoDirty = true;
@@ -9287,7 +9671,7 @@ static const char* __cdecl cmdNextPreset(void*, int, int, const char**) {
 }
 
 static const char* __cdecl cmdListPresets(void*, int, int, const char**) {
-	print("TangerineTrees presets (use TangerineTrees::Preset(1..7 | name), NextPreset(), Save()):");
+	print("TangerineTrees presets (use TangerineTrees::Preset(1..%s | name), NextPreset(), Save()):", std::to_string(kPresetCount).c_str());
 	for (int i = 0; i < kPresetCount; ++i) {
 		char line[160];
 		snprintf(line, sizeof(line), "  %s[%d] %-12s - %s",
@@ -9341,6 +9725,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "bloomdebug") v = (float)gBloomDebug;
 	else if (key == "ao") v = gAo;
 	else if (key == "aoradius") v = gAoRadius;
+	else if (key == "aobias") v = gAoBias;
 	else if (key == "sunshadow") v = gSunShadow;
 	else if (key == "hillshadow") v = gHillShadow;
 	else if (key == "aodebug") v = (float)gAoDebug;
@@ -9401,6 +9786,7 @@ static bool parseBoolText(const char* text, bool& out) {
 }
 
 static void resetToDefaults() {
+	gCurrentPreset = 0; // discard any pre-Quality session settings before resetting the controls
 	gMode = 5;
 	gLastActiveMode = 5;
 	gAlpha = 0.55f;
@@ -9434,9 +9820,6 @@ static void resetToDefaults() {
 	gShapeRim = 0.0f;
 	gSoftParticles = 0.75f;
 	gSunShafts = 0.25f;
-	gSunDir[0] = -0.6124f;
-	gSunDir[1] = 0.3536f;
-	gSunDir[2] = 0.7071f;
 	gCustomSunDirSet = false;
 	gHillShadowSunDirty = true;
 	applyPresetInternal(0, false, false);
@@ -9518,6 +9901,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("bloom", gBloom, 0.0f, 4.0f);
 	tryFloat("ao", gAo, 0.0f, 2.0f);
 	tryFloat("aoradius", gAoRadius, 0.25f, 5.0f);
+	tryFloat("aobias", gAoBias, 0.0f, 0.9f);
 	tryFloat("sunshadow", gSunShadow, 0.0f, 1.0f);
 	tryFloat("hillshadow", gHillShadow, 0.0f, 1.0f);
 	tryFloat("tonecurve", gToneCurve, 0.0f, 1.0f);
@@ -9579,7 +9963,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 				gSunDir[1] = (float)(sy * inv);
 				gSunDir[2] = (float)(sz * inv);
 				gCustomSunDirSet = true;
-	gHillShadowSunDirty = true;
+				gHillShadowSunDirty = true;
 				anyApplied = true;
 			}
 		}
@@ -9635,49 +10019,50 @@ static bool savePrefsToFile(const std::string& path) {
 	fprintf(fp, "Mode=%d\n", gMode);
 	fprintf(fp, "Preset=%s\n", p.name);
 	if (fabsf(gAniso - p.aniso) > 1e-3f) fprintf(fp, "Aniso=%.0f\n", gAniso);
-	if (fabsf(gDetailStrength - p.detail) > 1e-3f) fprintf(fp, "Detail=%.2f\n", gDetailStrength);
-	if (fabsf(gNormalStrength - p.normals) > 1e-3f) fprintf(fp, "Normals=%.2f\n", gNormalStrength);
-	if (fabsf(gLightingStrength - p.lighting) > 1e-3f) fprintf(fp, "Lighting=%.2f\n", gLightingStrength);
-	if (fabsf(gOcclusionStrength - p.occlusion) > 1e-3f) fprintf(fp, "Occlusion=%.2f\n", gOcclusionStrength);
-	if (fabsf(gSkyBlend - p.skyBlend) > 1e-3f) fprintf(fp, "SkyBlend=%.2f\n", gSkyBlend);
-	if (fabsf(gAtmoFog - p.atmoFog) > 1e-3f) fprintf(fp, "AtmoFog=%.2f\n", gAtmoFog);
-	if (fabsf(gSkyAmbient - p.skyAmbient) > 1e-3f) fprintf(fp, "SkyAmbient=%.2f\n", gSkyAmbient);
-	if (fabsf(gFacetStrength - p.facets) > 1e-3f) fprintf(fp, "Facets=%.2f\n", gFacetStrength);
-	if (fabsf(gEdgeStrength - p.edges) > 1e-3f) fprintf(fp, "Edges=%.2f\n", gEdgeStrength);
-	if (fabsf(gPolyGridStrength - p.polyGrid) > 1e-3f) fprintf(fp, "PolyGrid=%.2f\n", gPolyGridStrength);
-	if (fabsf(gPicmip - p.picmip) > 1e-3f) fprintf(fp, "Picmip=%.2f\n", gPicmip);
-	if (fabsf(gSaturation - p.saturation) > 1e-3f) fprintf(fp, "Saturation=%.2f\n", gSaturation);
-	if (fabsf(gShadowLift - p.shadowLift) > 1e-3f) fprintf(fp, "ShadowLift=%.2f\n", gShadowLift);
+	if (fabsf(gDetailStrength - p.detail) > 1e-3f) fprintf(fp, "Detail=%.6g\n", gDetailStrength);
+	if (fabsf(gNormalStrength - p.normals) > 1e-3f) fprintf(fp, "Normals=%.6g\n", gNormalStrength);
+	if (fabsf(gLightingStrength - p.lighting) > 1e-3f) fprintf(fp, "Lighting=%.6g\n", gLightingStrength);
+	if (fabsf(gOcclusionStrength - p.occlusion) > 1e-3f) fprintf(fp, "Occlusion=%.6g\n", gOcclusionStrength);
+	if (fabsf(gSkyBlend - p.skyBlend) > 1e-3f) fprintf(fp, "SkyBlend=%.6g\n", gSkyBlend);
+	if (fabsf(gAtmoFog - p.atmoFog) > 1e-3f) fprintf(fp, "AtmoFog=%.6g\n", gAtmoFog);
+	if (fabsf(gSkyAmbient - p.skyAmbient) > 1e-3f) fprintf(fp, "SkyAmbient=%.6g\n", gSkyAmbient);
+	if (fabsf(gFacetStrength - p.facets) > 1e-3f) fprintf(fp, "Facets=%.6g\n", gFacetStrength);
+	if (fabsf(gEdgeStrength - p.edges) > 1e-3f) fprintf(fp, "Edges=%.6g\n", gEdgeStrength);
+	if (fabsf(gPolyGridStrength - p.polyGrid) > 1e-3f) fprintf(fp, "PolyGrid=%.6g\n", gPolyGridStrength);
+	if (fabsf(gPicmip - p.picmip) > 1e-3f) fprintf(fp, "Picmip=%.6g\n", gPicmip);
+	if (fabsf(gSaturation - p.saturation) > 1e-3f) fprintf(fp, "Saturation=%.6g\n", gSaturation);
+	if (fabsf(gShadowLift - p.shadowLift) > 1e-3f) fprintf(fp, "ShadowLift=%.6g\n", gShadowLift);
 	if (gWorldHazeSync != p.worldHaze) fprintf(fp, "WorldHaze=%s\n", gWorldHazeSync ? "true" : "false");
-	if (fabsf(gAlpha - 0.55f) > 1e-3f) fprintf(fp, "Alpha=%.2f\n", gAlpha);
+	if (fabsf(gAlpha - 0.55f) > 1e-3f) fprintf(fp, "Alpha=%.6g\n", gAlpha);
 	if (!gMist) fprintf(fp, "Mist=false\n");
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
-	if (fabsf(gSharpen - 0.3f) > 1e-3f) fprintf(fp, "Sharpen=%.2f\n", gSharpen);
-	if (fabsf(gBloom - 1.0f) > 1e-3f) fprintf(fp, "Bloom=%.2f\n", gBloom);
-	if (gAo > 0.0f) fprintf(fp, "Ao=%.2f\n", gAo);
-	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.2f\n", gAoRadius);
-	if (gSunShadow > 0.0f) fprintf(fp, "SunShadow=%.2f\n", gSunShadow);
-	if (fabsf(gHillShadow - 0.3f) > 1e-3f) fprintf(fp, "HillShadow=%.2f\n", gHillShadow);
-	if (gToneCurve > 0.0f) fprintf(fp, "ToneCurve=%.2f\n", gToneCurve);
+	if (fabsf(gSharpen - 0.3f) > 1e-3f) fprintf(fp, "Sharpen=%.6g\n", gSharpen);
+	if (fabsf(gBloom - 1.0f) > 1e-3f) fprintf(fp, "Bloom=%.6g\n", gBloom);
+	if (gAo != (p.quality ? kQuality.ao : 0.0f)) fprintf(fp, "Ao=%.6g\n", gAo);
+	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.6g\n", gAoRadius);
+	if (gAoBias != 0.5f) fprintf(fp, "AoBias=%.6g\n", gAoBias);
+	if (gSunShadow != (p.quality ? kQuality.sun : 0.0f)) fprintf(fp, "SunShadow=%.6g\n", gSunShadow);
+	if (gHillShadow != (p.quality ? kQuality.hill : 0.3f)) fprintf(fp, "HillShadow=%.6g\n", gHillShadow);
+	if (gToneCurve != (p.quality ? kQuality.tone : 0.0f)) fprintf(fp, "ToneCurve=%.6g\n", gToneCurve);
 	if (gGrade > 0 && gGrade <= (int)gLutNames.size()) fprintf(fp, "Grade=%s\n", gLutNames[gGrade - 1].c_str());
-	if (fabsf(gGradeStrength - 1.0f) > 1e-3f) fprintf(fp, "GradeStrength=%.2f\n", gGradeStrength);
+	if (fabsf(gGradeStrength - 1.0f) > 1e-3f) fprintf(fp, "GradeStrength=%.6g\n", gGradeStrength);
 	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
 	if (fabsf(gTerrainDrop - kTerrainDropDefault) > 1e-5f) fprintf(fp, "TerrainDrop=%g\n", gTerrainDrop);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
 	if (gSkyClamp) fprintf(fp, "SkyClamp=true\n");
 	if (!gBldEnabled) fprintf(fp, "Buildings=false\n");
-	if (fabsf(gBldRelief - 1.0f) > 1e-3f) fprintf(fp, "BuildingRelief=%.2f\n", gBldRelief);
-	if (fabsf(gBldGlow - 1.0f) > 1e-3f) fprintf(fp, "BuildingGlow=%.2f\n", gBldGlow);
-	if (fabsf(gBldShine - 0.2f) > 1e-3f) fprintf(fp, "BuildingShine=%.2f\n", gBldShine);
+	if (fabsf(gBldRelief - (p.quality ? kQuality.relief : 1.0f)) > 1e-3f) fprintf(fp, "BuildingRelief=%.6g\n", gBldRelief);
+	if (fabsf(gBldGlow - 1.0f) > 1e-3f) fprintf(fp, "BuildingGlow=%.6g\n", gBldGlow);
+	if (fabsf(gBldShine - (p.quality ? kQuality.shine : 0.2f)) > 1e-3f) fprintf(fp, "BuildingShine=%.6g\n", gBldShine);
 	if (!gBldLamps) fprintf(fp, "BuildingLamps=false\n");
 	if (!gBldNormals) fprintf(fp, "BuildingNormals=false\n");
-	if (fabsf(gBldDetailRange - 6.0f) > 1e-3f) fprintf(fp, "BuildingDetail=%.2f\n", gBldDetailRange);
+	if (fabsf(gBldDetailRange - 6.0f) > 1e-3f) fprintf(fp, "BuildingDetail=%.6g\n", gBldDetailRange);
 	if (!gShapeLight) fprintf(fp, "ShapeLight=false\n");
-	if (fabsf(gShapeSkyFill - 1.0f) > 1e-3f) fprintf(fp, "ShapeSkyFill=%.2f\n", gShapeSkyFill);
-	if (fabsf(gShapeSpec - 1.0f) > 1e-3f) fprintf(fp, "ShapeSpec=%.2f\n", gShapeSpec);
-	if (gShapeRim > 0.0f) fprintf(fp, "ShapeRim=%.2f\n", gShapeRim);
-	if (fabsf(gSoftParticles - 0.75f) > 1e-3f) fprintf(fp, "SoftParticles=%.2f\n", gSoftParticles);
-	if (fabsf(gSunShafts - 0.25f) > 1e-3f) fprintf(fp, "SunShafts=%.2f\n", gSunShafts);
+	if (gShapeSkyFill != 1.0f) fprintf(fp, "ShapeSkyFill=%.6g\n", gShapeSkyFill);
+	if (gShapeSpec != 1.0f) fprintf(fp, "ShapeSpec=%.6g\n", gShapeSpec);
+	if (gShapeRim > 0.0f) fprintf(fp, "ShapeRim=%.6g\n", gShapeRim);
+	if (gSoftParticles != 0.75f) fprintf(fp, "SoftParticles=%.6g\n", gSoftParticles);
+	if (gSunShafts != 0.25f) fprintf(fp, "SunShafts=%.6g\n", gSunShafts);
 	if (gCustomSunDirSet)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
 	fclose(fp);
@@ -9808,11 +10193,14 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 			snprintf(line, sizeof(line), "  Buildings loading: not started");
 		print("%s", line);
 	}
+	float selectedSun[3];
+	bool mapSun = false;
+	pickEffectiveSunDir(selectedSun, mapSun);
 	snprintf(line, sizeof(line), "  Sky light: active=%s w=%.2f | sunMul=(%.2f,%.2f,%.2f) ambMul=(%.2f,%.2f,%.2f)%s | hillShadow=%.2f (%s, %.1fms)",
 		gSkyLightActive ? "yes" : "no", gSkyLightWeight,
 		gSkyLightSunMul[0], gSkyLightSunMul[1], gSkyLightSunMul[2],
 		gSkyLightAmbMul[0], gSkyLightAmbMul[1], gSkyLightAmbMul[2],
-		gCustomSunDirSet ? " | sunDir=custom" : (*gPlanetShadows ? " | sunDir=map" : (gSkyLightActive ? " | sunDir=sky" : " | sunDir=default")),
+		gCustomSunDirSet ? " | sunDir=custom" : (mapSun ? " | sunDir=map" : (gSkySunValid ? " | sunDir=sky" : " | sunDir=default")),
 		gHillShadow, gHillShadowEpoch ? "512x512" : "pending", gHillShadowBuildMs);
 	print("%s", line);
 	snprintf(line, sizeof(line), "  Shape light: %s | fill=%.2f spec=%.2f rim=%.2f | per-pixel batches=%u | softFx=%.2fm (%u batches)",
@@ -10024,6 +10412,8 @@ static void __stdcall onFrame() {
 	tickDumpTextures();
 	tickBuildings();
 	gBackdrop = BackdropPending;
+	resetSoftFxView();
+	discardPostView(); // some frames never render a HUD
 }
 
 __declspec(naked) static void frameHook() {

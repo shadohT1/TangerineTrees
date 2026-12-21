@@ -16,8 +16,8 @@
 $TerrainPicker::KeyMod = "alt";
 $TerrainPicker::Key = "t";
 
-$TerrainPicker::W = 392; // the plain list
-$TerrainPicker::H = 590;
+$TerrainPicker::W = 608; // plain list: room for effect names and the Defaults description at 640 wide
+$TerrainPicker::H = 380;
 $TerrainPicker::WinW = 784; // the window: seven tabs
 $TerrainPicker::WinH = 532; // up to 13 lines on a tab, the hint and a margin
 // the flat style's colours (the sky menu uses the same)
@@ -107,11 +107,12 @@ TerrainPicker::Row(5, "Sun shadows", "sunshadow", 0.1, 0, 1, "SetSunShadow", "sl
 TerrainPicker::Row(5, "AO debug", "aodebug", 1, 0, 2, "SetAoDebug", "slider");
 TerrainPicker::Row(5, "Sun shafts", "sunshafts", 0.05, 0, 1, "SetSunShafts", "slider");
 TerrainPicker::Row(5, "Soft particles", "softparticles", 0.05, 0, 3, "SetSoftParticles", "slider");
+TerrainPicker::Row(5, "Bloom debug", "bloomdebug", 1, 0, 2, "SetBloomDebug", "slider");
+TerrainPicker::Row(5, "Building debug", "buildingdebug", 1, 0, 3, "SetBuildingDebug", "slider");
+// a tab's lines stay together: up and down walk them in this order, opening the next tab past the last
 TerrainPicker::Row(6, "Tone curve", "tonecurve", 0.05, 0, 1, "SetToneCurve", "slider");
 TerrainPicker::Row(6, "Colour grade", "grade", 1, 0, 0, "", "cycle");
 TerrainPicker::Row(6, "Grade strength", "gradestrength", 0.05, 0, 1, "SetGradeStrength", "slider");
-TerrainPicker::Row(5, "Bloom debug", "bloomdebug", 1, 0, 2, "SetBloomDebug", "slider");
-TerrainPicker::Row(5, "Building debug", "buildingdebug", 1, 0, 3, "SetBuildingDebug", "slider");
 
 // The effect bloom screen, opened from the Screen tab (it has no tab of its own): one section of the plugin's list
 // (TangerineTrees::BloomSection, BloomEntry) at a time, eight sliders a page. The plugin saves each change to the
@@ -148,7 +149,7 @@ function TerrainPicker::About(%key, %unit, %help) {
 		}
 }
 TerrainPicker::About("enabled", 1, "Switches the terrain remaster on or off; off is the stock game.");
-TerrainPicker::About("preset", 1, "Loads one of seven looks; it sets most of the lines in every tab.");
+TerrainPicker::About("preset", 1, "Choose a look. Quality adds 16x filtering, ambient occlusion and sun shadows.");
 TerrainPicker::About("picmip", 1, "Blurs the ground textures like Quake's picmip, for a flatter, cleaner view.");
 TerrainPicker::About("saturation", 100, "Colour strength of the ground: 0 is grey, 100 normal, 200 double.");
 TerrainPicker::About("shadowlift", 100, "Brightens shadows and fades the ground so players stand out.");
@@ -247,11 +248,9 @@ function TerrainPicker::Item(%i) {
 
 // ---- lines ----
 
-// Whether line %i is on the screen open now. The plain list has no effect screen.
+// Whether line %i can be chosen now: the effect screen's lines only while it is open, the rest only while it is not.
 function TerrainPicker::Shown(%i) {
 	%fx = $TerrainPicker::RowTab[%i] == $TerrainPicker::FxTab;
-	if (!$TerrainPicker::Window)
-		return !%fx && $TerrainPicker::Kind[%i] != "open";
 	if (%fx != ($TerrainPicker::CurTab == $TerrainPicker::FxTab))
 		return false;
 	if ($TerrainPicker::Get[%i] == "fxpage")
@@ -354,7 +353,7 @@ function TerrainPicker::Text(%i) {
 
 // ---- changing things ----
 
-// To the next line shown, wrapping round. In the window, a line on another tab opens that tab.
+// To the next line shown, wrapping round. A line on another tab opens that tab.
 function TerrainPicker::Move(%by) {
 	if (!$TerrainPicker::KeysPushed)
 		return;
@@ -366,7 +365,7 @@ function TerrainPicker::Move(%by) {
 	}
 	$TerrainPicker::Line = %i;
 	$TerrainPicker::Fresh = false;
-	if ($TerrainPicker::Window && $TerrainPicker::RowTab[%i] != $TerrainPicker::CurTab)
+	if ($TerrainPicker::RowTab[%i] != $TerrainPicker::CurTab)
 		TerrainPicker::ShowTab($TerrainPicker::RowTab[%i]);
 	else
 		TerrainPicker::Draw();
@@ -537,18 +536,24 @@ function TerrainPicker::Enter() {
 function TerrainPicker::Draw() {
 	if ($TerrainPicker::Window)
 		return TerrainPicker::DrawWindow();
-	%labels = "";
-	%values = "";
+	// the plain list: the open tab's lines under its name, like a tab of the window
+	%t = $TerrainPicker::CurTab;
+	%title = $TerrainPicker::TabLabel[%t] @ "  (" @ (%t + 1) @ " of " @ $TerrainPicker::Tabs @ ")";
+	if (%t == $TerrainPicker::FxTab)
+		%title = "Bloom per effect";
+	%labels = "<f2>" @ %title @ "\n";
+	%values = "<f2> \n"; // the same font as the title, so both columns' lines stay level
 	for (%i = 0; %i < $TerrainPicker::Rows; %i++)
-		if (TerrainPicker::Shown(%i)) {
+		if ($TerrainPicker::RowTab[%i] == %t && TerrainPicker::Shown(%i)) {
 			%font = "<f1>";
 			if (%i == $TerrainPicker::Line)
 				%font = "<f2>";
-			%labels = %labels @ %font @ $TerrainPicker::Label[%i] @ "\n";
+			%labels = %labels @ %font @ TerrainPicker::LabelOf(%i) @ "\n";
 			%values = %values @ %font @ TerrainPicker::Text(%i) @ "\n";
 		}
 	Control::setValue("TerrainPicker::Labels", %labels);
 	Control::setValue("TerrainPicker::Values", %values);
+	TerrainPicker::DrawHint();
 }
 
 function TerrainPicker::DrawWindow() {
@@ -604,16 +609,20 @@ function TerrainPicker::DrawRow(%i) {
 // The bottom line: the keys when the window opens or a tab is clicked, then what the selected line does,
 // and a number while one is typed.
 function TerrainPicker::DrawHint() {
-	if (!$TerrainPicker::Window)
-		return;
 	%text = "<f1>" @ $TerrainPicker::Help[$TerrainPicker::Line];
 	if ($TerrainPicker::Slot[$TerrainPicker::Line])
 		%text = "<f1>" @ $TerrainPicker::FxHelp[$TerrainPicker::FxSection];
+	%how = "arrows or the mouse";
+	if (!$TerrainPicker::Window)
+		%how = "arrows";
 	if ($TerrainPicker::Fresh)
-		%text = "<f0>arrows or the mouse     type a number and Enter     " @ TerrainPicker::CloseKey() @ " closes and saves";
+		%text = "<f0>" @ %how @ "     type a number and Enter     " @ TerrainPicker::CloseKey() @ " closes and saves";
 	if (String::len($TerrainPicker::Entry) > 0)
 		%text = "<f2>" @ $TerrainPicker::Entry @ "_     <f0>Enter sets it";
-	Control::setValue("TerrainPickerHint", %text);
+	if ($TerrainPicker::Window)
+		Control::setValue("TerrainPickerHint", %text);
+	else
+		Control::setValue("TerrainPicker::Hint", %text);
 }
 
 // ---- the window (t1-script-libs) ----
@@ -668,7 +677,12 @@ function TerrainPicker::MakeWindow() {
 	TerrainPicker::Fill("TerrainPickerBarEdge", 12, 71, 3, 26, $TerrainPicker::Accent);
 	for (%i = 0; %i < $TerrainPicker::Rows; %i++) {
 		%y = 76 + TerrainPicker::RowInTab(%i) * 32;
-		Obj::named("TerrainPickerL" @ %i, "HudLabel", %p, 24, %y, 180, 18);
+		// Effect names such as "Moving lights on the ground" need a wider label.
+		// Keep the slider's right edge and the value column aligned with the other tabs.
+		%trackX = 210;
+		if ($TerrainPicker::Slot[%i])
+			%trackX = 258;
+		Obj::named("TerrainPickerL" @ %i, "HudLabel", %p, 24, %y, %trackX - 30, 18);
 		%kind = $TerrainPicker::Kind[%i];
 		if (%kind == "cycle") {
 			// flat squares under the < and > buttons
@@ -697,7 +711,7 @@ function TerrainPicker::MakeWindow() {
 			// t1-script-libs' HudSlider draws its own track, bar and knob and never takes the keyboard (the game's
 			// FGSlider took every key once an arrow moved the focus to it). Its number is hidden: the label after it
 			// shows the value in the line's units. The steps are the line's (Slide), not whole numbers.
-			%s = Obj::named("TerrainPickerS" @ %i, "HudSlider", %p, 210, %y, 300, $TerrainPicker::Min[%i] @ " " @ $TerrainPicker::Max[%i]);
+			%s = Obj::named("TerrainPickerS" @ %i, "HudSlider", %p, %trackX, %y, 510 - %trackX, $TerrainPicker::Min[%i] @ " " @ $TerrainPicker::Max[%i]);
 			$TerrainPicker::Slider[%i] = %s;
 			Obj::set(%s, "whole", 0);
 			HudSlider::onChange(%s, "TerrainPicker::Slide", %i);
@@ -779,6 +793,13 @@ function TerrainPicker::ShowTab(%t) {
 	if (%t == $TerrainPicker::FxTab) {
 		TerrainPicker::CountItems();
 		%title = "TangerineTrees: bloom per effect";
+	}
+	if (!$TerrainPicker::Window) { // the plain list: Draw lists the tab's lines
+		if ($TerrainPicker::RowTab[$TerrainPicker::Line] != %t || !TerrainPicker::Shown($TerrainPicker::Line))
+			for (%i = $TerrainPicker::Rows - 1; %i >= 0; %i--)
+				if ($TerrainPicker::RowTab[%i] == %t && TerrainPicker::Shown(%i))
+					$TerrainPicker::Line = %i; // the tab's first line
+		return TerrainPicker::Draw();
 	}
 	HudPanel::setTitle($TerrainPicker::Panel, %title);
 	%first = -1;
@@ -961,7 +982,8 @@ function TerrainPicker::Open() {
 	}
 	else {
 		Control::setVisible("TerrainPicker::Hud", true);
-		TerrainPicker::Draw();
+		$TerrainPicker::Fresh = true;
+		TerrainPicker::ShowTab($TerrainPicker::RowTab[$TerrainPicker::Line]);
 	}
 	TerrainPicker::PushKeys(); // last, after everything the window made
 }
@@ -1032,10 +1054,13 @@ function TerrainPicker::Init() {
 	if (!$TerrainPicker::Window) {
 		Hud::New::Shaded("TerrainPicker::Hud", 0, 0, $TerrainPicker::W, $TerrainPicker::H, TerrainPicker::Wake, TerrainPicker::Close);
 		Control::setVisible("TerrainPicker::Hud", false);
-		newObject("TerrainPicker::Labels", FearGuiFormattedText, 8, 6, 140, $TerrainPicker::H - 6);
-		newObject("TerrainPicker::Values", FearGuiFormattedText, 152, 6, $TerrainPicker::W - 156, $TerrainPicker::H - 6);
+		%listH = $TerrainPicker::H - 52; // the hint's two lines below
+		newObject("TerrainPicker::Labels", FearGuiFormattedText, 8, 6, 264, %listH);
+		newObject("TerrainPicker::Values", FearGuiFormattedText, 280, 6, $TerrainPicker::W - 288, %listH);
+		newObject("TerrainPicker::Hint", FearGuiFormattedText, 8, %listH + 8, $TerrainPicker::W - 16, 40);
 		Hud::Add("TerrainPicker::Hud", "TerrainPicker::Labels");
 		Hud::Add("TerrainPicker::Hud", "TerrainPicker::Values");
+		Hud::Add("TerrainPicker::Hud", "TerrainPicker::Hint");
 	}
 	Event::Attach(eventConnected, TerrainPicker::onConnected);
 	Event::Attach(eventLeaveServer, TerrainPicker::onLeaveServer);

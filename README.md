@@ -1,14 +1,18 @@
 # TangerineTrees
 
-OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterHope 1.41 `Tribes.exe`, OpenGL only). Companion project to [MarmaladeSkies](https://github.com/shadoh420/MarmaladeSkies).
+OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterHope 1.41 `Tribes.exe`, OpenGL only). Companion project to [MarmaladeSkies](https://github.com/shadohT1/MarmaladeSkies).
 
 ## Install
 
-1. Download `TangerineTrees-v0.6.5.zip` from [Releases](https://github.com/shadoh420/TangerineTrees/releases) (or download `TangerineTrees.dll` alone to upgrade an existing install).
-2. Extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\`, `detail\` and `luts\`) into your Tribes `plugins\` folder.
+1. Download `TangerineTrees-v0.7.0.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases). Use the full ZIP when upgrading from v0.6.5 to get the new building textures, colour grades and menu.
+2. With Tribes closed, extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\`, `detail\`, `buildings\` and `luts\`) into your Tribes `plugins\` folder. For the optional menu, copy the ZIP's `config\` contents into the game's `config\` folder.
 3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
 
 ### In-game menu
+
+For the highest visual quality, choose **Terrain → Preset → quality (8 of 8)** or run `TangerineTrees::Preset("quality");`. Close the menu or run `TangerineTrees::Save();` to keep it. The startup default remains `balanced`.
+
+Quality uses full-resolution textures, up to 16× anisotropic filtering, building and shape lighting, FXAA, 60% ambient occlusion, 40% sun and hill shadows, and a 20% tone curve. These effects can cost frame time. Your colour grade, soft particles and per-effect bloom settings stay intact. Cycling out of Quality restores the shared lighting and post-processing settings from before you selected it in that session.
 
 Copy `config\Modules\TerrainPicker.acs.cs` into your Tribes `config\Modules\` folder, and the `config\libs\` folder into `config\libs\`. It needs a config with LastHope's `Core\Hud.cs`.
 
@@ -21,11 +25,11 @@ With the zip's `config\libs\` folder copied to your Tribes `config\libs\`, the m
 | Tab | Settings |
 |---|---|
 | Terrain | remaster on/off, preset, picmip, saturation, shadow lift, anisotropy |
-| Ground | ground detail, normal maps, lighting, valley shading, sky fill, ground drop |
+| Ground | ground detail, normal maps, lighting, valley shading, sky fill, hill shadows, ground drop |
 | Lines | slope facets, fold lines, square grid |
 | Fog | sky colour fog, near mist, haze bank, fog follows sky, old horizon clamp |
-| Buildings | building remaster, relief, shine, lamp highlights, sunlit relief, anti-tiling, detail range |
-| Screen | bloom, bloom per effect, building glow, smoothing (FXAA), sharpen, ambient occlusion and its radius, sun shadows, AO, bloom and building debug views |
+| Buildings | building remaster, relief, shine, lamp highlights, sunlit relief, anti-tiling, detail range, shape lighting, shape sky fill, shape sheen, shape rim light |
+| Screen | bloom, bloom per effect, building glow, smoothing (FXAA), sharpen, ambient occlusion and its radius, sun shadows, sun shafts, soft particles, AO, bloom and building debug views |
 | Colour | tone curve, colour grade (a look from `plugins\TangerineTrees\luts`), grade strength |
 
 **Bloom per effect** on the Screen tab opens a screen of sliders, one section at a time (the **Show** line steps through them):
@@ -39,7 +43,9 @@ With the zip's `config\libs\` folder copied to your Tribes `config\libs\`, the m
 | Building lights | the blinking lights on bases and vehicles |
 | Screens and textures | glowing building textures: screens, panels, painted lights |
 
-Each line shows its value and, when you changed it, the default beside it, such as `60 percent  (default 100)`; "parts differ" means a weapon's parts were set one by one. **Defaults** puts the whole section back. Every change takes effect and is saved at once to `plugins\TangerineTrees_bloom.csv`, your own file, laid over the defaults in `TangerineTrees\buildings\bloom.csv`. No release contains your file, so updating the plugin or copying the buildings folder keeps your values; delete it to go back to the defaults. This screen needs the window (t1-script-libs); without it, use `SetBloomItem` below. Only one of this menu and the MarmaladeSkies sky menu is open at a time, since both use the arrow keys.
+Each line shows its value and any differing default, such as `60 percent  (default 100)`. "Parts differ" means a weapon's parts were set individually. **Defaults** resets the current section. Changes take effect immediately and are saved to your own `plugins\TangerineTrees_bloom.csv`. This file overrides `TangerineTrees\buildings\bloom.csv` and survives upgrades.
+
+The keyboard-only menu also supports **Bloom per effect**. Select it on the Screen tab and press Right. Use **Show** to switch sections, **Page** for longer lists and **Back** to return to Screen. Only one of the terrain and sky menus opens at a time because both use the arrow keys.
 
 ### Recommended: xLoader
 
@@ -51,7 +57,9 @@ Tribes 1.40 can sometimes crash while starting, most likely because the stock pl
 2. **Keep classic-map geometry unchanged.** Reuses 100% of Tribes 1.40's live `TerrainRenderState` (`*0x00753d1c`) geomorphed vertices, edge subdivision tree, haze values, and terrain transform (`SimTerrain::RenderImage + 0xc4`).
 3. **Instant return to stock.** Starts enabled in `Mode 5` (`balanced` preset) automatically, and returns immediately to untouched stock rendering whenever disabled (`Mode 0` / `TangerineTrees::Disable()`).
 
-## Current status (`v0.6.5`)
+## Current status (`v0.7.0`)
+
+This release adds remastered buildings, hill shadows, lighting for players and vehicles, soft particles, sun shafts and colour grading. The seven-tab menu includes individual bloom controls. MarmaladeSkies can supply live sky lighting when available.
 
 All core terrain remaster stages (Steps 1–5) are implemented and live-verified on **DangerousCrossing** (`lush.dml`, `1280×720`, `AMD Radeon RX 7800 XT`):
 
@@ -113,6 +121,8 @@ build.cmd         :: builds TangerineTrees.dll
       detail_concrete.png
       detail_snow.png
       detail_ice.png
+    buildings\         :: building textures, recognition references and material settings
+    luts\              :: colour grades
 <Tribes>\config\Modules\
   TerrainPicker.acs.cs  :: optional in-game menu (Alt+T)
 <Tribes>\config\libs\  :: optional: makes the menu a window with tabs (t1-script-libs parts, MIT)
@@ -124,15 +134,22 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 
 | Command | Effect |
 |---|---|
+| `TangerineTrees::SetHillShadow(0..1);` | Hill shadow strength (default 0.3) |
+| `TangerineTrees::SetShapeLight(0\|1);` | Per-pixel lighting on players, turrets and vehicles (default on) |
+| `TangerineTrees::SetShapeSkyFill(0..3);` | Sky and ground fill on shapes (default 1) |
+| `TangerineTrees::SetShapeSpec(0..3);` | Metal and painted armour sheen (default 1) |
+| `TangerineTrees::SetShapeRim(0..1);` | Rim light on shapes (default off) |
+| `TangerineTrees::SetSunShafts(0..1);` | Sun shaft strength (default 0.25) |
+| `TangerineTrees::SetSoftParticles(0..3);` | Fade distance in metres at particle intersections (default 0.75, zero disables it) |
 | `TangerineTrees::Mode(0..5);` | `0` = Stock, `1` = Physical Material, `2` = Grenade Elasticity, `3` = LOD Tier, `4` = Orientation & Transitions, `5` = Remaster |
 | `TangerineTrees::Enable();` / `Disable();` / `Toggle();` | Toggle active mode vs. untouched Stock (`0`) |
 | `TangerineTrees::NextMode();` | Cycle through modes `0..5` |
 | `TangerineTrees::SetAlpha(0..1);` | Diagnostic overlay opacity (default `0.55`; Mode 5 is always opaque) |
 | `TangerineTrees::SetGrid(0\|1);` | Toggle anti-aliased 8 m physical square grid in diagnostic modes (default `1`) |
 | `TangerineTrees::SetAniso(1..16);` | Set anisotropic filtering level for Mode 5 albedo array (default `8x`; normals/detail capped at `4x`) |
-| `TangerineTrees::Preset(nameOrIndex);` | Apply a visual preset (`1`/`balanced`, `2`/`punchy`, `3`/`competitive`, `4`/`classic`, `5`/`atmospheric`, `6`/`hyper`, `7`/`picmip`) and enable Mode 5 |
-| `TangerineTrees::NextPreset();` | Cycle through the 7 visual presets (ideal for a keybind) |
-| `TangerineTrees::ListPresets();` | Print all 7 built-in presets and mark the active one |
+| `TangerineTrees::Preset(nameOrIndex);` | Apply a visual preset (`1`/`balanced`, `2`/`punchy`, `3`/`competitive`, `4`/`classic`, `5`/`atmospheric`, `6`/`hyper`, `7`/`picmip`, `8`/`quality`) and enable Mode 5 |
+| `TangerineTrees::NextPreset();` | Cycle through the eight visual presets (ideal for a keybind) |
+| `TangerineTrees::ListPresets();` | Print all eight built-in presets and mark the active one |
 | `TangerineTrees::Save();` / `SavePrefs();` | Save active mode, preset, and custom tweaks to `plugins\TangerineTrees.ini` |
 | `TangerineTrees::Load();` / `LoadPrefs();` | Reload `plugins\TangerineTrees.ini` live |
 | `TangerineTrees::ResetPrefs();` | Reset runtime settings to built-in defaults (`Mode 5`, `balanced`) |
@@ -180,7 +197,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::Bench([frames], [label]);` | Profile wall-clock FPS, P50/P95/P99/max frame time, and terrain pass time over `N` frames (default `240`) |
 | `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |
-| `TangerineTrees::Get(name);` | Return one setting for scripts such as the menu: `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `fxaa`, `sharpen`, `bloom`, `bloomdebug`, `ao`, `aoradius`, `sunshadow`, `aodebug`, `tonecurve`, `grade`, `gradename`, `gradecount`, `gradestrength`, `antitile`, `terraindrop`, `facets`, `edges`, `polygrid`, `picmip`, `saturation`, `shadowlift`, `skyambient`, `worldhaze`, `skyclamp`, `buildings`, `buildingrelief`, `buildingglow`, `buildingshine`, `buildinglamps`, `buildingnormals`, `buildingdetail` or `buildingdebug` |
+| `TangerineTrees::Get(name);` | Return a setting for scripts. Use the setting name in lowercase, such as `hillshadow`, `shapelight`, `shapeskyfill`, `shapespec`, `shaperim`, `sunshafts` or `softparticles`. The menu also uses `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `fxaa`, `sharpen`, `bloom`, `bloomdebug`, `ao`, `aoradius`, `sunshadow`, `aodebug`, `tonecurve`, `grade`, `gradename`, `gradecount`, `gradestrength`, `antitile`, `terraindrop`, `facets`, `edges`, `polygrid`, `picmip`, `saturation`, `shadowlift`, `skyambient`, `worldhaze`, `skyclamp`, `buildings`, `buildingrelief`, `buildingglow`, `buildingshine`, `buildinglamps`, `buildingnormals`, `buildingdetail` and `buildingdebug` |
 | `TangerineTrees::Info();` | Show GL version, active mode/tunables, array status, triangle/LOD counts, and pass timing |
 
 ## Saving settings (`plugins\TangerineTrees.ini`)
