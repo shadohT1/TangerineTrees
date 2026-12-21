@@ -29,7 +29,8 @@
 //  TangerineTrees::SetDetail(0..2)
 //  TangerineTrees::SetNormals(0..2)
 //  TangerineTrees::SetLighting(0..2)
-//  TangerineTrees::SetSunDir(x, y, z)
+//  TangerineTrees::SetSunDir(x, y, z | map)
+//  TangerineTrees::SetSkyLight(0|1 | map|sky)
 //  TangerineTrees::SetSkyBlend(0..1)
 //  TangerineTrees::SetSkyClamp(0|1)
 //  TangerineTrees::SetAtmoFog(0..2)
@@ -1468,6 +1469,8 @@ static const char* TERRAIN_FRAG_SRC =
 "uniform vec4 uDynPos[31];\n"          // terrain-local position, radius squared
 "uniform vec4 uDynCol[31];\n"
 "uniform float uDynBloom;\n"           // bloom strength of what those lights add (bloom.csv row \"lights\"), 0 = no mark
+"uniform vec3 uSkySunMul;\n"           // sky sun colour multiplier (1,1,1 = map's own)
+"uniform vec3 uSkyAmbMul;\n"           // sky ambient colour multiplier (1,1,1 = map's own)
 
 "in vec3 vLocalPos;\n"
 "in float vHaze;\n"
@@ -1720,6 +1723,13 @@ static const char* TERRAIN_FRAG_SRC =
 "        }\n"
 "        // Exact Tribes 1.40 lightmap UV (0x005755b0: (grid + 0.5) / 256.0) + display-space base.\n"
 "        vec3 light = texture(uLightMap, (grid + 0.5) / 256.0).rgb;\n"
+"        // Sky-driven sun/ambient colour (capped <= map brightness on CPU; 1,1,1 when map's own).\n"
+"        // Applied before dynAdd so moving flag/disc lights still stand out in dusk and night skies.\n"
+"        {\n"
+"            float lmBaseLum = dot(light, vec3(0.299, 0.587, 0.114));\n"
+"            float lmSunF = smoothstep(0.18, 0.62, lmBaseLum);\n"
+"            light *= mix(uSkyAmbMul, uSkySunMul, lmSunF);\n"
+"        }\n"
 "        // Dynamic lights as the engine adds them to its lightmap copy (0x005742c0): colour * (1 - d^2/r^2), clamped.\n"
 "        for (int i = 0; i < uDynCount; ++i) {\n"
 "            vec3 d = vLocalPos - uDynPos[i].xyz;\n"
@@ -1820,7 +1830,10 @@ static const char* TERRAIN_FRAG_SRC =
 "\n"
 "            vec3 baseLin = pow(max(albedo * light * aoFactor, vec3(1e-6)), vec3(2.2));\n"
 "            vec3 litCol = pow(max(baseLin * bumpLin, vec3(1e-6)), vec3(1.0 / 2.2));\n"
-"            vec3 specBase = (fType == 8 || fType == 9) ? vec3(0.92, 0.98, 1.05) : vec3(1.04, 0.97, 0.84);\n"
+"            float sunMax = max(uSkySunMul.r, max(uSkySunMul.g, uSkySunMul.b));\n"
+"            vec3 sunSpecTint = (sunMax > 0.05) ? (uSkySunMul / sunMax) : vec3(1.0);\n"
+"            vec3 specBase = ((fType == 8 || fType == 9) ? vec3(0.92, 0.98, 1.05) : vec3(1.04, 0.97, 0.84))\n"
+"                * mix(vec3(1.0), sunSpecTint, 0.65);\n"
 "            vec3 specTint = mix(specBase, albedo * 1.35 + vec3(0.15), 0.40);\n"
 "            col = litCol + specTint * specTerm;\n"
 "        }\n"
@@ -2064,6 +2077,28 @@ static float gDetailStrength = 0.85f;
 static float gNormalStrength = 0.95f;
 static float gLightingStrength = 0.85f;
 static float gSunDir[3] = { -0.6124f, 0.3536f, 0.7071f }; // DangerousCrossing baked sun (az=60, inc=45)
+static bool gCustomSunDirSet = false;
+static bool gSkyLightEnabled = true; // TangerineTrees::SetSkyLight(0|1)
+struct SkyLightingInfo {
+	unsigned int size;
+	int active;
+	float sunDir[3];
+	float sunColor[3];
+	float ambientColor[3];
+	float weight;
+	int hasMapLight;
+	float mapSunColor[3];
+	float mapAmbientColor[3];
+};
+typedef int(__cdecl* GetMsLightingFn)(SkyLightingInfo* out);
+static GetMsLightingFn gGetMsLighting = NULL;
+static ULONGLONG gNextMsProbeMs = 0;
+static bool gSkyLightActive = false;
+static float gSkyLightSunDir[3] = { -0.6124f, 0.3536f, 0.7071f };
+static float gSkyLightSunMul[3] = { 1.0f, 1.0f, 1.0f };
+static float gSkyLightAmbMul[3] = { 1.0f, 1.0f, 1.0f };
+static float gSkyLightWeight = 0.0f;
+static LARGE_INTEGER gSkyLightTick = {};
 static float gSkyBlend = 0.85f;
 static bool gSkyClamp = false;
 static float gAtmoFog = 1.00f;
@@ -2165,6 +2200,8 @@ static const char* STRUCT_FRAG_SRC =
 "uniform vec4 uMat[64];\n"         // per relief layer (4 a vec4): metal * 16 + roughness, 0..15 each; 0 = none
 "uniform vec3 uHazeColor;\n"
 "uniform float uSkyWeight;\n"
+"uniform vec3 uSkySunMul;\n"
+"uniform vec3 uSkyAmbMul;\n"
 "uniform vec2 uViewportOrigin;\n"
 "uniform vec2 uViewportSize;\n"
 // Anti-tiling, ported from the DTS Skinner's T1 Maps preview (viewer.js ANTI_TILE_MAP) for the masters in
@@ -2342,6 +2379,12 @@ static const char* STRUCT_MAIN_SRC =
 "    float shade = 1.0;\n"
 "    vec3 glint = vec3(0.0);\n"
 "    vec4 light = texture(uLight, vLightUv);\n"
+"    float lMax0 = max(light.r, max(light.g, light.b));\n"
+"    float lMin0 = min(light.r, min(light.g, light.b));\n"
+"    float lampKeep = smoothstep(0.18, 0.50, lMax0 - lMin0);\n" // keep strongly coloured indoor base lamps
+"    float lSunF = smoothstep(0.20, 0.65, lMax0);\n"
+"    vec3 bSkyMul = mix(uSkyAmbMul, uSkySunMul, lSunF);\n"
+"    vec3 litDiff = light.rgb * mix(bSkyMul, vec3(1.0), lampKeep * 0.75);\n"
 "    float vis = clamp(vVis, 0.0, 1.0);\n"
 "    // A swapped building texture carries alpha 254 - layer; the engine's own textures are opaque (255).\n"
 "    float layer = floor(254.5 - base.a * 255.0);\n"
@@ -2350,14 +2393,14 @@ static const char* STRUCT_MAIN_SRC =
 "    if (swapped && uReliefStrength + uGlowStrength > 0.0) r = texture(uRelief, vec3(vBaseUv, layer));\n"
 "    for (int i = 0; i < uAtCount && swapped; i++)\n"
 "        if (uAtKey[i].x == layer) { antiTile(i, layer, base, r, dx, dy, wx, wy); break; }\n"
-"    vec4 col = base * light;\n"
+"    vec4 col = vec4(base.rgb * litDiff, base.a * light.a);\n"
 "    if (uReliefStrength + uGlowStrength > 0.0 && swapped) {\n"
 "        vec2 g = r.rg * 2.0 - 1.0;\n"
 "        // Glow core: the painted light at full brightness, keeping the lightmap's colour (white diffusers are\n"
 "        // tinted red or cyan by it); where the lightmap is nearly black, the light's own colour.\n"
-"        float lmax = max(light.r, max(light.g, light.b));\n"
+"        float lmax = lMax0;\n"
 "        vec3 tint = mix(vec3(1.0), light.rgb / max(lmax, 0.02), smoothstep(0.02, 0.1, lmax));\n"
-"        vec3 lit = base.rgb * mix(light.rgb, tint, r.a * min(uGlowStrength, 1.0) * vis);\n"
+"        vec3 lit = base.rgb * mix(litDiff, tint, r.a * min(uGlowStrength, 1.0) * vis);\n"
 "        // Zero-mean relief, lit by the map's sun and sky, or else from the texture's top left like its painted bevels.\n"
 "        vec3 N, nb;\n"
 "        bool geo = reliefNormal(g, wx, wy, dx, dy, N, nb);\n"
@@ -2367,7 +2410,7 @@ static const char* STRUCT_MAIN_SRC =
 "        lit *= shade;\n"
 "        int li = int(layer);\n"
 "        float code = li < 254 ? mod(uMat[li >> 2][li & 3], 256.0) : 0.0;\n"
-"        if (faced && code > 0.5 && uShine > 0.0) glint = shine(code, base.rgb, light.rgb, lmax, N, nb);\n"
+"        if (faced && code > 0.5 && uShine > 0.0) glint = shine(code, base.rgb, litDiff, lmax, N, nb);\n"
 // Lamps: the lightmap holds no light direction, but it brightens towards its lamp. Its brightness one texel either
 // side, along the lightmap's u and v, gives the relative change per texel, turned into a direction along the wall;
 // the lamp's light leans from the wall's normal that way. Where the lightmap is even there is no direction (no
@@ -2390,7 +2433,7 @@ static const char* STRUCT_MAIN_SRC =
 "            vec3 along = s.x * au * inversesqrt(max(dot(au, au), 1e-24)) + s.y * av * inversesqrt(max(dot(av, av), 1e-24));\n"
 "            float sure = smoothstep(0.02, 0.1, length(s) + peak) * (1.0 - uSunReal * sunReach(N, lmax));\n"
 "            vec3 Ld = normalize(N + 6.0 * along);\n"
-"            glint += sure * highlight(code, base.rgb, nb, Ld) * light.rgb * uShine;\n"
+"            glint += sure * highlight(code, base.rgb, nb, Ld) * litDiff * uShine;\n"
 "            glint = min(glint, vec3(1.0));\n"
 "        }\n"
 "        lit += glint;\n"
@@ -2506,6 +2549,7 @@ static float gAtKey[16 * 4], gAtInfo[16 * 4];
 static int gBldDebug = 0;          // TangerineTrees::SetBuildingDebug: 1 swaps tinted, 2 the relief's light factor alone
 static bool gBldNormals = true;    // TangerineTrees::SetBuildingNormals: relief lit by the map's sun, 0 from the top left
 static GLint gLocStructSunEye = -1, gLocStructUpEye = -1, gLocStructSunOn = -1;
+static GLint gLocStructSkySunMul = -1, gLocStructSkyAmbMul = -1;
 static float gBldShine = 0.2f;     // TangerineTrees::SetBuildingShine: highlights and sky reflection from materials.csv
                                    // (0.2: the user's choice in game; 1 was a bit too strong)
 static bool gBldLamps = true;      // TangerineTrees::SetBuildingLamps: indoor highlights from the lightmap's slope
@@ -2585,6 +2629,7 @@ static GLint gLocPolyGridStrength = -1;
 static GLint gLocPicmip = -1;
 static GLint gLocSaturation = -1;
 static GLint gLocDynCount = -1, gLocDynPos = -1, gLocDynCol = -1, gLocDynBloom = -1;
+static GLint gLocSkySunMul = -1, gLocSkyAmbMul = -1;
 static GLint gLocShadowLift = -1;
 static GLint gLocMist = -1;
 static GLint gLocMapNormals = -1;
@@ -3001,6 +3046,16 @@ static bool ensureGLReady() {
 	gLocDynPos = glfn.glGetUniformLocation(gTerrainProg, "uDynPos");
 	gLocDynCol = glfn.glGetUniformLocation(gTerrainProg, "uDynCol");
 	gLocDynBloom = glfn.glGetUniformLocation(gTerrainProg, "uDynBloom");
+	gLocSkySunMul = glfn.glGetUniformLocation(gTerrainProg, "uSkySunMul");
+	gLocSkyAmbMul = glfn.glGetUniformLocation(gTerrainProg, "uSkyAmbMul");
+	{
+		GLint prevProg = 0;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+		glfn.glUseProgram(gTerrainProg);
+		if (gLocSkySunMul >= 0) glfn.glUniform3f(gLocSkySunMul, 1.0f, 1.0f, 1.0f);
+		if (gLocSkyAmbMul >= 0) glfn.glUniform3f(gLocSkyAmbMul, 1.0f, 1.0f, 1.0f);
+		glfn.glUseProgram((GLuint)prevProg);
+	}
 	gLocShadowLift = glfn.glGetUniformLocation(gTerrainProg, "uShadowLift");
 	gLocMist = glfn.glGetUniformLocation(gTerrainProg, "uMist");
 	gLocMapNormals = glfn.glGetUniformLocation(gTerrainProg, "uMapNormals");
@@ -3028,6 +3083,8 @@ static bool ensureGLReady() {
 		gLocStructShine = glfn.glGetUniformLocation(gStructProg, "uShine");
 		gLocStructBloomOut = glfn.glGetUniformLocation(gStructProg, "uBloomOut");
 		gLocStructLamps = glfn.glGetUniformLocation(gStructProg, "uLamps");
+		gLocStructSkySunMul = glfn.glGetUniformLocation(gStructProg, "uSkySunMul");
+		gLocStructSkyAmbMul = glfn.glGetUniformLocation(gStructProg, "uSkyAmbMul");
 		gMatUploaded = 0; // a new program holds no materials yet
 		gLocStructAtSeed = glfn.glGetUniformLocation(gStructProg, "uAtSeed");
 		gLocStructAtCount = glfn.glGetUniformLocation(gStructProg, "uAtCount");
@@ -3040,6 +3097,8 @@ static bool ensureGLReady() {
 		glfn.glUniform1i(glfn.glGetUniformLocation(gStructProg, "uLight"), 1);
 		glfn.glUniform1i(glfn.glGetUniformLocation(gStructProg, "uSkyTex"), 6);
 		glfn.glUniform1i(glfn.glGetUniformLocation(gStructProg, "uRelief"), 7);
+		if (gLocStructSkySunMul >= 0) glfn.glUniform3f(gLocStructSkySunMul, 1.0f, 1.0f, 1.0f);
+		if (gLocStructSkyAmbMul >= 0) glfn.glUniform3f(gLocStructSkyAmbMul, 1.0f, 1.0f, 1.0f);
 		glfn.glUseProgram((GLuint)prevProg);
 	}
 	gShapeProg = buildProgram(NULL, SHAPE_FRAG_SRC, BLD_LIGHT_SRC, SHAPE_MAIN_SRC);
@@ -5010,6 +5069,106 @@ struct TerrainDrop {
 
 static float fxBloomStrength(const char* name, size_t n); // bloom per effect, below
 static void noteSeenEffect(const char* name, size_t n);
+static void computeChannelMul(const float sky[3], const float mapRef[3], float weight, float out[3]) {
+	const float mapLum = 0.299f * mapRef[0] + 0.587f * mapRef[1] + 0.114f * mapRef[2];
+	const float skyLum = 0.299f * sky[0] + 0.587f * sky[1] + 0.114f * sky[2];
+	if (mapLum <= 1e-4f || weight <= 1e-4f) {
+		out[0] = out[1] = out[2] = 1.0f;
+		return;
+	}
+	// Never brighten past the map's own luminance (keeps dark maps fair if a player picks a bright sky).
+	const float targetLum = skyLum < mapLum ? skyLum : mapLum;
+	const float scale = (skyLum > 1e-4f) ? (targetLum / skyLum) : 0.0f;
+	float raw[3];
+	for (int i = 0; i < 3; ++i) {
+		// Partially divide out the map's own colour tint (e.g. Temple of Doom red sun) so matching
+		// skies don't double-tint while tiny channels never blow up.
+		const float denom = mapLum * 0.35f + mapRef[i] * 0.65f;
+		raw[i] = denom > 1e-4f ? (sky[i] * scale) / denom : 1.0f;
+		if (raw[i] > 1.25f) raw[i] = 1.25f;
+		if (raw[i] < 0.0f) raw[i] = 0.0f;
+	}
+	const float rawLum = 0.299f * raw[0] + 0.587f * raw[1] + 0.114f * raw[2];
+	if (rawLum > 1.0f) {
+		const float inv = 1.0f / rawLum;
+		for (int i = 0; i < 3; ++i) raw[i] *= inv;
+	}
+	const float w = weight < 0.0f ? 0.0f : (weight > 1.0f ? 1.0f : weight);
+	for (int i = 0; i < 3; ++i) out[i] = 1.0f + (raw[i] - 1.0f) * w;
+}
+
+static void applySkyLightingInfo(const SkyLightingInfo& info, bool present) {
+	if (!gSkyLightEnabled || !present || !info.active || info.weight <= 1e-4f) {
+		gSkyLightActive = false;
+		gSkyLightWeight = 0.0f;
+		gSkyLightSunMul[0] = gSkyLightSunMul[1] = gSkyLightSunMul[2] = 1.0f;
+		gSkyLightAmbMul[0] = gSkyLightAmbMul[1] = gSkyLightAmbMul[2] = 1.0f;
+		return;
+	}
+	const float defSun[3] = { 0.70f, 0.70f, 0.70f };
+	const float defAmb[3] = { 0.25f, 0.25f, 0.25f };
+	const float* mapSun = info.hasMapLight ? info.mapSunColor : defSun;
+	const float* mapAmb = info.hasMapLight ? info.mapAmbientColor : defAmb;
+	computeChannelMul(info.sunColor, mapSun, info.weight, gSkyLightSunMul);
+	computeChannelMul(info.ambientColor, mapAmb, info.weight, gSkyLightAmbMul);
+	const float dLenSq = info.sunDir[0] * info.sunDir[0] + info.sunDir[1] * info.sunDir[1] + info.sunDir[2] * info.sunDir[2];
+	if (isfinite(dLenSq) && dLenSq > 1e-6f) {
+		const float inv = 1.0f / sqrtf(dLenSq);
+		gSkyLightSunDir[0] = info.sunDir[0] * inv;
+		gSkyLightSunDir[1] = info.sunDir[1] * inv;
+		gSkyLightSunDir[2] = info.sunDir[2] * inv;
+	}
+	gSkyLightWeight = info.weight;
+	gSkyLightActive = true;
+}
+
+static void refreshSkyLighting() {
+	if (!gSkyLightEnabled) {
+		applySkyLightingInfo(SkyLightingInfo{}, false);
+		return;
+	}
+	if (!gGetMsLighting) {
+		const ULONGLONG nowMs = GetTickCount64();
+		if (nowMs < gNextMsProbeMs) return;
+		gNextMsProbeMs = nowMs + 2000;
+		HMODULE ms = GetModuleHandleA("MarmaladeSkies.dll");
+		if (ms) gGetMsLighting = (GetMsLightingFn)GetProcAddress(ms, "MarmaladeSkies_GetLighting");
+	}
+	if (!gGetMsLighting) {
+		applySkyLightingInfo(SkyLightingInfo{}, false);
+		return;
+	}
+	SkyLightingInfo info = {};
+	info.size = sizeof(info);
+	const bool ok = gGetMsLighting(&info) != 0;
+	applySkyLightingInfo(info, ok);
+	QueryPerformanceCounter(&gSkyLightTick);
+}
+
+// Sun direction for micro-relief and facets: explicit SetSunDir wins, else the map's Planet sun
+// (matching baked lightmaps and shadows), else the sky's sun direction, else gSunDir.
+static void pickEffectiveSunDir(float out[3], bool& sunReal) {
+	sunReal = false;
+	if (gCustomSunDirSet) {
+		memcpy(out, gSunDir, sizeof(gSunDir));
+		return;
+	}
+	if (*gPlanetShadows) {
+		const float* d = gPlanetShadowDir;
+		const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+		if (isfinite(len) && len > 0.5f && len < 2.0f) {
+			out[0] = -d[0] / len; out[1] = -d[1] / len; out[2] = -d[2] / len;
+			sunReal = true;
+			return;
+		}
+	}
+	if (gSkyLightActive) {
+		memcpy(out, gSkyLightSunDir, sizeof(gSkyLightSunDir));
+		return;
+	}
+	memcpy(out, gSunDir, sizeof(gSunDir));
+}
+
 static void renderTerrainPass(void* renderImage, char* surface) {
 	if (!ensureGLReady()) return;
 
@@ -5315,7 +5474,14 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	if (gLocDetailStrength >= 0) glfn.glUniform1f(gLocDetailStrength, gDetailStrength);
 	if (gLocNormalStrength >= 0) glfn.glUniform1f(gLocNormalStrength, gNormalStrength);
 	if (gLocLightingStrength >= 0) glfn.glUniform1f(gLocLightingStrength, gLightingStrength);
-	if (gLocSunDir >= 0) glfn.glUniform3f(gLocSunDir, gSunDir[0], gSunDir[1], gSunDir[2]);
+	{
+		float effSun[3];
+		bool sunReal = false;
+		pickEffectiveSunDir(effSun, sunReal);
+		if (gLocSunDir >= 0) glfn.glUniform3f(gLocSunDir, effSun[0], effSun[1], effSun[2]);
+	}
+	if (gLocSkySunMul >= 0) glfn.glUniform3f(gLocSkySunMul, gSkyLightSunMul[0], gSkyLightSunMul[1], gSkyLightSunMul[2]);
+	if (gLocSkyAmbMul >= 0) glfn.glUniform3f(gLocSkyAmbMul, gSkyLightAmbMul[0], gSkyLightAmbMul[1], gSkyLightAmbMul[2]);
 	if (gLocViewportOrigin >= 0) glfn.glUniform2f(gLocViewportOrigin, (float)vp[0], (float)vp[1]);
 	if (gLocViewportSize >= 0) glfn.glUniform2f(gLocViewportSize, (float)vp[2], (float)vp[3]);
 	// Read Tribes 1.40 live [hazeDistance, visibleDistance] from TerrainRenderState
@@ -5527,7 +5693,8 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	const bool sky = fogSync && gSkyTex && gSkyBlitValid && gSkySnapFreq.QuadPart > 0 &&
 		(now.QuadPart - gLastSkyBlitTick.QuadPart) * 4 <= gSkySnapFreq.QuadPart &&
 		vp[2] == gLastSkyVp[0] && vp[3] == gLastSkyVp[1];
-	if (!sky && !relief) return false;
+	const bool skyLightOn = !shape && gSkyLightActive;
+	if (!sky && !relief && !skyLightOn) return false;
 
 	GLint active = GL_TEXTURE0;
 	st.program = st.tex6 = st.sampler6 = st.tex7 = st.sampler7 = 0;
@@ -5556,16 +5723,9 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	// Sun-facing relief: the map's sun (else the terrain's fixed one) and world up, turned into the camera's space.
 	const bool sunOn = relief && gBldNormals && gViewTick.QuadPart && gSkySnapFreq.QuadPart > 0 &&
 		(now.QuadPart - gViewTick.QuadPart) * 4 <= gSkySnapFreq.QuadPart;
-	float sun[3] = { gSunDir[0], gSunDir[1], gSunDir[2] };
+	float sun[3];
 	bool sunReal = false; // the map's own sun, not the fallback: only then are there sun highlights
-	if (sunOn && *gPlanetShadows) {
-		const float* d = gPlanetShadowDir;
-		const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-		if (isfinite(len) && len > 0.5f && len < 2.0f) {
-			for (int i = 0; i < 3; ++i) sun[i] = -d[i] / len;
-			sunReal = true;
-		}
-	}
+	pickEffectiveSunDir(sun, sunReal);
 	const float* r = gViewRot;
 	const float sunEye[3] = { r[0] * sun[0] + r[3] * sun[1] + r[6] * sun[2],
 		r[1] * sun[0] + r[4] * sun[1] + r[7] * sun[2], r[2] * sun[0] + r[5] * sun[1] + r[8] * sun[2] };
@@ -5604,6 +5764,8 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	gStructBloomOut = gStructMarkable && bloomMarkAllowed();
 	glfn.glUniform1f(gLocStructBloomOut, gStructBloomOut ? 1.0f : 0.0f);
 	glfn.glUniform1f(gLocStructLamps, gBldLamps ? 1.0f : 0.0f);
+	if (gLocStructSkySunMul >= 0) glfn.glUniform3f(gLocStructSkySunMul, gSkyLightSunMul[0], gSkyLightSunMul[1], gSkyLightSunMul[2]);
+	if (gLocStructSkyAmbMul >= 0) glfn.glUniform3f(gLocStructSkyAmbMul, gSkyLightAmbMul[0], gSkyLightAmbMul[1], gSkyLightAmbMul[2]);
 	if (gMatUploaded != gMatVersion) {
 		glfn.glUniform4fv(gLocStructMat, 64, gMatCode);
 		gMatUploaded = gMatVersion;
@@ -6704,6 +6866,12 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	StructFogState st;
 	bool active = false;
 	if (rc) gBldSurface = *(const char* const*)rc;
+	{
+		LARGE_INTEGER now;
+		QueryPerformanceCounter(&now);
+		if (!gSkyLightTick.QuadPart || (gSkySnapFreq.QuadPart > 0 && (now.QuadPart - gSkyLightTick.QuadPart) * 10 > gSkySnapFreq.QuadPart))
+			refreshSkyLighting();
+	}
 	gAtSeed = (float)(((uintptr_t)self >> 4) % 1021); // each building keeps its render image while it exists
 	// With the camera inside a building the engine draws that building before the terrain, so the sky has to be
 	// sampled and the haze bank drawn here: at the terrain it would be painted over the walls.
@@ -6720,7 +6888,7 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	// gHasLastWrittenWorldHaze: the Mode 5 world haze sync (SetWorldHaze) is live right now.
 	const bool fogSync = gWorldHazeSync && gHasLastWrittenWorldHaze && !gSkyClamp;
 	const bool relief = gBldReliefTex && !gBldSwaps.empty();
-	if (self && rc && gMode == 5 && (fogSync || relief) &&
+	if (self && rc && gMode == 5 && (fogSync || relief || gSkyLightActive) &&
 		// The multitexture path must serve every batch: the glBegin path blends one layer per pass instead.
 		*GFX_HAS_VERTEX_ARRAYS && *GFX_USE_VERTEX_ARRAYS && *GFX_MIN_ARRAY_INDICES <= 0) {
 		const char* surface = *(const char* const*)rc;
@@ -6972,6 +7140,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	// share the exact same atmospheric horizon haze as the terrain behind them!
 	gHasSkyTex = gSkyBlitValid;
 	gHasFrameStockHaze = false;
+	refreshSkyLighting();
 	if (gBackdrop != BackdropDone) gSceneValid = false;
 	if (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gFxaa || gSharpen > 0.0f) captureAoView(); // FXAA, sharpening: sky test
 	if (rc && self) {
@@ -7238,6 +7407,11 @@ static const char* __cdecl cmdSetLighting(void*, int, int argc, const char** arg
 }
 
 static const char* __cdecl cmdSetSunDir(void*, int, int argc, const char** argv) {
+	if (argc == 2 && (!_stricmp(argv[1], "map") || !_stricmp(argv[1], "auto") || !_stricmp(argv[1], "reset"))) {
+		gCustomSunDirSet = false;
+		print("TangerineTrees: sun direction = map's own (sky fallback)");
+		return "True";
+	}
 	float x = 0.0f, y = 0.0f, z = 0.0f;
 	if (argc < 4 || !parseFiniteFloat(argv[1], x) || !parseFiniteFloat(argv[2], y) || !parseFiniteFloat(argv[3], z))
 		return "False";
@@ -7247,9 +7421,27 @@ static const char* __cdecl cmdSetSunDir(void*, int, int argc, const char** argv)
 	gSunDir[0] = (float)((double)x * invLen);
 	gSunDir[1] = (float)((double)y * invLen);
 	gSunDir[2] = (float)((double)z * invLen);
+	gCustomSunDirSet = true;
 	char buf[64];
 	snprintf(buf, sizeof(buf), "(%.3f, %.3f, %.3f)", gSunDir[0], gSunDir[1], gSunDir[2]);
 	print("TangerineTrees: sun direction = %s", buf);
+	return "True";
+}
+
+static const char* __cdecl cmdSetSkyLight(void*, int, int argc, const char** argv) {
+	if (argc < 2 || !argv[1]) {
+		print("TangerineTrees::SetSkyLight(0|1 | map|sky)");
+		return "False";
+	}
+	if (!_stricmp(argv[1], "map") || !_stricmp(argv[1], "off") || !_stricmp(argv[1], "0")) {
+		gSkyLightEnabled = false;
+	} else if (!_stricmp(argv[1], "sky") || !_stricmp(argv[1], "on") || !_stricmp(argv[1], "1")) {
+		gSkyLightEnabled = true;
+	} else {
+		return "False";
+	}
+	if (!gSkyLightEnabled) applySkyLightingInfo(SkyLightingInfo{}, false);
+	print("TangerineTrees: sky lighting from MarmaladeSkies = %s", gSkyLightEnabled ? "on" : "off (map's own)");
 	return "True";
 }
 
@@ -8060,6 +8252,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "saturation") v = gSaturation;
 	else if (key == "shadowlift") v = gShadowLift;
 	else if (key == "skyambient") v = gSkyAmbient;
+	else if (key == "skylight") v = gSkyLightEnabled ? 1.0f : 0.0f;
 	else if (key == "edges") v = gEdgeStrength;
 	else if (key == "worldhaze") v = gWorldHazeSync ? 1.0f : 0.0f;
 	else if (key == "skyclamp") v = gSkyClamp ? 1.0f : 0.0f;
@@ -8078,7 +8271,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else {
 		print("TangerineTrees::Get(enabled | preset | presetname | presetcount | aniso | detail | normals | lighting | "
 			"occlusion | skyblend | atmofog | mist | fxaa | sharpen | bloom | bloomdebug | antitile | terraindrop | facets | "
-			"edges | polygrid | picmip | saturation | shadowlift | skyambient | worldhaze | skyclamp | buildings | "
+			"edges | polygrid | picmip | saturation | shadowlift | skyambient | skylight | worldhaze | skyclamp | buildings | "
 			"buildingrelief | buildingglow | buildingshine | buildinglamps | buildingnormals | buildingdetail | buildingdebug)");
 		return "";
 	}
@@ -8147,6 +8340,8 @@ static void resetToDefaults() {
 	gSunDir[0] = -0.6124f;
 	gSunDir[1] = 0.3536f;
 	gSunDir[2] = 0.7071f;
+	gCustomSunDirSet = false;
+	gSkyLightEnabled = true;
 	applyPresetInternal(0, false, false);
 }
 
@@ -8253,6 +8448,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("shadowlift", gShadowLift, 0.0f, 1.0f);
 	tryFloat("alpha", gAlpha, 0.0f, 1.0f);
 	if (tryBool("worldhaze", gWorldHazeSync)) gHasSkyAvg = false;
+	tryBool("skylight", gSkyLightEnabled);
 	tryBool("mist", gMist);
 	tryBool("fxaa", gFxaa);
 	tryBool("antitile", gAntiTile);
@@ -8279,6 +8475,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 				gSunDir[0] = (float)(sx * inv);
 				gSunDir[1] = (float)(sy * inv);
 				gSunDir[2] = (float)(sz * inv);
+				gCustomSunDirSet = true;
 				anyApplied = true;
 			}
 		}
@@ -8348,6 +8545,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gSaturation - p.saturation) > 1e-3f) fprintf(fp, "Saturation=%.2f\n", gSaturation);
 	if (fabsf(gShadowLift - p.shadowLift) > 1e-3f) fprintf(fp, "ShadowLift=%.2f\n", gShadowLift);
 	if (gWorldHazeSync != p.worldHaze) fprintf(fp, "WorldHaze=%s\n", gWorldHazeSync ? "true" : "false");
+	if (!gSkyLightEnabled) fprintf(fp, "SkyLight=false\n");
 	if (fabsf(gAlpha - 0.55f) > 1e-3f) fprintf(fp, "Alpha=%.2f\n", gAlpha);
 	if (!gMist) fprintf(fp, "Mist=false\n");
 	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
@@ -8370,7 +8568,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (!gBldLamps) fprintf(fp, "BuildingLamps=false\n");
 	if (!gBldNormals) fprintf(fp, "BuildingNormals=false\n");
 	if (fabsf(gBldDetailRange - 6.0f) > 1e-3f) fprintf(fp, "BuildingDetail=%.2f\n", gBldDetailRange);
-	if (fabsf(gSunDir[0] - (-0.6124f)) > 1e-3f || fabsf(gSunDir[1] - 0.3536f) > 1e-3f || fabsf(gSunDir[2] - 0.7071f) > 1e-3f)
+	if (gCustomSunDirSet)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
 	fclose(fp);
 	return true;
@@ -8500,6 +8698,12 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 			snprintf(line, sizeof(line), "  Buildings loading: not started");
 		print("%s", line);
 	}
+	snprintf(line, sizeof(line), "  Sky light: %s | active=%s w=%.2f | sunMul=(%.2f,%.2f,%.2f) ambMul=(%.2f,%.2f,%.2f)%s",
+		gSkyLightEnabled ? "on" : "off", gSkyLightActive ? "yes" : "no", gSkyLightWeight,
+		gSkyLightSunMul[0], gSkyLightSunMul[1], gSkyLightSunMul[2],
+		gSkyLightAmbMul[0], gSkyLightAmbMul[1], gSkyLightAmbMul[2],
+		gCustomSunDirSet ? " | sunDir=custom" : (*gPlanetShadows ? " | sunDir=map" : (gSkyLightActive ? " | sunDir=sky" : " | sunDir=default")));
+	print("%s", line);
 	gStructDraws[0] = gStructDraws[1] = gShapeDraws[0] = gShapeDraws[1] = 0;
 	return "True";
 }
@@ -8523,6 +8727,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetNormals", cmdSetNormals, 0);
 	addCommand(console, 0, "TangerineTrees::SetLighting", cmdSetLighting, 0);
 	addCommand(console, 0, "TangerineTrees::SetSunDir", cmdSetSunDir, 0);
+	addCommand(console, 0, "TangerineTrees::SetSkyLight", cmdSetSkyLight, 0);
 	addCommand(console, 0, "TangerineTrees::SetSkyBlend", cmdSetSkyBlend, 0);
 	addCommand(console, 0, "TangerineTrees::SetSkyClamp", cmdSetSkyClamp, 0);
 	addCommand(console, 0, "TangerineTrees::SetAtmoFog", cmdSetAtmoFog, 0);

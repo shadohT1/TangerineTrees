@@ -2685,6 +2685,121 @@ static void testOpenGL() {
 		gLastContext = NULL;
 	}
 
+	// Verify sky lighting from MarmaladeSkies: sunset dims and tints neutral terrain/buildings, night sky stays <= map
+	// luminance, Dusk-to-Dawn night map doesn't double-darken or brighten under a day sky, sunDir keeps map's sun when
+	// present (falls back to sky when absent), and indoor coloured lamps keep their hue.
+	{
+		check(ensureGLReady() && gLocSkySunMul >= 0 && gLocSkyAmbMul >= 0 &&
+			gLocStructSkySunMul >= 0 && gLocStructSkyAmbMul >= 0,
+			"sky lighting uniform locations present in terrain and building programs");
+
+		SkyLightingInfo li = {};
+		li.size = sizeof(li);
+		li.active = 1;
+		li.weight = 1.0f;
+		li.hasMapLight = 1;
+		li.sunDir[0] = 0.707f; li.sunDir[1] = 0.0f; li.sunDir[2] = 0.707f;
+		li.sunColor[0] = 168.0f / 255.0f; li.sunColor[1] = 96.0f / 255.0f; li.sunColor[2] = 36.0f / 255.0f;
+		li.ambientColor[0] = 42.0f / 255.0f; li.ambientColor[1] = 22.0f / 255.0f; li.ambientColor[2] = 14.0f / 255.0f;
+		li.mapSunColor[0] = li.mapSunColor[1] = li.mapSunColor[2] = 0.69f;
+		li.mapAmbientColor[0] = li.mapAmbientColor[1] = li.mapAmbientColor[2] = 0.20f;
+		gSkyLightEnabled = true;
+		applySkyLightingInfo(li, true);
+		check(gSkyLightActive && gSkyLightSunMul[0] > gSkyLightSunMul[2] * 3.0f &&
+			gSkyLightSunMul[0] < 1.0f && gSkyLightAmbMul[0] < 1.0f,
+			"sunset sky warms and dims bright day map multipliers");
+
+		// Night map with bright day sky must never brighten past 1.0 luminance.
+		li.sunColor[0] = 184.0f / 255.0f; li.sunColor[1] = 179.0f / 255.0f; li.sunColor[2] = 170.0f / 255.0f;
+		li.ambientColor[0] = 54.0f / 255.0f; li.ambientColor[1] = 67.0f / 255.0f; li.ambientColor[2] = 71.0f / 255.0f;
+		li.mapSunColor[0] = li.mapSunColor[1] = li.mapSunColor[2] = 0.20f;
+		li.mapAmbientColor[0] = li.mapAmbientColor[1] = li.mapAmbientColor[2] = 0.10f;
+		applySkyLightingInfo(li, true);
+		const float sLum = 0.299f * gSkyLightSunMul[0] + 0.587f * gSkyLightSunMul[1] + 0.114f * gSkyLightSunMul[2];
+		const float aLum = 0.299f * gSkyLightAmbMul[0] + 0.587f * gSkyLightAmbMul[1] + 0.114f * gSkyLightAmbMul[2];
+		check(sLum <= 1.0001f && aLum <= 1.0001f && sLum >= 0.99f,
+			"day sky on night map stays capped at map luminance without double-darkening");
+
+		// Sun direction fallback: map's Planet sun wins; sky sun used when no Planet sun; SetSunDir overrides both.
+		static float testPlanet[3] = { 0.0f, -1.0f, 0.0f };
+		static char testHasPlanet = 1;
+		const float* prevPD = gPlanetShadowDir;
+		const char* prevPS = gPlanetShadows;
+		gPlanetShadowDir = testPlanet; gPlanetShadows = &testHasPlanet;
+		gCustomSunDirSet = false;
+		float eff[3]; bool real = false;
+		pickEffectiveSunDir(eff, real);
+		check(real && fabsf(eff[1] - 1.0f) < 1e-4f, "effective sun keeps map Planet sun when present");
+		testHasPlanet = 0;
+		pickEffectiveSunDir(eff, real);
+		check(!real && fabsf(eff[0] - 0.707f) < 1e-3f, "effective sun falls back to sky sun without Planet sun");
+		const char* sdArgs[] = { "SetSunDir", "0", "0", "1" };
+		cmdSetSunDir(NULL, 0, 4, sdArgs);
+		pickEffectiveSunDir(eff, real);
+		check(!real && fabsf(eff[2] - 1.0f) < 1e-4f, "explicit SetSunDir overrides both map and sky sun");
+		const char* sdReset[] = { "SetSunDir", "map" };
+		cmdSetSunDir(NULL, 0, 2, sdReset);
+		gPlanetShadowDir = prevPD; gPlanetShadows = prevPS;
+
+		// Building shader smoke: unswapped white wall under sunset multiplier turns warm, while saturated cyan lamp stays close.
+		li.sunColor[0] = 168.0f / 255.0f; li.sunColor[1] = 96.0f / 255.0f; li.sunColor[2] = 36.0f / 255.0f;
+		li.ambientColor[0] = 42.0f / 255.0f; li.ambientColor[1] = 22.0f / 255.0f; li.ambientColor[2] = 14.0f / 255.0f;
+		li.mapSunColor[0] = li.mapSunColor[1] = li.mapSunColor[2] = 0.69f;
+		li.mapAmbientColor[0] = li.mapAmbientColor[1] = li.mapAmbientColor[2] = 0.20f;
+		applySkyLightingInfo(li, true);
+		char surf[0x40] = {};
+		float* fog = (float*)(surf + 0x28);
+		fog[0] = 1000.0f; fog[1] = 2000.0f; fog[2] = 0.5f; fog[3] = 0.5f; fog[4] = 0.5f;
+		const unsigned char white[4] = { 255, 255, 255, 255 };
+		const unsigned char cyan[4] = { 20, 230, 255, 255 };
+		GLuint tBase = 0, tLight = 0;
+		glGenTextures(1, &tBase); glGenTextures(1, &tLight);
+		glfn.glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, tBase);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glfn.glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, tLight);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+		glViewport(0, 0, 64, 64);
+		glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, 64, 0, 64, -1, 1);
+		glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+		auto renderWall = [&](unsigned char pxOut[3]) {
+			glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+			StructFogState st;
+			const bool ok = beginStructureFog(surf, st, false, false);
+			if (ok) {
+				glBegin(GL_QUADS);
+				glTexCoord2f(0, 0); glVertex3f(0, 0, 0);
+				glTexCoord2f(1, 0); glVertex3f(64, 0, 0);
+				glTexCoord2f(1, 1); glVertex3f(64, 64, 0);
+				glTexCoord2f(0, 1); glVertex3f(0, 64, 0);
+				glEnd();
+				endStructureFog(st);
+			}
+			unsigned char rgba[4] = {};
+			glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+			pxOut[0] = rgba[0]; pxOut[1] = rgba[1]; pxOut[2] = rgba[2];
+			return ok;
+		};
+		unsigned char sunPx[3] = {}, lampPx[3] = {}, mapPx[3] = {};
+		const bool okSun = renderWall(sunPx);
+		glfn.glActiveTexture(GL_TEXTURE1);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, cyan);
+		const bool okLamp = renderWall(lampPx);
+		const char* slOff[] = { "SetSkyLight", "map" };
+		cmdSetSkyLight(NULL, 0, 2, slOff);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+		const bool okOff = renderWall(mapPx);
+		const char* slOn[] = { "SetSkyLight", "sky" };
+		cmdSetSkyLight(NULL, 0, 2, slOn);
+		glfn.glActiveTexture(GL_TEXTURE0); glDeleteTextures(1, &tBase); glDeleteTextures(1, &tLight);
+		check(okSun && okLamp && !okOff && sunPx[0] > sunPx[2] * 3 && lampPx[2] > 170,
+			"building shader takes sunset tint on neutral walls, keeps saturated cyan lamp, and skips when SetSkyLight(map)");
+		applySkyLightingInfo(SkyLightingInfo{}, false);
+	}
+
 	releaseGLResources();
 	wglMakeCurrent(NULL, NULL);
 	wglDeleteContext(hglrc);
