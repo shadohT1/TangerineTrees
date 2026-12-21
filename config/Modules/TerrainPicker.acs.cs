@@ -17,7 +17,7 @@ $TerrainPicker::KeyMod = "alt";
 $TerrainPicker::Key = "t";
 
 $TerrainPicker::W = 392; // the plain list
-$TerrainPicker::H = 574;
+$TerrainPicker::H = 590;
 $TerrainPicker::WinW = 784; // the window: seven tabs
 $TerrainPicker::WinH = 500; // the effect screen's 12 lines, the hint and a margin
 // the flat style's colours (the sky menu uses the same)
@@ -82,6 +82,7 @@ TerrainPicker::Row(3, "Sky colour fog", "skyblend", 0.05, 0, 1, "SetSkyBlend", "
 TerrainPicker::Row(3, "Near mist", "atmofog", 0.05, 0, 2, "SetAtmoFog", "slider");
 TerrainPicker::Row(3, "Haze bank", "mist", 1, 0, 1, "SetMist", "toggle");
 TerrainPicker::Row(3, "Fog follows sky", "worldhaze", 1, 0, 1, "SetWorldHaze", "toggle");
+TerrainPicker::Row(3, "Sky lighting", "skylight", 1, 0, 1, "SetSkyLight", "toggle");
 TerrainPicker::Row(3, "Old horizon clamp", "skyclamp", 1, 0, 1, "SetSkyClamp", "toggle");
 TerrainPicker::Row(4, "Building remaster", "buildings", 1, 0, 1, "SetBuildings", "toggle");
 TerrainPicker::Row(4, "Relief", "buildingrelief", 0.05, 0, 4, "SetBuildingRelief", "slider");
@@ -159,6 +160,7 @@ TerrainPicker::About("skyblend", 100, "Distant ground fades into the colour of t
 TerrainPicker::About("atmofog", 100, "Low mist in valleys and towards the horizon.");
 TerrainPicker::About("mist", 1, "A haze bank at the map's view distance, so far hills come out of it.");
 TerrainPicker::About("worldhaze", 1, "Tints the game's own fog, on buildings too, with the sky's colour.");
+TerrainPicker::About("skylight", 1, "Lights terrain and buildings from the active sky; off keeps the map's own.");
 TerrainPicker::About("skyclamp", 1, "Older way to read the sky at the horizon; leave off unless it looks wrong.");
 TerrainPicker::About("buildings", 1, "Switches the remastered building textures on or off.");
 TerrainPicker::About("buildingrelief", 100, "Depth of the bumps on the remastered building textures.");
