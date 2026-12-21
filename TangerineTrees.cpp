@@ -44,6 +44,9 @@
 //  TangerineTrees::SetPicmip(0..9)
 //  TangerineTrees::SetSaturation(0..2)
 //  TangerineTrees::SetShadowLift(0..1)
+//  TangerineTrees::SetShapeLight(0|1)
+//  TangerineTrees::SetShapeSkyFill(0..1)
+//  TangerineTrees::SetShapeRim(0..1)
 //  TangerineTrees::Preset(nameOrIndex) / NextPreset() / ListPresets()
 //  TangerineTrees::Save() / SavePrefs() / Load() / LoadPrefs() / ResetPrefs()
 //  TangerineTrees::Bench([frames], [label])
@@ -2555,10 +2558,68 @@ static const char* STRUCT_MAIN_SRC =
 "        fragColor.rgb = mix(fragColor.rgb, base.a < 254.5 / 255.0 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 1.0), 0.4);\n"
 "}\n";
 
-// Shape (elevator) pass: fragment stage only, so the engine's fixed-function lighting still lights the vertices. Unit 0:
-// base MODULATE by that colour; unit 1: the engine's haze layer, DECAL. With relief 0 and no sky it is the stock draw.
-// Relief and shine as on walls (BLD_LIGHT_SRC), with the vertex colour where walls use the lightmap. With no vertex
-// stage there is no eye position to interpolate, so it is rebuilt from the pixel's depth through the projection.
+// Shared GL fixed-function lighting loop (directional types 1/5/6, point types 2/3/4).
+// Used in vertex shader for uLightMode == 2 (stock parity) and in fragment shader for uLightMode == 1 (per-pixel).
+static const char* SHAPE_LIGHT_SRC =
+"void evalGlLights(vec3 posEye, vec3 nEye, int lightMask, out vec3 ambOut, out vec3 diffOut) {\n"
+"    vec3 amb = gl_LightModel.ambient.rgb;\n"
+"    vec3 diff = vec3(0.0);\n"
+"    for (int i = 0; i < 8; ++i) {\n"
+"        if ((lightMask & (1 << i)) == 0) continue;\n"
+"        vec4 lp = gl_LightSource[i].position;\n"
+"        amb += gl_LightSource[i].ambient.rgb;\n"
+"        vec3 L;\n"
+"        float att = 1.0;\n"
+"        if (lp.w == 0.0) {\n"
+"            float l2 = dot(lp.xyz, lp.xyz);\n"
+"            L = (l2 > 1e-12) ? (lp.xyz * inversesqrt(l2)) : vec3(0.0, 0.0, 1.0);\n"
+"        } else {\n"
+"            vec3 d = lp.xyz - posEye;\n"
+"            float dist2 = dot(d, d);\n"
+"            float dist = sqrt(max(dist2, 1e-12));\n"
+"            L = d / dist;\n"
+"            float denom = gl_LightSource[i].constantAttenuation\n"
+"                        + gl_LightSource[i].linearAttenuation * dist\n"
+"                        + gl_LightSource[i].quadraticAttenuation * dist2;\n"
+"            att = (denom > 1e-6) ? (1.0 / denom) : 1.0;\n"
+"        }\n"
+"        diff += gl_LightSource[i].diffuse.rgb * (max(dot(nEye, L), 0.0) * att);\n"
+"    }\n"
+"    ambOut = amb;\n"
+"    diffOut = diff;\n"
+"}\n";
+
+static const char* SHAPE_VERT_HEAD_SRC =
+"#version 330 compatibility\n"
+"uniform int uLightMode;\n"
+"uniform int uLightMask;\n"
+"out vec3 vEyeIn;\n"
+"out vec3 vNormalEye;\n"
+"out vec2 vBaseUv;\n"
+"out vec2 vHazeUv;\n"
+"out vec4 vVertCol;\n";
+
+static const char* SHAPE_VERT_MAIN_SRC =
+"void main() {\n"
+"    gl_Position = ftransform();\n"
+"    vEyeIn = (gl_ModelViewMatrix * gl_Vertex).xyz;\n"
+"    vNormalEye = gl_NormalMatrix * gl_Normal;\n"
+"    vBaseUv = gl_MultiTexCoord0.xy;\n"
+"    vHazeUv = gl_MultiTexCoord1.xy;\n"
+"    if (uLightMode == 2) {\n"
+"        float n2 = dot(vNormalEye, vNormalEye);\n"
+"        vec3 N = (n2 > 1e-12) ? (vNormalEye * inversesqrt(n2)) : vec3(0.0, 0.0, 1.0);\n"
+"        vec3 amb = vec3(0.0), diff = vec3(0.0);\n"
+"        evalGlLights(vEyeIn, N, uLightMask, amb, diff);\n"
+"        vVertCol = vec4(clamp((amb + diff) * gl_Color.rgb, 0.0, 1.0), gl_Color.a);\n"
+"    } else {\n"
+"        vVertCol = gl_Color;\n"
+"    }\n"
+"}\n";
+
+// Shape pass (players, vehicles, weapons, turrets, items, static shapes, moveables): extends the elevator/door
+// program with per-pixel GL lighting (uLightMode == 1), luminance-neutral sky fill, and optional rim light (off by
+// default). uLightMode == 2 evaluates stock vertex lighting; uLightMode == 0 passes gl_Color through unlit.
 static const char* SHAPE_FRAG_SRC =
 "#version 330 compatibility\n"
 "uniform sampler2D uBase;\n"
@@ -2577,27 +2638,61 @@ static const char* SHAPE_FRAG_SRC =
 "uniform float uSunReal;\n"
 "uniform float uShine;\n"
 "uniform vec4 uMat[64];\n"
+"uniform int uLightMode;\n"
+"uniform int uLightMask;\n"
+"uniform float uSkyFill;\n"
+"uniform vec3 uSkyAmbTint;\n"
+"uniform float uShapeRim;\n"
+"in vec3 vEyeIn;\n"
+"in vec3 vNormalEye;\n"
+"in vec2 vBaseUv;\n"
+"in vec2 vHazeUv;\n"
+"in vec4 vVertCol;\n"
 "out vec4 fragColor;\n"
 "vec3 vEye;\n";
 
 static const char* SHAPE_MAIN_SRC =
 "void main() {\n"
+"    vEye = vEyeIn;\n"
 "    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
-"    float zn = (2.0 * gl_FragCoord.z - gl_DepthRange.near - gl_DepthRange.far) / gl_DepthRange.diff;\n"
-"    vec4 e = gl_ProjectionMatrixInverse * vec4(uv * 2.0 - 1.0, zn, 1.0);\n"
-"    vEye = e.xyz / e.w;\n"
-"    vec2 tc = gl_TexCoord[0].xy;\n"
+"    vec2 tc = vBaseUv;\n"
 "    vec2 dx = dFdx(tc), dy = dFdy(tc);\n"
 "    vec3 wx = dFdx(vEye), wy = dFdy(vEye);\n"
 "    vec4 base = texture(uBase, tc);\n"
-"    vec4 col = base * gl_Color;\n"
-"    vec4 haze = uHasHaze > 0.5 ? texture(uHaze, gl_TexCoord[1].xy) : vec4(0.0);\n"
+"    vec3 lightRgb = vVertCol.rgb;\n"
+"    if (uLightMode == 1) {\n"
+"        float n2 = dot(vNormalEye, vNormalEye);\n"
+"        vec3 Np = (n2 > 1e-12) ? (vNormalEye * inversesqrt(n2)) : vec3(0.0, 0.0, 1.0);\n"
+"        vec3 amb = vec3(0.0), diff = vec3(0.0);\n"
+"        evalGlLights(vEyeIn, Np, uLightMask, amb, diff);\n"
+"        if (uSkyFill > 0.001) {\n"
+"            float h = 0.5 + 0.5 * clamp(dot(Np, uUpEye), -1.0, 1.0);\n"
+"            float hemi = mix(1.0 - 0.22 * uSkyFill, 1.0 + 0.22 * uSkyFill, h);\n"
+"            vec3 bounceHue = vec3(1.05, 0.99, 0.90);\n"
+"            bounceHue /= dot(bounceHue, vec3(0.299, 0.587, 0.114));\n"
+"            vec3 fillTint = mix(vec3(1.0), mix(bounceHue, uSkyAmbTint, h), 0.45 * uSkyFill);\n"
+"            float ftLum = dot(fillTint, vec3(0.299, 0.587, 0.114));\n"
+"            if (ftLum > 1e-4) fillTint /= ftLum;\n"
+"            amb *= hemi * fillTint;\n"
+"        }\n"
+"        lightRgb = clamp((amb + diff) * vVertCol.rgb, 0.0, 1.0);\n"
+"        if (uShapeRim > 0.001) {\n"
+"            float v2 = dot(vEyeIn, vEyeIn);\n"
+"            vec3 V = (v2 > 1e-12) ? (-vEyeIn * inversesqrt(v2)) : vec3(0.0, 0.0, 1.0);\n"
+"            float rim = pow(clamp(1.0 - max(dot(Np, V), 0.0), 0.0, 1.0), 3.0);\n"
+"            float upFade = 0.35 + 0.65 * clamp(dot(Np, uUpEye) * 0.5 + 0.5, 0.0, 1.0);\n"
+"            vec3 rimCol = mix(uSkyAmbTint, vec3(1.0), 0.35) * max(dot(amb + diff, vec3(0.299, 0.587, 0.114)), 0.15);\n"
+"            lightRgb = clamp(lightRgb + rimCol * (rim * upFade * uShapeRim * 0.65), 0.0, 1.0);\n"
+"        }\n"
+"    }\n"
+"    vec4 col = vec4(base.rgb * lightRgb, base.a * vVertCol.a);\n"
+"    vec4 haze = uHasHaze > 0.5 ? texture(uHaze, vHazeUv) : vec4(0.0);\n"
 "    float shade = 1.0;\n"
 "    vec3 glint = vec3(0.0);\n"
 "    if (uReliefStrength > 0.0 && base.a < 254.5 / 255.0) {\n"
 "        float layer = floor(254.5 - base.a * 255.0);\n"
 "        vec2 g = texture(uRelief, vec3(tc, layer)).rg * 2.0 - 1.0;\n"
-"        float lmax = max(gl_Color.r, max(gl_Color.g, gl_Color.b));\n"
+"        float lmax = max(lightRgb.r, max(lightRgb.g, lightRgb.b));\n"
 "        vec3 N, nb;\n"
 "        bool faced = uSunOn > 0.5 && reliefNormal(g, wx, wy, dx, dy, N, nb);\n"
 "        shade = clamp(faced ? sunShade(N, nb, lmax) : uSunOn > 0.5 ? 1.0 : 1.0 + uReliefStrength * 0.7071 * (g.x + g.y),\n"
@@ -2605,7 +2700,7 @@ static const char* SHAPE_MAIN_SRC =
 "        col.rgb *= shade;\n"
 "        int li = int(layer);\n"
 "        float code = li < 254 ? mod(uMat[li >> 2][li & 3], 256.0) : 0.0;\n"
-"        if (faced && code > 0.5 && uShine > 0.0) { glint = shine(code, base.rgb, gl_Color.rgb, lmax, N, nb); col.rgb += glint; }\n"
+"        if (faced && code > 0.5 && uShine > 0.0) { glint = shine(code, base.rgb, lightRgb, lmax, N, nb); col.rgb += glint; }\n"
 "    }\n"
 "    float w = smoothstep(0.80, 0.99, haze.a) * uSkyWeight;\n"
 "    vec3 sky = textureLod(uSkyTex, uv, 1.7 * (1.0 - w)).rgb;\n"
@@ -2621,7 +2716,12 @@ static const char* SHAPE_MAIN_SRC =
 static GLuint gShapeProg = 0;
 static GLint gLocShapeSkyWeight = -1, gLocShapeVpOrigin = -1, gLocShapeVpSize = -1, gLocShapeRelief = -1,
 	gLocShapeDebug = -1, gLocShapeHasHaze = -1, gLocShapeSunEye = -1, gLocShapeUpEye = -1, gLocShapeSunOn = -1,
-	gLocShapeSunReal = -1, gLocShapeShine = -1, gLocShapeMat = -1;
+	gLocShapeSunReal = -1, gLocShapeShine = -1, gLocShapeMat = -1,
+	gLocShapeLightMode = -1, gLocShapeLightMask = -1, gLocShapeSkyFill = -1,
+	gLocShapeSkyAmbTint = -1, gLocShapeRim = -1;
+static bool gShapeLight = true;    // TangerineTrees::SetShapeLight(0|1)
+static float gShapeSkyFill = 1.0f; // TangerineTrees::SetShapeSkyFill(0..1)
+static float gShapeRim = 0.0f;     // TangerineTrees::SetShapeRim(0..1), off by default
 static unsigned gShapeMatUploaded = 0; // gMatCode is in the shape program when it matches gMatVersion
 static GLuint gStructProg = 0;
 static GLint gLocStructHazeDist = -1;
@@ -2802,7 +2902,7 @@ static float gMistFade[2] = { 0.0f, 0.0f }; // world heights, one pair per map
 static uint64_t gMistEpoch = 0;       // gCacheEpoch gMistFade was computed for (0 = none)
 static uint64_t gMapNormalsEpoch = 0; // gCacheEpoch the per-map normals texture was built for (0 = none)
 static const void* gMapNormalsBlock = NULL;
-static float gHillShadow = 0.0f; // TangerineTrees::SetHillShadow(0..1)
+static float gHillShadow = 0.3f; // TangerineTrees::SetHillShadow(0..1)
 static uint64_t gHillShadowEpoch = 0;
 static const void* gHillShadowBlock = NULL;
 static int gHillShadowSq = 0;
@@ -2872,12 +2972,13 @@ static uint32_t quickHashMatMap(const uint8_t* data, size_t len) {
 	return h;
 }
 
-// src2, src3: further parts appended to src (shared GLSL), in order.
-static GLuint compileShader(GLenum type, const char* src, const char* src2 = NULL, const char* src3 = NULL) {
+// src2..src4: further parts appended to src (shared GLSL), in order.
+static GLuint compileShader(GLenum type, const char* src, const char* src2 = NULL, const char* src3 = NULL, const char* src4 = NULL) {
 	GLuint sh = glfn.glCreateShader(type);
 	if (!sh) return 0;
-	const char* parts[3] = { src, src2, src3 };
-	glfn.glShaderSource(sh, src3 ? 3 : src2 ? 2 : 1, parts, NULL);
+	const char* parts[4] = { src, src2, src3, src4 };
+	const int count = src4 ? 4 : src3 ? 3 : src2 ? 2 : 1;
+	glfn.glShaderSource(sh, count, parts, NULL);
 	glfn.glCompileShader(sh);
 	GLint ok = 0;
 	glfn.glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
@@ -3211,7 +3312,28 @@ static bool ensureGLReady() {
 		if (gLocStructSkyAmbMul >= 0) glfn.glUniform3f(gLocStructSkyAmbMul, 1.0f, 1.0f, 1.0f);
 		glfn.glUseProgram((GLuint)prevProg);
 	}
-	gShapeProg = buildProgram(NULL, SHAPE_FRAG_SRC, BLD_LIGHT_SRC, SHAPE_MAIN_SRC);
+	{
+		GLuint vs = compileShader(GL_VERTEX_SHADER, SHAPE_VERT_HEAD_SRC, SHAPE_LIGHT_SRC, SHAPE_VERT_MAIN_SRC);
+		GLuint fs = vs ? compileShader(GL_FRAGMENT_SHADER, SHAPE_FRAG_SRC, BLD_LIGHT_SRC, SHAPE_LIGHT_SRC, SHAPE_MAIN_SRC) : 0;
+		if (vs && fs) {
+			gShapeProg = glfn.glCreateProgram();
+			glfn.glAttachShader(gShapeProg, vs);
+			glfn.glAttachShader(gShapeProg, fs);
+			glfn.glLinkProgram(gShapeProg);
+			GLint ok = 0;
+			glfn.glGetProgramiv(gShapeProg, GL_LINK_STATUS, &ok);
+			if (!ok) {
+				char log[1024] = {};
+				GLsizei n = 0;
+				glfn.glGetProgramInfoLog(gShapeProg, sizeof(log) - 1, &n, log);
+				print("TangerineTrees: shape program link error: %s", log);
+				glfn.glDeleteProgram(gShapeProg);
+				gShapeProg = 0;
+			}
+		}
+		if (vs) glfn.glDeleteShader(vs);
+		if (fs) glfn.glDeleteShader(fs);
+	}
 	if (gShapeProg) {
 		gLocShapeSkyWeight = glfn.glGetUniformLocation(gShapeProg, "uSkyWeight");
 		gLocShapeVpOrigin = glfn.glGetUniformLocation(gShapeProg, "uViewportOrigin");
@@ -3225,6 +3347,12 @@ static bool ensureGLReady() {
 		gLocShapeSunReal = glfn.glGetUniformLocation(gShapeProg, "uSunReal");
 		gLocShapeShine = glfn.glGetUniformLocation(gShapeProg, "uShine");
 		gLocShapeMat = glfn.glGetUniformLocation(gShapeProg, "uMat");
+		gLocShapeLightMode = glfn.glGetUniformLocation(gShapeProg, "uLightMode");
+		gLocShapeLightMask = glfn.glGetUniformLocation(gShapeProg, "uLightMask");
+		gLocShapeSkyFill = glfn.glGetUniformLocation(gShapeProg, "uSkyFill");
+		gLocShapeSkyAmbTint = glfn.glGetUniformLocation(gShapeProg, "uSkyAmbTint");
+		gLocShapeRim = glfn.glGetUniformLocation(gShapeProg, "uShapeRim");
+		gShapeMatUploaded = 0;
 		GLint prevProg = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
 		glfn.glUseProgram(gShapeProg);
@@ -3232,6 +3360,11 @@ static bool ensureGLReady() {
 		glfn.glUniform1i(glfn.glGetUniformLocation(gShapeProg, "uHaze"), 1);
 		glfn.glUniform1i(glfn.glGetUniformLocation(gShapeProg, "uSkyTex"), 6);
 		glfn.glUniform1i(glfn.glGetUniformLocation(gShapeProg, "uRelief"), 7);
+		if (gLocShapeLightMode >= 0) glfn.glUniform1i(gLocShapeLightMode, 0);
+		if (gLocShapeLightMask >= 0) glfn.glUniform1i(gLocShapeLightMask, 0);
+		if (gLocShapeSkyFill >= 0) glfn.glUniform1f(gLocShapeSkyFill, 0.0f);
+		if (gLocShapeSkyAmbTint >= 0) glfn.glUniform3f(gLocShapeSkyAmbTint, 1.0f, 1.0f, 1.0f);
+		if (gLocShapeRim >= 0) glfn.glUniform1f(gLocShapeRim, 0.0f);
 		glfn.glUseProgram((GLuint)prevProg);
 	}
 
@@ -5843,12 +5976,24 @@ static void updateStructBloomMark() {
 
 // fogSync: the world haze sync is live, so fog may turn to sky. relief: a swapped building texture may be drawn; then
 // the program also runs without a sky snapshot, with fog left at the engine's own colour.
-// shape: one shape (elevator) batch with gShapeProg instead; hazed: the batch carries the engine's haze layer.
+// shape: one shape batch with gShapeProg instead; hazed: the batch carries the engine's haze layer.
+// lightMode: -1 auto (tests), 0 unlit passthrough, 1 per-pixel GL lighting, 2 stock vertex GL lighting.
 static bool beginStructureFog(const char* surface, StructFogState& st, bool fogSync = true, bool relief = false,
-	bool shape = false, bool hazed = false) {
+	bool shape = false, bool hazed = false, int lightMode = -1, int lightMask = 0) {
 	const bool antiTile = !shape && gAntiTile && gAtCount > 0 && glfn.glUniform4fv;
 	relief = relief && gBldReliefTex && (gBldRelief > 0.0f || (gBldGlow > 0.0f && !shape) || antiTile);
 	if (!gGlReady || !(shape ? gShapeProg : gStructProg) || wglGetCurrentContext() != gLastContext) return false;
+	if (shape && lightMode < 0) {
+		if (glIsEnabled(GL_LIGHTING)) {
+			lightMode = 2;
+			lightMask = 0;
+			for (int i = 0; i < 8; ++i) {
+				if (glIsEnabled(GL_LIGHT0 + i)) lightMask |= (1 << i);
+			}
+		} else {
+			lightMode = 0;
+		}
+	}
 	const float hazeDist = *(const float*)(surface + 0x28);
 	const float visDist = *(const float*)(surface + 0x2c);
 	const float* haze = (const float*)(surface + 0x30);
@@ -5863,7 +6008,8 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 		(now.QuadPart - gLastSkyBlitTick.QuadPart) * 4 <= gSkySnapFreq.QuadPart &&
 		vp[2] == gLastSkyVp[0] && vp[3] == gLastSkyVp[1];
 	const bool skyLightOn = !shape && gSkyLightActive;
-	if (!sky && !relief && !skyLightOn) return false;
+	const bool shapeLightOn = shape && lightMode == 1;
+	if (!sky && !relief && !skyLightOn && !shapeLightOn) return false;
 
 	GLint active = GL_TEXTURE0;
 	st.program = st.tex6 = st.sampler6 = st.tex7 = st.sampler7 = 0;
@@ -5890,8 +6036,9 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 
 	const float k = 1.0f - (std::max)(0.0f, (std::min)(1.0f, gSkyBlend));
 	// Sun-facing relief: the map's sun (else the terrain's fixed one) and world up, turned into the camera's space.
-	const bool sunOn = relief && gBldNormals && gViewTick.QuadPart && gSkySnapFreq.QuadPart > 0 &&
+	const bool viewFresh = gViewTick.QuadPart && gSkySnapFreq.QuadPart > 0 &&
 		(now.QuadPart - gViewTick.QuadPart) * 4 <= gSkySnapFreq.QuadPart;
+	const bool sunOn = relief && gBldNormals && viewFresh;
 	float sun[3];
 	bool sunReal = false; // the map's own sun, not the fallback: only then are there sun highlights
 	pickEffectiveSunDir(sun, sunReal);
@@ -5900,6 +6047,15 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	const float sunEye[3] = { r[0] * sun[0] + r[3] * sun[1] + r[6] * sun[2],
 		r[1] * sun[0] + r[4] * sun[1] + r[7] * sun[2], r[2] * sun[0] + r[5] * sun[1] + r[8] * sun[2] };
 	if (shape) {
+		float skyTint[3] = { 1.0f, 1.0f, 1.0f };
+		if (gSkyLightActive) {
+			const float l = 0.299f * gSkyLightAmbMul[0] + 0.587f * gSkyLightAmbMul[1] + 0.114f * gSkyLightAmbMul[2];
+			if (l > 1e-4f) {
+				skyTint[0] = gSkyLightAmbMul[0] / l;
+				skyTint[1] = gSkyLightAmbMul[1] / l;
+				skyTint[2] = gSkyLightAmbMul[2] / l;
+			}
+		}
 		glfn.glUseProgram(gShapeProg);
 		glfn.glUniform1f(gLocShapeSkyWeight, sky ? 1.0f - k * k * k * k : 0.0f);
 		glfn.glUniform1f(gLocShapeRelief, relief ? gBldRelief : 0.0f);
@@ -5912,6 +6068,11 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 		glfn.glUniform1f(gLocShapeSunOn, sunOn ? 1.0f : 0.0f);
 		glfn.glUniform1f(gLocShapeSunReal, sunReal ? 1.0f : 0.0f);
 		glfn.glUniform1f(gLocShapeShine, gBldShine);
+		if (gLocShapeLightMode >= 0) glfn.glUniform1i(gLocShapeLightMode, lightMode);
+		if (gLocShapeLightMask >= 0) glfn.glUniform1i(gLocShapeLightMask, lightMask);
+		if (gLocShapeSkyFill >= 0) glfn.glUniform1f(gLocShapeSkyFill, (lightMode == 1 && viewFresh) ? gShapeSkyFill : 0.0f);
+		if (gLocShapeSkyAmbTint >= 0) glfn.glUniform3f(gLocShapeSkyAmbTint, skyTint[0], skyTint[1], skyTint[2]);
+		if (gLocShapeRim >= 0) glfn.glUniform1f(gLocShapeRim, (lightMode == 1 && viewFresh) ? gShapeRim : 0.0f);
 		if (gShapeMatUploaded != gMatVersion) {
 			glfn.glUniform4fv(gLocShapeMat, 64, gMatCode);
 			gShapeMatUploaded = gMatVersion;
@@ -5982,7 +6143,8 @@ static const char* gBldSurface = NULL; // OpenGL::Surface, taken from the interi
 static bool gBldSupported = false;     // the engine code above matches 1.40
 static bool gBldEnabled = true;        // TangerineTrees::SetBuildings
 static unsigned gStructDraws[2] = {};  // interior draws without / with the structure shader, since the last Info
-static unsigned gShapeDraws[2] = {};   // elevator batches without / with the shape shader, since the last Info
+static unsigned gShapeDraws[2] = {};   // shape batches without / with the shape shader, since the last Info
+static unsigned gShapeLitDraws = 0;    // shape batches lit per-pixel (uLightMode == 1), since the last Info
 static unsigned gFieldDraws = 0;       // force field batches marked for bloom, since the last Info
 static GLint gFieldBlend[2] = {};      // the last marked batch's colour blend factors
 static unsigned gFxDraws = 0;          // effect batches marked for bloom, since the last Info
@@ -7079,12 +7241,12 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	endStructureFog(st);
 }
 
-// Moveables (elevators) carry building textures but are shapes, drawn with the engine's GL lighting. While one renders,
-// each batch it flushes goes through the shape program; every other draw, and every batch that is not a single opaque
-// MODULATE layer plus the optional haze layer (shadows, translucency), stays stock.
+// ShapeBase shapes (players, vehicles, weapons, turrets, items, static shapes, moveables) draw with GL lighting.
+// Moveables also take building fog sync, relief and force-field bloom marks. Every non-MODULATE, translucent or
+// normal-less batch stays stock.
 static void* gOrigShapeRender = NULL;
 static void* gOrigSurfaceFlush = NULL;
-static bool gShapeFogSync = false, gShapeRelief = false, gInMoveable = false, gInForceField = false;
+static bool gShapeFogSync = false, gShapeRelief = false, gInMoveable = false, gInShapeBase = false, gInForceField = false;
 typedef void(__thiscall* SurfaceFlushFn)(void* self, int prim, int* idx, int* verts, int* normals, int* uvs,
 	int* colors, int* haze, int arrays);
 
@@ -7095,22 +7257,27 @@ static void __fastcall hookShapeRender(void* self, void* /*edx*/, void* rc) {
 	// Force fields: in stock scripts the six DoorForceField datablocks are the only Moveables with isTranslucent, a byte
 	// at datablock +0xf4 (StaticBaseData::unpack) that StaticShape's query (0x004dde10) reads through owner +0x7e8.
 	const char* data = moveable ? *(const char* const*)(owner + 0x7e8) : NULL;
+	const bool prevFogSync = gShapeFogSync, prevRelief = gShapeRelief;
+	const bool prevInMoveable = gInMoveable, prevInShapeBase = gInShapeBase, prevInForceField = gInForceField;
 	gInForceField = data && data[0xf4] != 0 && gMode > 0;
-	gShapeFogSync = gWorldHazeSync && gHasLastWrittenWorldHaze && !gSkyClamp;
-	gShapeRelief = gBldReliefTex && !gBldSwaps.empty();
+	gShapeFogSync = moveable && gWorldHazeSync && gHasLastWrittenWorldHaze && !gSkyClamp;
+	gShapeRelief = moveable && gBldReliefTex && !gBldSwaps.empty();
 	const char* surface = rc ? *(const char* const*)rc : NULL;
 	const char* camera = rc ? *((const char* const*)rc + 1) : NULL;
-	if (!moveable || gMode != 5 ||
-		!(gShapeFogSync || gShapeRelief) || !*GFX_HAS_VERTEX_ARRAYS || !*GFX_USE_VERTEX_ARRAYS ||
-		*GFX_MIN_ARRAY_INDICES > 0 || !surface || !camera || *(const int*)(camera + 0x04) != 0 ||
-		(*(void* const* const*)surface)[0x144 / 4] != SET_DEPTH_MODE || glIsEnabled(GL_FOG)) {
+	const bool okEnv = gMode == 5 && *GFX_HAS_VERTEX_ARRAYS && *GFX_USE_VERTEX_ARRAYS &&
+		*GFX_MIN_ARRAY_INDICES <= 0 && surface && camera && *(const int*)(camera + 0x04) == 0 &&
+		(*(void* const* const*)surface)[0x144 / 4] == SET_DEPTH_MODE && !glIsEnabled(GL_FOG);
+	if (!okEnv || !(gShapeLight || gShapeFogSync || gShapeRelief)) {
 		((TerrainRenderFn)gOrigShapeRender)(self, rc);
-		gInForceField = false;
+		gShapeFogSync = prevFogSync; gShapeRelief = prevRelief;
+		gInMoveable = prevInMoveable; gInShapeBase = prevInShapeBase; gInForceField = prevInForceField;
 		return;
 	}
-	gInMoveable = true;
+	gInShapeBase = true;
+	gInMoveable = moveable;
 	((TerrainRenderFn)gOrigShapeRender)(self, rc);
-	gInMoveable = gInForceField = false;
+	gShapeFogSync = prevFogSync; gShapeRelief = prevRelief;
+	gInMoveable = prevInMoveable; gInShapeBase = prevInShapeBase; gInForceField = prevInForceField;
 }
 
 // Effects glow: each of these render images flushes its batches through drawSurfaceToBitmap before it returns, and
@@ -7212,16 +7379,32 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 			beginScreenMark(sm, *(const GLuint*)(s + 0x244));
 	if (why != SCREEN_NONE) ++gScreenSeen[why];
 	const bool screen = why == SCREEN_MARKED;
-	if (!gInMoveable) {
+	if (!gInShapeBase) {
 		((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
 		if (marked) endFieldMark(fm);
 		if (screen) endScreenMark(sm);
 		return;
 	}
+	const int shadeSource = *(const int*)(s + 0x218);
+	const bool hasNormals = normals && normals[0] != 0;
+	const bool glLit = shadeSource == 4 && hasNormals;
+	const bool doPerPixel = gShapeLight && glLit;
+	const bool doMoveableFx = gInMoveable && (gShapeFogSync || gShapeRelief);
+	int lightMask = 0;
+	if (glLit) {
+		const int maxLights = (std::min)(8, (std::max)(0, *(const int*)(s + 0x23c)));
+		for (int i = 0; i < maxLights; ++i) {
+			if (*(const int*)(s + 0x284 + i * 4) != 0) lightMask |= (1 << i);
+		}
+	}
+	const int lightMode = doPerPixel ? 1 : (glLit ? 2 : 0);
 	StructFogState st;
-	const bool active = layers == 1 && *(const int*)(s + 0x264) == 1 /* MODULATE */ && *(const int*)(s + 0x154) == 0 &&
-		*(const int*)(s + 0x170) >= 2 && beginStructureFog(s, st, gShapeFogSync, gShapeRelief, true, hazed);
+	const bool active = (doPerPixel || doMoveableFx) &&
+		layers == 1 && *(const int*)(s + 0x264) == 1 /* MODULATE */ && *(const int*)(s + 0x154) == 0 &&
+		*(const int*)(s + 0x170) >= 2 &&
+		beginStructureFog(s, st, gShapeFogSync, gShapeRelief, true, hazed, lightMode, lightMask);
 	++gShapeDraws[active ? 1 : 0];
+	if (active && lightMode == 1) ++gShapeLitDraws;
 	((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
 	if (active) endStructureFog(st);
 	if (marked) endFieldMark(fm);
@@ -8154,6 +8337,37 @@ static const char* __cdecl cmdSetBuildingNormals(void*, int, int argc, const cha
 	return "True";
 }
 
+static const char* __cdecl cmdSetShapeLight(void*, int, int argc, const char** argv) {
+	if (argc < 2 || !argv[1] || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return "False";
+	gShapeLight = argv[1][0] == '1';
+	print("TangerineTrees: per-pixel shape lighting %s", gShapeLight ? "on" : "off (stock vertex lighting)");
+	return "True";
+}
+
+static const char* __cdecl cmdSetShapeSkyFill(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 1.0f) v = 1.0f;
+	gShapeSkyFill = v;
+	char text[32];
+	snprintf(text, sizeof(text), "%.2f", gShapeSkyFill);
+	print("TangerineTrees: shape sky fill = %s", text);
+	return "True";
+}
+
+static const char* __cdecl cmdSetShapeRim(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	if (v < 0.0f) v = 0.0f;
+	if (v > 1.0f) v = 1.0f;
+	gShapeRim = v;
+	char text[32];
+	snprintf(text, sizeof(text), "%.2f", gShapeRim);
+	print("TangerineTrees: shape rim light = %s", text);
+	return "True";
+}
+
 static const char* __cdecl cmdSetBuildingDetail(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 1.0f || v > 64.0f) return "False";
@@ -8431,11 +8645,15 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "buildinglamps") v = gBldLamps ? 1.0f : 0.0f;
 	else if (key == "buildingdetail") v = gBldDetailRange;
 	else if (key == "buildingdebug") v = (float)gBldDebug;
+	else if (key == "shapelight") v = gShapeLight ? 1.0f : 0.0f;
+	else if (key == "shapeskyfill") v = gShapeSkyFill;
+	else if (key == "shaperim") v = gShapeRim;
 	else {
 		print("TangerineTrees::Get(enabled | preset | presetname | presetcount | aniso | detail | normals | lighting | "
 			"occlusion | skyblend | atmofog | mist | fxaa | sharpen | bloom | bloomdebug | antitile | terraindrop | facets | "
 			"edges | polygrid | picmip | saturation | shadowlift | skyambient | worldhaze | skyclamp | buildings | "
-			"buildingrelief | buildingglow | buildingshine | buildinglamps | buildingnormals | buildingdetail | buildingdebug)");
+			"buildingrelief | buildingglow | buildingshine | buildinglamps | buildingnormals | buildingdetail | buildingdebug | "
+			"shapelight | shapeskyfill | shaperim)");
 		return "";
 	}
 	snprintf(result, sizeof(result), "%g", v);
@@ -8484,7 +8702,7 @@ static void resetToDefaults() {
 	gAo = 0.0f;
 	gAoRadius = 1.5f;
 	gSunShadow = 0.0f;
-	gHillShadow = 0.0f;
+	gHillShadow = 0.3f;
 	gAoBias = 0.5f;
 	gAoDebug = 0;
 	gToneCurve = 0.0f;
@@ -8501,6 +8719,9 @@ static void resetToDefaults() {
 	gBldLamps = true;
 	gBldNormals = true;
 	gBldDetailRange = 6.0f;
+	gShapeLight = true;
+	gShapeSkyFill = 1.0f;
+	gShapeRim = 0.0f;
 	gSunDir[0] = -0.6124f;
 	gSunDir[1] = 0.3536f;
 	gSunDir[2] = 0.7071f;
@@ -8625,6 +8846,9 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryBool("buildinglamps", gBldLamps);
 	tryBool("buildingnormals", gBldNormals);
 	tryFloat("buildingdetail", gBldDetailRange, 1.0f, 64.0f);
+	tryBool("shapelight", gShapeLight);
+	tryFloat("shapeskyfill", gShapeSkyFill, 0.0f, 1.0f);
+	tryFloat("shaperim", gShapeRim, 0.0f, 1.0f);
 
 	auto itSun = kv.find("sundir");
 	if (itSun != kv.end()) {
@@ -8718,7 +8942,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (gAo > 0.0f) fprintf(fp, "Ao=%.2f\n", gAo);
 	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.2f\n", gAoRadius);
 	if (gSunShadow > 0.0f) fprintf(fp, "SunShadow=%.2f\n", gSunShadow);
-	if (gHillShadow > 0.0f) fprintf(fp, "HillShadow=%.2f\n", gHillShadow);
+	if (fabsf(gHillShadow - 0.3f) > 1e-3f) fprintf(fp, "HillShadow=%.2f\n", gHillShadow);
 	if (gToneCurve > 0.0f) fprintf(fp, "ToneCurve=%.2f\n", gToneCurve);
 	if (gGrade > 0 && gGrade <= (int)gLutNames.size()) fprintf(fp, "Grade=%s\n", gLutNames[gGrade - 1].c_str());
 	if (fabsf(gGradeStrength - 1.0f) > 1e-3f) fprintf(fp, "GradeStrength=%.2f\n", gGradeStrength);
@@ -8733,6 +8957,9 @@ static bool savePrefsToFile(const std::string& path) {
 	if (!gBldLamps) fprintf(fp, "BuildingLamps=false\n");
 	if (!gBldNormals) fprintf(fp, "BuildingNormals=false\n");
 	if (fabsf(gBldDetailRange - 6.0f) > 1e-3f) fprintf(fp, "BuildingDetail=%.2f\n", gBldDetailRange);
+	if (!gShapeLight) fprintf(fp, "ShapeLight=false\n");
+	if (fabsf(gShapeSkyFill - 1.0f) > 1e-3f) fprintf(fp, "ShapeSkyFill=%.2f\n", gShapeSkyFill);
+	if (gShapeRim > 0.0f) fprintf(fp, "ShapeRim=%.2f\n", gShapeRim);
 	if (gCustomSunDirSet)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
 	fclose(fp);
@@ -8870,7 +9097,11 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gCustomSunDirSet ? " | sunDir=custom" : (*gPlanetShadows ? " | sunDir=map" : (gSkyLightActive ? " | sunDir=sky" : " | sunDir=default")),
 		gHillShadow, gHillShadowEpoch ? "512x512" : "pending", gHillShadowBuildMs);
 	print("%s", line);
+	snprintf(line, sizeof(line), "  Shape light: %s | fill=%.2f rim=%.2f | per-pixel batches=%u",
+		gShapeLight ? "on" : "off", gShapeSkyFill, gShapeRim, gShapeLitDraws);
+	print("%s", line);
 	gStructDraws[0] = gStructDraws[1] = gShapeDraws[0] = gShapeDraws[1] = 0;
+	gShapeLitDraws = 0;
 	return "True";
 }
 
@@ -8948,6 +9179,9 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetBuildingShine", cmdSetBuildingShine, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingLamps", cmdSetBuildingLamps, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingDetail", cmdSetBuildingDetail, 0);
+	addCommand(console, 0, "TangerineTrees::SetShapeLight", cmdSetShapeLight, 0);
+	addCommand(console, 0, "TangerineTrees::SetShapeSkyFill", cmdSetShapeSkyFill, 0);
+	addCommand(console, 0, "TangerineTrees::SetShapeRim", cmdSetShapeRim, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
 	addCommand(console, 0, "TangerineTrees::Info", cmdInfo, 0);

@@ -2897,11 +2897,11 @@ static void testOpenGL() {
 			vTop == 255 && vWrap < 30,
 			"hill shadows match sun direction, clear when overhead, and wrap across map border");
 
-		// Review check 4: hill shadows default off (and reset to off), and only rebuild on map/sq/SetSunDir change.
+		// Review check 4: hill shadows default to 0.3 (and reset to 0.3), and only rebuild on map/sq/SetSunDir change.
 		{
 			resetToDefaults();
 			const float defHs = gHillShadow;
-			const bool defaultOff = (fabsf(defHs) <= 1e-6f);
+			const bool defaultVal = (fabsf(defHs - 0.3f) <= 1e-4f);
 			// Simulate built shadow map on current epoch/block/sq; sky-driven sun drift must NOT trigger a rebuild.
 			const void* fakeBlock = (const void*)0x1234;
 			const void* otherBlock = (const void*)0x5678;
@@ -2922,9 +2922,135 @@ static void testOpenGL() {
 			gHillShadowEpoch = 0; gHillShadowBlock = NULL; gHillShadowSq = 0;
 			printf("  hill shadow default=%.2f noDrift=%d map=%d sq=%d cmd=%d\n",
 				defHs, (int)noRebuildOnDrift, (int)rebuildOnMap, (int)rebuildOnSq, (int)rebuildOnSunCmd);
-			check(defaultOff && noRebuildOnDrift && rebuildOnMap && rebuildOnSq && rebuildOnSunCmd,
-				"hill shadows default to 0 (off) and rebuild only on map, square size, or SetSunDir change");
+			check(defaultVal && noRebuildOnDrift && rebuildOnMap && rebuildOnSq && rebuildOnSunCmd,
+				"hill shadows default to 0.3 and rebuild only on map, square size, or SetSunDir change");
 		}
+	}
+
+	// Item 3 checks: per-pixel point light mid-triangle, luminance-neutral sky fill, rim default off (and works on),
+	// and SetShapeLight(0) / lightMode=2 stock vertex parity.
+	{
+		check(ensureGLReady() && gLocShapeLightMode >= 0 && gLocShapeLightMask >= 0 &&
+			gLocShapeSkyFill >= 0 && gLocShapeSkyAmbTint >= 0 && gLocShapeRim >= 0,
+			"GL ready and per-pixel shape light uniforms present");
+		glViewport(0, 0, 128, 128);
+		glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(-10, 10, -10, 10, -10, 10);
+		glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+		glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_FOG);
+		GLuint tW = 0;
+		glGenTextures(1, &tW);
+		const unsigned char white[4] = { 255, 255, 255, 255 };
+		glfn.glActiveTexture(GL_TEXTURE0); glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, tW);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glfn.glActiveTexture(GL_TEXTURE1); glDisable(GL_TEXTURE_2D);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL);
+		glColorMaterial(GL_FRONT, GL_AMBIENT_AND_DIFFUSE);
+		glDisable(GL_LIGHT0); glEnable(GL_LIGHT1);
+		const GLfloat amb0[4] = { 0.1f, 0.1f, 0.1f, 1.0f };
+		glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb0);
+		const GLfloat pPos[4] = { 0.0f, 0.0f, 1.5f, 1.0f };
+		const GLfloat pDiff[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		const GLfloat pAmb[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		glLightfv(GL_LIGHT1, GL_POSITION, pPos);
+		glLightfv(GL_LIGHT1, GL_DIFFUSE, pDiff);
+		glLightfv(GL_LIGHT1, GL_AMBIENT, pAmb);
+		glLightf(GL_LIGHT1, GL_CONSTANT_ATTENUATION, 1.0f);
+		glLightf(GL_LIGHT1, GL_LINEAR_ATTENUATION, 0.0f);
+		glLightf(GL_LIGHT1, GL_QUADRATIC_ATTENUATION, 0.25f);
+		glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+		char surf[0x300] = {};
+		float* fog = (float*)(surf + 0x28);
+		fog[0] = 1000.0f; fog[1] = 2000.0f; fog[2] = 0.5f; fog[3] = 0.5f; fog[4] = 0.5f;
+		*(int*)(surf + 0x23c) = 8;
+		*(int*)(surf + 0x284 + 4) = 1;
+		// Keep gViewRot = identity (eye up = +Z) and fresh gViewTick.
+		memset(gViewRot, 0, sizeof(gViewRot));
+		gViewRot[0] = gViewRot[4] = gViewRot[8] = 1.0f;
+		QueryPerformanceFrequency(&gSkySnapFreq);
+		QueryPerformanceCounter(&gViewTick);
+
+		auto drawQuadAt = [&](int mode, int mask, float nx, float ny, float nz, unsigned char pxC[3], unsigned char pxE[3]) {
+			glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+			StructFogState st;
+			const bool ok = beginStructureFog(surf, st, false, false, true, false, mode, mask);
+			glBegin(GL_QUADS);
+			glNormal3f(nx, ny, nz); glTexCoord2f(0, 0); glVertex3f(-10, -10, 0);
+			glNormal3f(nx, ny, nz); glTexCoord2f(1, 0); glVertex3f( 10, -10, 0);
+			glNormal3f(nx, ny, nz); glTexCoord2f(1, 1); glVertex3f( 10,  10, 0);
+			glNormal3f(nx, ny, nz); glTexCoord2f(0, 1); glVertex3f(-10,  10, 0);
+			glEnd();
+			if (ok) endStructureFog(st);
+			unsigned char rgba[4] = {};
+			glReadPixels(64, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+			pxC[0] = rgba[0]; pxC[1] = rgba[1]; pxC[2] = rgba[2];
+			glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+			pxE[0] = rgba[0]; pxE[1] = rgba[1]; pxE[2] = rgba[2];
+			return ok;
+		};
+
+		unsigned char pxC[3] = {}, pxE[3] = {}, pxVc[3] = {}, pxVe[3] = {};
+		const bool ok = drawQuadAt(1, 2, 0, 0, 1, pxC, pxE);
+		drawQuadAt(2, 2, 0, 0, 1, pxVc, pxVe);
+		printf("  shape point light mid-quad: ok=%d perPixel=(%u vs corner %u, d=%d) vertex=(%u vs %u)\n",
+			(int)ok, pxC[0], pxE[0], (int)pxC[0] - (int)pxE[0], pxVc[0], pxVe[0]);
+		check(ok && (int)pxC[0] > (int)pxE[0] + 100 && abs((int)pxVc[0] - (int)pxVe[0]) <= 2,
+			"Shape per-pixel light: close point light illuminates mid-triangle far brighter than corners");
+
+		// Sky fill luminance neutrality & hemisphere tinting under pure ambient (cool blue sky tint).
+		{
+			glDisable(GL_LIGHT1);
+			const GLfloat ambSky[4] = { 0.40f, 0.40f, 0.40f, 1.0f };
+			glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambSky);
+			gViewRot[6] = 0.0f; gViewRot[7] = 1.0f; gViewRot[8] = 0.0f; // eye up = +Y
+			SkyLightingInfo li = {};
+			li.size = sizeof(li); li.active = 1; li.weight = 1.0f; li.hasMapLight = 1;
+			li.sunDir[2] = 1.0f;
+			li.sunColor[0] = li.sunColor[1] = li.sunColor[2] = 0.7f;
+			li.ambientColor[0] = 0.10f; li.ambientColor[1] = 0.25f; li.ambientColor[2] = 0.45f;
+			li.mapSunColor[0] = li.mapSunColor[1] = li.mapSunColor[2] = 0.7f;
+			li.mapAmbientColor[0] = li.mapAmbientColor[1] = li.mapAmbientColor[2] = 0.25f;
+			applySkyLightingInfo(li, true);
+			gShapeSkyFill = 1.0f; gShapeRim = 0.0f;
+			unsigned char upC[3] = {}, upE[3] = {}, dnC[3] = {}, dnE[3] = {}, stC[3] = {}, stE[3] = {};
+			drawQuadAt(1, 0, 0, 1, 0, upC, upE);
+			drawQuadAt(1, 0, 0, -1, 0, dnC, dnE);
+			drawQuadAt(2, 0, 0, 1, 0, stC, stE);
+			auto lumOf = [](const unsigned char p[3]) { return 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]; };
+			const float lUp = lumOf(upC), lDn = lumOf(dnC), lStock = lumOf(stC);
+			const float lMean = 0.5f * (lUp + lDn);
+			printf("  shape sky fill: up=(%u,%u,%u lum=%.1f) dn=(%u,%u,%u lum=%.1f) mean=%.1f stock=%.1f\n",
+				upC[0], upC[1], upC[2], lUp, dnC[0], dnC[1], dnC[2], lDn, lMean, lStock);
+			check(lUp > lDn + 15.0f && upC[2] > upC[0] && fabsf(lMean - lStock) <= 2.5f,
+				"Shape sky fill: top gets sky tint, spherical mean luminance matches stock");
+			applySkyLightingInfo(SkyLightingInfo{}, false);
+		}
+
+		// Rim light: default off (0.0), and brightens grazing normal when turned on.
+		{
+			resetToDefaults();
+			const bool defOff = (gShapeRim == 0.0f && gShapeLight && fabsf(gShapeSkyFill - 1.0f) < 1e-4f);
+			gViewRot[6] = 0.0f; gViewRot[7] = 1.0f; gViewRot[8] = 0.0f;
+			const GLfloat ambRim[4] = { 0.30f, 0.30f, 0.30f, 1.0f };
+			glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambRim);
+			unsigned char r0[3] = {}, r0e[3] = {}, r1[3] = {}, r1e[3] = {};
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-1, 1, -1, 1, 1, 100);
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity(); glTranslatef(0, 0, -5);
+			gShapeRim = 0.0f;
+			drawQuadAt(1, 0, 1, 0, 0.05f, r0, r0e); // grazing normal perpendicular to view -Z
+			gShapeRim = 1.0f;
+			drawQuadAt(1, 0, 1, 0, 0.05f, r1, r1e);
+			gShapeRim = 0.0f;
+			printf("  shape rim: defaultOff=%d off=%u on=%u\n", (int)defOff, r0[0], r1[0]);
+			check(defOff && (int)r1[0] > (int)r0[0] + 25 && glGetError() == GL_NO_ERROR,
+				"Shape rim light: off by default and brightens grazing edges when enabled");
+		}
+		glDisable(GL_LIGHT1); glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING);
+		glDeleteTextures(1, &tW);
+		gViewTick.QuadPart = 0;
 	}
 
 	releaseGLResources();
