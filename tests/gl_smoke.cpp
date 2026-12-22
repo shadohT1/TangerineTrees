@@ -246,6 +246,7 @@ static void testLogic() {
 			{"sunshafts", cmdSetSunShafts, "1", "0.25", "0.2505", true},
 			{"aobias", cmdSetAoBias, "0.9", "0.5", "0.5005", false},
 			{"bounce", cmdSetBounce, "2", "0", "0.5005", false},
+			{"reflect", cmdSetReflect, "2", "0", "0.5005", false},
 		};
 		resetToDefaults();
 		for (const auto& c : controls) {
@@ -1119,6 +1120,26 @@ static void testOpenGL() {
 			px[(64 * 128 + 32) * 4 + 1], px[(64 * 128 + 32) * 4 + 2], blendedRgb[0], blendedRgb[1], blendedRgb[2]);
 		check(markLate <= 1 && markLateBlend == 255 && lateRgb && glGetError() == GL_NO_ERROR,
 			"Bloom mark per batch: follows the batch's own blend, not the state left before the building");
+		// Metal (materials.csv, metal 1, roughness 6/15) marks 235 + 6, only with reflections on and only as an unblended
+		// batch, at the same colour; a glow core keeps its bloom mark; painted steel (metal 0) marks nothing.
+		{
+			const float bloomNow = gBloom;
+			auto alphaOf = [&](float code, float bloom, float reflect, bool blend, uint8_t* rgb) {
+				gMatCode[0] = code; ++gMatVersion;
+				gBloom = bloom; gReflect = reflect;
+				const int a = drawBatch(false, blend);
+				memcpy(rgb, &px[(64 * 128 + 32) * 4], 3);
+				return a;
+			};
+			uint8_t offRgb[3], onRgb[3], rgb[3];
+			const int metalOff = alphaOf(246.0f, 0.0f, 0.0f, false, offRgb), metalOn = alphaOf(246.0f, 0.0f, 1.0f, false, onRgb);
+			const int metalBlend = alphaOf(246.0f, 0.0f, 1.0f, true, rgb), paint = alphaOf(6.0f, 0.0f, 1.0f, false, rgb);
+			const int glowCore = alphaOf(246.0f, 1.0f, 1.0f, false, rgb);
+			alphaOf(0.0f, bloomNow, 0.0f, false, rgb);
+			printf("  metal mark alpha: off %d, on %d, blended %d, painted %d, glow core %d\n", metalOff, metalOn, metalBlend, paint, glowCore);
+			check(metalOff == 255 && metalOn == 241 && metalBlend == 255 && paint == 255 && glowCore <= 1 &&
+				memcmp(offRgb, onRgb, 3) == 0, "Metal mark: only with reflections on, only unblended metal, colour unchanged, bloom's mark kept");
+		}
 
 		// Sun-facing relief: a wall facing the camera (identity camera, so world = eye), u running across it, height
 		// rising along u at full slope, under a white lightmap. The map's sun comes in through the planet globals. The
@@ -1240,15 +1261,18 @@ static void testOpenGL() {
 			// Lamps: no map sun (indoors), the same metal wall under a lightmap that brightens across it (4 texels,
 			// 60..180 along u) catches a highlight from the lamp it points to; under an even lightmap of the same
 			// mean brightness, or with SetBuildingLamps(0), none. Read in debug view 3 (the shine alone).
-			typedef void(APIENTRY * MultiTexCoord2f)(GLenum, GLfloat, GLfloat);
-			const MultiTexCoord2f multiTexCoord2f = (MultiTexCoord2f)wglGetProcAddress("glMultiTexCoord2f");
+			typedef void(APIENTRY * ClientActiveTexture)(GLenum);
+			const ClientActiveTexture clientActiveTexture =
+				(ClientActiveTexture)wglGetProcAddress("glClientActiveTexture");
 			GLuint lampTex = 0;
 			GLint keepLight = 0;
 			glGetIntegerv(GL_TEXTURE_BINDING_2D, &keepLight); // unit 1 is active here
 			glGenTextures(1, &lampTex);
-			auto lampGlint = [&](const unsigned char* lightmap) {
+			// texels, first, last: the wall covers this part of a wider sheet, drawn as the engine does, from arrays.
+			auto lampGlint = [&](const unsigned char* lightmap, int texels = 4, float first = 0.0f, float last = 1.0f,
+				bool box = true) {
 				glBindTexture(GL_TEXTURE_2D, lampTex);
-				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, lightmap);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, texels, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, lightmap);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1257,16 +1281,32 @@ static void testOpenGL() {
 				int best = -1;
 				QueryPerformanceCounter(&gViewTick);
 				fog[0] = 1000.0f; fog[1] = 2000.0f;
-				if (multiTexCoord2f && beginStructureFog(surf, st, true, true)) {
-					glDisableClientState(GL_VERTEX_ARRAY);
-					glBegin(GL_QUADS);
-					for (int i = 0; i < 4; ++i) {
-						glTexCoord2f(verts[i][0] / 64.0f, verts[i][1] / 64.0f);
-						multiTexCoord2f(GL_TEXTURE1, verts[i][0] / 64.0f, 0.5f);
-						glVertex3f(verts[i][0], verts[i][1], verts[i][2]);
+				if (clientActiveTexture && beginStructureFog(surf, st, true, true)) {
+					float light[8][2];
+					for (int i = 0; i < 8; ++i) { // a second wall elsewhere in the sheet must not widen the first's part
+						light[i][0] = i < 4 ? first + (last - first) * verts[i][0] / 64.0f : i / 8.0f;
+						light[i][1] = 0.5f;
 					}
-					glEnd();
-					glEnableClientState(GL_VERTEX_ARRAY);
+					int tris[12] = { 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7 };
+					const int idx[5] = { 12, 12, 0, 0, (int)tris }, vtx[5] = { 8 };
+					const int uvs[10] = { 8, 8, 0, 0, 0, 8, 8, 0, 0, (int)light };
+					float base[4][2];
+					for (int i = 0; i < 4; ++i) {
+						base[i][0] = verts[i][0] / 64.0f;
+						base[i][1] = verts[i][1] / 64.0f;
+					}
+					glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT);
+					glVertexPointer(3, GL_FLOAT, 16, verts);
+					clientActiveTexture(GL_TEXTURE0);
+					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+					glTexCoordPointer(2, GL_FLOAT, 0, base);
+					clientActiveTexture(GL_TEXTURE1);
+					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+					glTexCoordPointer(2, GL_FLOAT, 0, light);
+					const bool boxed = box && beginLightBox(4, idx, vtx, uvs);
+					glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, tris);
+					if (boxed) endLightBox();
+					glPopClientAttrib();
 					endStructureFog(st);
 					glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
 					for (int x = 0; x < 128; ++x) best = (std::max)(best, (int)px[(64 * 128 + x) * 4]);
@@ -1295,6 +1335,31 @@ static void testOpenGL() {
 			gBldLamps = false;
 			const int lampOff = lampGlint(ramp);
 			gBldLamps = true;
+			// The engine packs walls' lightmaps side by side. A wall (texels 2 to 5, centre to centre) between a bright and
+			// a dark one shines exactly as it does alone; without its own edges given, the neighbours read as lamps.
+			auto packedRow = [&](const unsigned char* wall, bool box, int* row) {
+				unsigned char sheet[32];
+				memset(sheet, 240, 8);
+				memcpy(sheet + 8, wall, 16);
+				memset(sheet + 24, 20, 8);
+				const int best = lampGlint(sheet, 8, 2.5f / 8.0f, 5.5f / 8.0f, box);
+				for (int x = 0; x < 128; ++x) row[x] = px[(64 * 128 + x) * 4];
+				return best;
+			};
+			int row[128], packedOff = 0;
+			const int evenLoose = packedRow(even, false, row), evenPacked = packedRow(even, true, row);
+			for (const unsigned char* wall : { peak, ramp }) {
+				packedRow(wall, true, row);
+				lampGlint(wall, 4, 0.5f / 4.0f, 3.5f / 4.0f);
+				for (int x = 0; x < 128; ++x) packedOff = (std::max)(packedOff, abs(row[x] - px[(64 * 128 + x) * 4]));
+			}
+			GLint boxOn = 1;
+			typedef void(APIENTRY * GetVertexAttribiv)(GLuint, GLenum, GLint*);
+			((GetVertexAttribiv)wglGetProcAddress("glGetVertexAttribiv"))(7, 0x8622 /* ARRAY_ENABLED */, &boxOn);
+			printf("  lamp shine packed between other walls: even %d (edges not given %d), peak and ramp off by %d\n",
+				evenPacked, evenLoose, packedOff);
+			check(evenLoose >= 20 && evenPacked <= 1 && packedOff <= 1 && !boxOn,
+				"Building lamps: a wall's highlight ignores the next wall's lightmap, and the array is switched off again");
 			glBindTexture(GL_TEXTURE_2D, (GLuint)keepLight);
 			glDeleteTextures(1, &lampTex);
 			printf("  lamp shine (debug view, brightest red in a row): sloped lightmap %d, even %d, lamps off %d\n", lampRamp,
@@ -2884,6 +2949,236 @@ static void testOpenGL() {
 			glMatrixMode(GL_PROJECTION); glLoadIdentity();
 		}
 		gBounce = 0.0f;
+		// Reflections: a metal floor (marked as the building shader does) before a red wall across the left half, no terrain
+		// hook. The floor mirrors the wall and a blue card; the wall, open floor, sky and alpha stay; smoke is not mirrored
+		// and hides what is under it; a metal-looking alpha on a shape or with no building mark does nothing.
+		{
+			const float sunWas = gSunShadow;
+			const int contactWas = gContactMask;
+			gSunShadow = 0.0f; gContactMask = 0;
+			enum { CARD = 1, SMOKE = 2, SHAPE = 4, DIM = 8, GOLD = 16 };
+			auto room = [&](int with) {
+				const float light = with & DIM ? 0.06f : 1.0f;
+				glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 100.0);
+				glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+				glClearColor(0.4f, 0.5f, 0.6f, 1.0f);
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				glEnable(GL_DEPTH_TEST);
+				captureBounceView("test");
+				{
+					BldStencil mark(!(with & SHAPE));
+					glColor4f(0.4f * light, 0.4f * light, 0.4f * light, 240.0f / 255.0f);
+					if (with & GOLD) glColor4f(0.52f, 0.36f, 0.19f, 240.0f / 255.0f);
+					quad(-10.0f, -1.0f, -0.5f, 40.0f, -1.0f, -40.0f);
+					glColor4f(0.9f * light, 0.15f * light, 0.15f * light, 1.0f);
+					if (with & GOLD) glColor4f(0.52f, 0.36f, 0.19f, 1.0f);
+					quad(-10.0f, -1.0f, -4.0f, 0.0f, 3.0f, -4.0f);
+				}
+				if (with & CARD) {
+					BldStencil shape(false);
+					glColor4f(0.1f, 0.1f, 1.0f, 1.0f);
+					quad(-1.6f, -1.0f, -3.0f, -0.6f, 0.4f, -3.0f);
+				}
+				if (with & SMOKE) {
+					noteSeeThrough(clearImage);
+					glDepthMask(GL_FALSE); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+					glColor4f(0.0f, 1.0f, 0.0f, 0.8f);
+					quad(-10.0f, -0.5f, -3.9f, 0.0f, 3.0f, -3.9f);
+					glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+				}
+				glMatrixMode(GL_PROJECTION); glLoadIdentity();
+				glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			};
+			auto shot = [&](uint8_t* px, int with, float reflect) {
+				gReflect = reflect;
+				room(with); applyFxaa(0, 0, 128, 128); grab(px);
+			};
+			const GLint maskW = gBldMaskW;
+			gReflect = 0.0f; gReflectDebug = 0;
+			room(CARD | SMOKE);
+			const bool untouched = !gBounceView && !gBounceClean && !gBldMaskFrame;
+			grab(off); applyFxaa(0, 0, 128, 128); grab(on);
+			check(untouched && gBldMaskW == maskW && memcmp(off, on, sizeof(off)) == 0,
+				"Reflections at 0: nothing marked, captured or drawn; the frame is unchanged");
+			gReflect = 1.0f;
+			ensureBounce();
+			room(0); grab(off);
+			// Every unit the passes use holds a texture and a sampler of its own, and a building is marked in the stencil.
+			GLuint held2[6] = { 0x5454FFE2u, 0x5454FFE3u, 0x5454FFE4u, 0x5454FFE5u, 0x5454FFE6u, 0x5454FFE7u }, smp2[6] = {};
+			if (glfn.hasSamplers) genSamplers(6, smp2);
+			for (int i = 0; i < 6; ++i) {
+				glfn.glActiveTexture(GL_TEXTURE2 + i);
+				glBindTexture(GL_TEXTURE_2D, held2[i]);
+				if (glfn.hasSamplers) glfn.glBindSampler(2 + i, smp2[i]);
+			}
+			glfn.glActiveTexture(GL_TEXTURE4);
+			glfn.glUseProgram(gTerrainProg);
+			glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_SRC_COLOR);
+			glEnable(GL_STENCIL_TEST); glStencilFunc(GL_LESS, 3, 0x7f); glStencilMask(0x55);
+			while (glGetError() != GL_NO_ERROR) {}
+			applyFxaa(0, 0, 128, 128);
+			const GLenum err2 = glGetError();
+			GLint prog2 = 0, act2 = 0, vp2[4] = {}, draw2 = -1, read2 = -1, dst2 = 0, func2 = 0, smask2 = 0;
+			glGetIntegerv(GL_CURRENT_PROGRAM, &prog2); glGetIntegerv(GL_ACTIVE_TEXTURE, &act2);
+			glGetIntegerv(GL_VIEWPORT, vp2); glGetIntegerv(GL_BLEND_DST, &dst2);
+			glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw2); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read2);
+			glGetIntegerv(GL_STENCIL_FUNC, &func2); glGetIntegerv(GL_STENCIL_WRITEMASK, &smask2);
+			glGetBooleanv(GL_COLOR_WRITEMASK, mask); glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+			bool same2 = true;
+			for (int i = 0; i < 6; ++i) {
+				GLint tex = 0, smp = 0;
+				glfn.glActiveTexture(GL_TEXTURE2 + i);
+				glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+				if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &smp); glfn.glBindSampler(2 + i, 0); }
+				same2 = same2 && tex == (GLint)held2[i] && smp == (GLint)smp2[i];
+				glBindTexture(GL_TEXTURE_2D, 0);
+			}
+			if (glfn.hasSamplers) delSamplers(6, smp2);
+			glDeleteTextures(6, held2);
+			check(err2 == GL_NO_ERROR && prog2 == (GLint)gTerrainProg && act2 == GL_TEXTURE4 && same2 && draw2 == 0 && read2 == 0 &&
+				vp2[0] == 0 && vp2[2] == 128 && vp2[3] == 128 && dst2 == GL_SRC_COLOR && glIsEnabled(GL_BLEND) && func2 == GL_LESS &&
+				(smask2 & 0xff) == 0x55 && glIsEnabled(GL_STENCIL_TEST) && glIsEnabled(GL_DEPTH_TEST) && mask[0] && mask[3] && depthMask,
+				"Reflections: program, units 2 to 7 with their samplers, blend, stencil, masks, framebuffers and viewport restored");
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glfn.glUseProgram(0);
+			glDisable(GL_BLEND); glDisable(GL_STENCIL_TEST); glStencilMask(~0u);
+			grab(on);
+			bool alphaKept = true;
+			for (int i = 0; i < 128 * 128; ++i) alphaKept = alphaKept && on[i * 4 + 3] == off[i * 4 + 3];
+			auto lean = [&](const uint8_t* px, int x, int y, int c) { return at(px, x, y, c) - at(px, x, y, 1); }; // over green
+			// The wall meets the floor at row 48; row 36 of column 40 is the floor 2.3 m away, mirroring the wall's lower part.
+			printf("  reflections: floor before the red wall %d,%d,%d (stock %d,%d,%d), open floor %d,%d,%d\n", at(on, 40, 36, 0),
+				at(on, 40, 36, 1), at(on, 40, 36, 2), at(off, 40, 36, 0), at(off, 40, 36, 1), at(off, 40, 36, 2),
+				at(on, 120, 30, 0), at(on, 120, 30, 1), at(on, 120, 30, 2));
+			check(lean(on, 40, 36, 0) >= 20 && alphaKept, "Reflections: without any terrain drawn, metal before a red wall mirrors it; alpha kept");
+			check(memcmp(&on[(30 * 128 + 120) * 4], &off[(30 * 128 + 120) * 4], 4) == 0 && memcmp(&on[(100 * 128 + 120) * 4],
+				&off[(100 * 128 + 120) * 4], 4) == 0 && memcmp(&on[(70 * 128 + 30) * 4], &off[(70 * 128 + 30) * 4], 4) == 0,
+				"Reflections: metal with nothing to mirror, the sky and the wall are unchanged");
+			shot(other, CARD, 1.0f);
+			printf("  reflections: blue on the floor before the card %d (without it %d)\n", lean(other, 42, 36, 2), lean(on, 42, 36, 2));
+			check(lean(other, 42, 36, 2) >= 20, "Reflections: a figure shows in the floor before it");
+			room(SMOKE); applyFxaa(0, 0, 128, 128); grab(dbg);
+			int smoky = 0;
+			for (int y = 20; y < 44; ++y) for (int x = 8; x < 60; ++x) smoky = (std::max)(smoky, at(dbg, x, y, 1) - at(on, x, y, 1));
+			printf("  reflections: green from the smoke %d\n", smoky);
+			check(smoky <= 2, "Reflections: smoke in front of the wall is not mirrored");
+			shot(dbg, SHAPE, 1.0f);
+			room(SHAPE); grab(other); discardPostView();
+			check(memcmp(dbg, other, sizeof(dbg)) == 0, "Reflections: the same alpha on a shape, not a building, reflects nothing");
+			shot(dbg, DIM, 2.0f);
+			room(DIM); grab(other); discardPostView();
+			float most = 0.0f;
+			for (int i = 0; i < 128 * 128; ++i) most = (std::max)(most, luma(dbg, i) - 1.4f * luma(other, i));
+			printf("  reflections: in a dark room, at most %.1f above 1.4 times a pixel's brightness\n", most);
+			check(most <= 1.0f, "Reflections: at full strength a dark room stays dark");
+			// Gold beside gold stays that gold: multiplying the two colours once turned the corners of a gold room orange.
+			float worst[3] = {};
+			for (int i = 0; i < 3; ++i) {
+				gBounce = i == 1 ? 0.0f : 2.0f;
+				shot(dbg, GOLD, i == 0 ? 0.0f : 1.0f);
+				for (int y = 20; y < 60; ++y) for (int x = 8; x < 60; ++x)
+					worst[i] = (std::max)(worst[i], (float)at(dbg, x, y, 0) / (float)(std::max)(1, at(dbg, x, y, 2)));
+			}
+			gBounce = 0.0f;
+			printf("  gold corner, most red over blue: light bounce %.2f, reflections %.2f, both %.2f (stock %.2f)\n", worst[0], worst[1], worst[2], 0.52f / 0.19f);
+			check(worst[0] < 3.0f && worst[1] < 3.0f && worst[2] < 3.0f, "Light bounce and reflections: a gold corner stays gold, not orange");
+			shot(other, 0, 1.0f);
+			gReflectDebug = 1;
+			shot(dbg, 0, 1.0f);
+			gReflectDebug = 0;
+			check(lean(dbg, 40, 36, 0) >= 20 && at(dbg, 120, 100, 0) == 0 && at(dbg, 120, 30, 1) == 0 && at(dbg, 30, 70, 0) == 0,
+				"Reflections debug view: what they change alone, black elsewhere");
+			gBounce = 1.0f;
+			shot(dbg, 0, 1.0f);
+			gBounce = 0.0f;
+			check(lean(dbg, 40, 36, 0) >= 20 && glGetError() == GL_NO_ERROR, "Reflections with the light bounce: both run");
+			int panel[0x200 / sizeof(int)] = {};
+			panel[0x1f8 / sizeof(int)] = panel[0x1fc / sizeof(int)] = 128;
+			gReflect = 1.0f;
+			room(0); postBeforeHud(panel); grab(dbg);
+			check(memcmp(dbg, other, sizeof(dbg)) == 0 && !gBldMaskFrame, "Reflections: the HUD hook runs them with all else off");
+			// Turning, at game size: a hall with a metal floor, a red wall, a white door and a thin blue figure. The camera pans
+			// a quarter of a degree a frame until all of them have left the screen. Points fixed on the floor are followed:
+			// what each reflects may drift, but never jump from one frame to the next.
+			{
+				const int FW = 960, FH = 540;
+				GLuint fbo = 0, tex[2] = {};
+				glGenTextures(2, tex);
+				for (int i = 0; i < 2; ++i) {
+					glBindTexture(GL_TEXTURE_2D, tex[i]);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+					glTexImage2D(GL_TEXTURE_2D, 0, i ? GL_DEPTH24_STENCIL8 : GL_RGBA8, FW, FH, 0, i ? GL_DEPTH_STENCIL : GL_RGBA,
+						i ? GL_UNSIGNED_INT_24_8 : GL_UNSIGNED_BYTE, NULL);
+				}
+				glBindTexture(GL_TEXTURE_2D, 0);
+				glfn.glGenFramebuffers(1, &fbo);
+				glfn.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+				glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
+				glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x821A /* GL_DEPTH_STENCIL_ATTACHMENT */, GL_TEXTURE_2D, tex[1], 0);
+				glViewport(0, 0, FW, FH);
+				std::vector<uint8_t> frame((size_t)FW * FH * 4);
+				auto hall = [&](float yaw) {
+					glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.05625, 0.05625, 0.1, 300.0);
+					glMatrixMode(GL_MODELVIEW); glLoadIdentity(); glRotatef(yaw, 0.0f, 1.0f, 0.0f);
+					glClearColor(0.4f, 0.5f, 0.6f, 1.0f);
+					glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+					glEnable(GL_DEPTH_TEST);
+					captureBounceView("test");
+					{
+						BldStencil mark(true);
+						glColor4f(0.4f, 0.4f, 0.4f, 240.0f / 255.0f);
+						quad(-30.0f, -1.8f, 20.0f, 30.0f, -1.8f, -10.0f);
+						glColor4f(0.6f, 0.15f, 0.15f, 1.0f);
+						quad(-30.0f, -1.8f, -10.0f, 30.0f, 4.0f, -10.0f);
+						glColor4f(0.9f, 0.9f, 0.9f, 1.0f);
+						quad(-1.0f, -1.8f, -9.95f, 1.0f, 1.0f, -9.95f);
+					}
+					BldStencil shape(false);
+					glColor4f(0.15f, 0.2f, 0.8f, 1.0f);
+					quad(1.8f, -1.8f, -7.0f, 2.3f, 0.2f, -7.0f);
+				};
+				gReflect = 1.0f;
+				const int POINTS = 48;
+				uint8_t before[POINTS][3] = {};
+				bool seen[POINTS] = {};
+				int jump = 0, followed = 0, moved = 0;
+				for (int f = 0; f <= 240; ++f) {
+					const float yaw = f * 0.25f;
+					hall(yaw);
+					applyFxaa(0, 0, FW, FH);
+					glReadPixels(0, 0, FW, FH, GL_RGBA, GL_UNSIGNED_BYTE, frame.data());
+					const float a = yaw * 3.14159265f / 180.0f;
+					for (int i = 0; i < POINTS; ++i) { // on the floor from 4 to 8 m ahead, 3 m to either side
+						const float wx = -3.0f + 6.0f * (float)(i % 12) / 11.0f, wz = -4.0f - 4.0f * (float)(i / 12) / 3.0f;
+						const float ex = cosf(a) * wx + sinf(a) * wz, ez = -sinf(a) * wx + cosf(a) * wz;
+						const int sx = ez < -0.5f ? (int)((ex / -ez * 0.5f + 0.5f) * FW) : -1;
+						const int sy = ez < -0.5f ? (int)((-1.8f / -ez / 0.5625f * 0.5f + 0.5f) * FH) : -1;
+						const bool in = sx >= 2 && sx < FW - 2 && sy >= 2 && sy < FH - 2;
+						if (in) {
+							const uint8_t* c = &frame[((size_t)sy * FW + sx) * 4];
+							const bool floor = c[0] < 200 || c[2] < 200;
+							int step = 0;
+							if (seen[i]) for (int k = 0; k < 3; ++k) step = (std::max)(step, abs((int)c[k] - before[i][k]));
+							if (seen[i] && floor) { ++followed; jump = (std::max)(jump, step); moved += step > 0; }
+							memcpy(before[i], c, 3);
+						}
+						seen[i] = in;
+					}
+				}
+				// 13 now; 23 with the surfaces' facing kept in 8 bits, which made mirrored edges wobble.
+				printf("  reflections while turning: %d steps followed, %d changed, largest change %d\n", followed, moved, jump);
+				check(followed > 2000 && moved > 200 && jump <= 16,
+					"Reflections while turning: what a point on the floor mirrors drifts, it does not pop");
+				glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+				glfn.glDeleteFramebuffers(1, &fbo);
+				glDeleteTextures(2, tex);
+				glViewport(0, 0, 128, 128);
+				glMatrixMode(GL_PROJECTION); glLoadIdentity();
+				glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			}
+			gReflect = 0.0f;
+			gSunShadow = sunWas; gContactMask = contactWas;
+		}
 		glDisable(GL_DEPTH_TEST);
 		glfn.glActiveTexture(GL_TEXTURE0);
 		gFxaa = fxaaWas; gSharpen = sharpenWas; gBloom = bloomWas; gLastTrsVisDist = visWas;
