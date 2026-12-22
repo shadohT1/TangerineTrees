@@ -12,7 +12,7 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 
 For the highest visual quality, choose **Terrain → Preset → quality (8 of 8)** or run `TangerineTrees::Preset("quality");`. Close the menu or run `TangerineTrees::Save();` to keep it. The startup default remains `balanced`.
 
-Quality uses full-resolution textures, up to 16× anisotropic filtering, building and shape lighting, FXAA, 60% ambient occlusion, 40% sun and hill shadows, and a 20% tone curve. These effects can cost frame time. Your colour grade, soft particles and per-effect bloom settings stay intact. Cycling out of Quality restores the shared lighting and post-processing settings from before you selected it in that session.
+Quality uses full-resolution textures, up to 16× anisotropic filtering, building and shape lighting, FXAA, 60% ambient occlusion, 40% sun and hill shadows, 100% light bounce, 75% reflections, and a 20% tone curve. These effects can cost frame time. Your colour grade, soft particles and per-effect bloom settings stay intact. Cycling out of Quality restores the shared lighting and post-processing settings from before you selected it in that session.
 
 Copy `config\Modules\TerrainPicker.acs.cs` into your Tribes `config\Modules\` folder, and the `config\libs\` folder into `config\libs\`. It needs a config with LastHope's `Core\Hud.cs`.
 
