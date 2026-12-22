@@ -640,10 +640,13 @@ function TerrainPicker::MakeWindow() {
 	// the - box: minimizing shows every control again, so the tab is put back after
 	%c = Control::getId("TerrainPickerWinTabBtn");
 	%c.consoleCommand = "TerrainPicker::Minimize();";
-	// Hud.cs calls a HUD's sleep function when the play screen closes: close the menu with it
+	// Hud.cs calls a HUD's sleep function when the play screen closes: close the menu with it.
+	// It restores saved positions when the play screen opens, before this window is made: do it here.
 	for (%h = 0; %h < $Hud::Count; %h++)
-		if ($Hud::Huds[%h, name] == "TerrainPickerWin")
+		if ($Hud::Huds[%h, name] == "TerrainPickerWin") {
 			$Hud::Huds[%h, sleep] = "TerrainPicker::Close";
+			Hud::Restore(%h);
+		}
 	%h = $TerrainPicker::WinH;
 	// The flat style (the same as the sky menu's): the panel's own frame pieces are refilled, not replaced.
 	// The outline becomes the whole window in the header colour; the title box and the - and x boxes lose their
