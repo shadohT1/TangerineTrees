@@ -2574,7 +2574,7 @@ static void testOpenGL() {
 		for (int u = 7; u >= 0; --u) { glfn.glActiveTexture(GL_TEXTURE0 + u); glDisable(GL_TEXTURE_2D); }
 		glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glDisable(GL_FOG); glDisable(GL_ALPHA_TEST); glDisable(GL_CULL_FACE);
 		glViewport(0, 0, 128, 128);
-		auto scene = [&]() {
+		auto scene = [&](bool indoor = false) {
 			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 100.0);
 			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
 			glClearColor(0.4f, 0.5f, 0.6f, 0.5f);
@@ -2588,7 +2588,7 @@ static void testOpenGL() {
 			glVertex3f(-10.0f, -1.0f, -0.5f); glVertex3f(40.0f, -1.0f, -0.5f); glVertex3f(40.0f, -1.0f, -40.0f); glVertex3f(-10.0f, -1.0f, -40.0f);
 			glVertex3f(-10.0f, -1.0f, -2.0f); glVertex3f(0.0f, -1.0f, -2.0f); glVertex3f(0.0f, 3.0f, -2.0f); glVertex3f(-10.0f, 3.0f, -2.0f);
 			glEnd();
-			captureAoView();
+			indoor ? captureAoIndoor() : captureAoView();
 			glMatrixMode(GL_PROJECTION); glLoadIdentity();
 			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
 		};
@@ -2665,6 +2665,31 @@ static void testOpenGL() {
 		gSunShadow = 0.5f;
 		scene(); applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, noSun);
 		gPlanetShadowDir = awayFromSun; gPlanetShadows = &shadowsOn;
+		// Deep inside a base only buildings are drawn: the same occlusion as with terrain in view, and no sun shadow.
+		{
+			static uint8_t in[128 * 128 * 4];
+			gAo = 1.0f;
+			scene(true); applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, in);
+			const bool sameAsOutside = memcmp(in, on, sizeof(in)) == 0 && !gAoIndoor && !gAoProjValid;
+			applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, dbg);
+			const bool once = memcmp(in, dbg, sizeof(in)) == 0;
+			scene(true); // terrain after the building takes over; a building after terrain leaves its view and drop alone
+			const bool first = gAoIndoor && !gAoProjValid;
+			gAoProjValid = true; gAoIndoor = false; gGroundDrop = 0.3f;
+			captureAoIndoor();
+			const bool terrainKept = !gAoIndoor && gAoProjValid && gGroundDrop == 0.3f;
+			gAoIndoor = true;
+			discardPostView();
+			const bool discarded = !gAoIndoor && !gAoProjValid;
+			gAo = 0.0f;
+			scene(true); applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, in);
+			glDisable(GL_DEPTH_TEST);
+			printf("  occlusion with no terrain drawn: same as with it %d, used once %d, terrain's view kept %d, discarded %d, "
+				"at 0 untouched %d\n", sameAsOutside, once, first && terrainKept, discarded, memcmp(in, off, sizeof(in)) == 0);
+			check(sameAsOutside && once && first && terrainKept && discarded && memcmp(in, off, sizeof(in)) == 0 &&
+				glGetError() == GL_NO_ERROR,
+				"AO: with only buildings drawn, the same occlusion and no sun shadow; terrain's own view wins");
+		}
 		scene(); applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, sunOn);
 		gSunShadow = 0.0f;
 		scene(); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, sunOff);

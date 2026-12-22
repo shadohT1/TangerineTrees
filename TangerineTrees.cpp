@@ -3176,6 +3176,7 @@ static SunStats gSunStats = {}, gSunLast = {};
 static float gAoProj[16] = {};          // the 3D view's projection, taken at the terrain pass
 static GLint gAoVp[4] = {};             // and its viewport (window pixels)
 static bool gAoProjValid = false;       // set by this frame's terrain pass when it is a perspective view
+static bool gAoIndoor = false;          // taken at a building instead, for ambient occlusion alone (captureAoIndoor)
 static GLsizei gGroundW = 0, gGroundH = 0;
 static GLint gGroundFbo = 0, gLocGroundDepth = -1, gLocGroundLift = -1;
 static float gGroundDrop = 0;
@@ -3363,7 +3364,7 @@ static void resetGLHandlesForNewContext() {
 	gAoProg = gAoFbo = 0;
 	gAoFailed = false;
 	gAoW = gAoH = 0;
-	gAoProjValid = false;
+	gAoProjValid = gAoIndoor = false;
 	gBounceProg = gBounceFbo = 0;
 	gBounceFailed = false;
 	gBounceW = gBounceH = gBounceCleanW = gBounceCleanH = 0;
@@ -5528,6 +5529,16 @@ static void captureAoView() {
 	gAoProjValid = gAoProj[11] == -1.0f && gAoProj[15] == 0.0f && gAoProj[0] > 0.0f && gAoVp[2] > 0 && gAoVp[3] > 0;
 }
 
+// Deep inside a base no terrain is drawn, and occlusion would switch off until a doorway shows some. So a building drawn
+// before any terrain gives the projection too, for occlusion only: sun shadows, sun shafts and the sky test still wait for
+// terrain, whose own capture then takes over.
+static void captureAoIndoor() {
+	if (gAoProjValid || gAoIndoor || !(gAo > 0.0f || gAoDebug)) return;
+	captureAoView();
+	gAoIndoor = gAoProjValid;
+	gAoProjValid = false;
+}
+
 // While contact shadows or reflections are on, a building (and terrain, with SetContactMask(2)) sets stencil bit 0x80 where it passes
 // depth and a shape (or terrain, with 1) drawn later clears it, so the bit marks the pixels that cast no contact. The
 // first mark of each frame clears the bit. Other stencil bits and all state are kept; with fewer than 8 stencil bits
@@ -6597,16 +6608,17 @@ static void pickEffectiveSunDir(float out[3], bool& sunReal);
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	// Depth is copied from the draw target. A color-only target would leave the
 	// previous view's depth in the shared texture even at identical dimensions.
-	const bool captured = gAoProjValid;
+	const bool captured = gAoProjValid, indoor = gAoIndoor && !captured;
 	GLint depthBits = 0;
-	if (captured || gBounceView) glGetIntegerv(GL_DEPTH_BITS, &depthBits);
+	if (captured || indoor || gBounceView) glGetIntegerv(GL_DEPTH_BITS, &depthBits);
 	const bool view = captured && depthBits > 0;
 	const bool nearby = gBounceView && depthBits > 0 && (bounceWanted() || reflectWanted()) && ensureBounce();
 	const bool reflect = nearby && reflectWanted() && gBldMaskFrame > 0; // no building in view: no metal
 	const bool bounce = nearby && bounceWanted() && !(gReflectDebug && !gBounceDebug);
 	const bool alone = nearby && (gBounceDebug || gReflectDebug); // a debug view: nothing else is drawn over it
-	const bool ao = !alone && (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) && view && ensureAo();
-	gAoProjValid = false; // the next frame's terrain pass sets it again
+	const bool ao = !alone && (gAo > 0.0f || gAoDebug ? view || (indoor && depthBits > 0) : gSunShadow > 0.0f && view) &&
+		ensureAo();
+	gAoProjValid = gAoIndoor = false; // the next frame's terrain pass or first building sets it again
 	const bool bounceClean = gBounceClean && x == gBounceVp[0] && y == gBounceVp[1] && w == gBounceVp[2] && h == gBounceVp[3];
 	gBounceView = gBounceClean = false; // the next view's first building or terrain takes them again
 	gBounceNow.ran = bounce && w >= 16 && h >= 16;
@@ -6988,7 +7000,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			// Sun shadows only with the map's own sun (Planet::shadowDirection points away from it), in the camera's
 			// space (gViewRot, taken at this frame's terrain pass).
 			float sunEye[3] = {}, shadow = 0.0f;
-			if (gSunShadow > 0.0f && *gPlanetShadows) {
+			if (gSunShadow > 0.0f && *gPlanetShadows && view) {
 				const float* d = gPlanetShadowDir;
 				const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
 				if (isfinite(len) && len > 0.5f && len < 2.0f) {
@@ -9494,7 +9506,10 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	const char* maskCamera = rc ? *((const char* const*)rc + 1) : NULL;
 	const bool view3D = maskSurface && maskCamera && *(const int*)(maskCamera + 0x04) == 0 &&
 		(*(void* const* const*)maskSurface)[0x144 / 4] == SET_DEPTH_MODE;
-	if (view3D) captureBounceView("building");
+	if (view3D) {
+		captureBounceView("building");
+		if (gMode > 0) captureAoIndoor();
+	}
 	BldStencil mask(true, view3D);
 	gBldDrawing = view3D && self && sunMapWanted() ? (const char*)self - 0x270 : NULL;
 	gInStructure = active;
@@ -9842,7 +9857,7 @@ typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, in
 #endif
 
 static void discardPostView() {
-	gAoProjValid = false;
+	gAoProjValid = gAoIndoor = false;
 	gBounceView = gBounceClean = false;
 	gGroundDrop = 0;
 	gBldMaskFrame = 0;
