@@ -245,6 +245,7 @@ static void testLogic() {
 			{"softparticles", cmdSetSoftParticles, "3", "0.75", "0.7505", true},
 			{"sunshafts", cmdSetSunShafts, "1", "0.25", "0.2505", true},
 			{"aobias", cmdSetAoBias, "0.9", "0.5", "0.5005", false},
+			{"bounce", cmdSetBounce, "2", "0", "0.5005", false},
 		};
 		resetToDefaults();
 		for (const auto& c : controls) {
@@ -2613,6 +2614,279 @@ static void testOpenGL() {
 		check(r(sunOn, 120, 40) >= r(sunOff, 120, 40) - 3 && r(noSun, 32, 16) >= r(sunOff, 32, 16) - 3,
 			"Sun shadows: the open floor stays lit; with no map sun nothing is shaded");
 		gFxaa = fxaaWas; gSharpen = sharpenWas; gBloom = bloomWas;
+	}
+
+	// Light bounce: a grey floor 1 m below the eye with a red wall 2 m ahead across the left half, no terrain hook (a
+	// sealed room). The floor by the wall turns redder at the same brightness; the open floor, the sky and alpha stay.
+	// A blue card 0.5 m in front of the wall, facing the camera, leaves no blue halo on it. Green smoke drawn after the
+	// solid view gives no light. At 0 nothing is drawn or made; state is restored after.
+	{
+		const bool fxaaWas = gFxaa;
+		const float sharpenWas = gSharpen, bloomWas = gBloom, visWas = gLastTrsVisDist;
+		gFxaa = false; gSharpen = 0.0f; gBloom = 0.0f; gAo = 0.0f; gLastTrsVisDist = 0.0f;
+		glfn.glUseProgram(0);
+		for (int u = 7; u >= 0; --u) { glfn.glActiveTexture(GL_TEXTURE0 + u); glDisable(GL_TEXTURE_2D); }
+		glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glDisable(GL_FOG); glDisable(GL_ALPHA_TEST); glDisable(GL_CULL_FACE);
+		glViewport(0, 0, 128, 128);
+		auto quad = [](float x0, float y0, float z0, float x1, float y1, float z1) { // upright, or flat when y0 == y1
+			glBegin(GL_QUADS);
+			glVertex3f(x0, y0, z0); glVertex3f(x1, y0, y0 == y1 ? z0 : z1); glVertex3f(x1, y1, z1); glVertex3f(x0, y1, y0 == y1 ? z1 : z0);
+			glEnd();
+		};
+		char solidImage[8] = {}, clearImage[8] = {};
+		clearImage[4] = 1;
+		bool late = false; // the card is drawn after the first see-through image, as a gun or a sorted player might be
+		auto scene = [&](float light, bool card, bool smoke, bool noted) {
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 100.0);
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			glClearColor(0.4f, 0.5f, 0.6f, 0.5f);
+			glClearDepth(1.0);
+			glDepthMask(GL_TRUE);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glEnable(GL_DEPTH_TEST);
+			glDepthFunc(GL_LEQUAL);
+			captureBounceView("test");
+			glColor4f(0.5f * light, 0.5f * light, 0.5f * light, 1.0f);
+			quad(-10.0f, -1.0f, -0.5f, 40.0f, -1.0f, -40.0f);
+			glColor4f(0.9f * light, 0.15f * light, 0.15f * light, 1.0f);
+			quad(-10.0f, -1.0f, -2.0f, 0.0f, 3.0f, -2.0f);
+			auto figure = [&] { glColor4f(0.1f, 0.1f, 1.0f, 1.0f); quad(-1.0f, -1.0f, -1.5f, -0.5f, 0.6f, -1.5f); };
+			if (card && !late) figure();
+			noteSeeThrough(solidImage);
+			if (late) {
+				noteSeeThrough(clearImage);
+				figure();
+			}
+			if (smoke) {
+				if (noted) noteSeeThrough(clearImage);
+				glDepthMask(GL_FALSE); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+				glColor4f(0.0f, 1.0f, 0.0f, 0.8f);
+				quad(-10.0f, -0.95f, -1.9f, 0.0f, 3.0f, -1.9f);
+				glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+			}
+			glMatrixMode(GL_PROJECTION); glLoadIdentity();
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+		};
+		static uint8_t off[128 * 128 * 4], on[128 * 128 * 4], dbg[128 * 128 * 4], other[128 * 128 * 4];
+		auto grab = [](uint8_t* px) { glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px); };
+		auto run = [&](uint8_t* px, float light, bool card, bool smoke, bool noted) {
+			scene(light, card, smoke, noted); applyFxaa(0, 0, 128, 128); grab(px);
+		};
+		auto at = [](const uint8_t* px, int x, int y, int c) { return (int)px[(y * 128 + x) * 4 + c]; };
+		auto luma = [&](const uint8_t* px, int i) { return 0.2126f * px[i * 4] + 0.7152f * px[i * 4 + 1] + 0.0722f * px[i * 4 + 2]; };
+		auto brighter = [&](const uint8_t* a, const uint8_t* b) { // the largest change of any pixel's brightness
+			float most = 0.0f;
+			for (int i = 0; i < 128 * 128; ++i) most = (std::max)(most, fabsf(luma(a, i) - luma(b, i)));
+			return most;
+		};
+		gBounce = 0.0f; gBounceDebug = 0;
+		scene(1.0f, false, true, true);
+		const bool idle = !gBounceView && !gBounceClean && !gBounceCleanW;
+		grab(off); applyFxaa(0, 0, 128, 128); grab(on);
+		check(idle && !gBounceProg && !gBounceW && memcmp(off, on, sizeof(off)) == 0,
+			"Light bounce at 0: nothing captured, made or drawn; the frame is unchanged");
+		scene(1.0f, false, false, false); grab(off);
+		gBounce = 1.0f;
+		scene(1.0f, false, false, false);
+		const GLuint sentinels[5] = { 0x5454FFF3u, 0x5454FFF4u, 0x5454FFF5u, 0x5454FFF6u, 0x5454FFF7u };
+		GLuint sampler[5] = {};
+		const uint8_t one[4] = { 1, 2, 3, 4 };
+		auto genSamplers = (void(APIENTRY*)(GLsizei, GLuint*))wglGetProcAddress("glGenSamplers");
+		auto delSamplers = (void(APIENTRY*)(GLsizei, const GLuint*))wglGetProcAddress("glDeleteSamplers");
+		if (glfn.hasSamplers) genSamplers(5, sampler);
+		for (int i = 0; i < 5; ++i) {
+			glfn.glActiveTexture(GL_TEXTURE3 + i);
+			glBindTexture(GL_TEXTURE_2D, sentinels[i]);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, one);
+			if (glfn.hasSamplers) glfn.glBindSampler(3 + i, sampler[i]);
+		}
+		glfn.glActiveTexture(GL_TEXTURE3);
+		glfn.glUseProgram(gTerrainProg);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_ONE, GL_SRC_COLOR);
+		while (glGetError() != GL_NO_ERROR) {}
+		applyFxaa(0, 0, 128, 128);
+		const GLenum err = glGetError();
+		GLint prog = 0, act = 0, vp[4] = {}, drawFbo = -1, readFbo = -1, blend = 0;
+		GLboolean mask[4] = {}, depthMask = GL_FALSE;
+		glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+		glGetIntegerv(GL_VIEWPORT, vp);
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+		glGetIntegerv(GL_BLEND_DST, &blend);
+		glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+		glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+		bool units = true;
+		for (int i = 0; i < 5; ++i) {
+			GLint tex = 0, smp = 0;
+			glfn.glActiveTexture(GL_TEXTURE3 + i);
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+			if (glfn.hasSamplers) glGetIntegerv(GL_SAMPLER_BINDING, &smp);
+			units = units && tex == (GLint)sentinels[i] && smp == (GLint)sampler[i];
+			if (glfn.hasSamplers) glfn.glBindSampler(3 + i, 0);
+		}
+		if (glfn.hasSamplers) delSamplers(5, sampler);
+		glDeleteTextures(5, sentinels);
+		check(err == GL_NO_ERROR && prog == (GLint)gTerrainProg && act == GL_TEXTURE3 && units && drawFbo == 0 && readFbo == 0 &&
+			vp[0] == 0 && vp[2] == 128 && vp[3] == 128 && blend == GL_SRC_COLOR && glIsEnabled(GL_BLEND) &&
+			glIsEnabled(GL_DEPTH_TEST) && mask[0] && mask[3] && depthMask && !gBounceView,
+			"Light bounce: program, units 3 to 7 with their samplers, blend, masks, framebuffers and viewport restored; the view used once");
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glfn.glUseProgram(0);
+		glDisable(GL_BLEND);
+		grab(on);
+		bool alphaSame = true;
+		for (int i = 0; i < 128 * 128; ++i) alphaSame = alphaSame && on[i * 4 + 3] == off[i * 4 + 3];
+		// Row 24 of column 32 is the floor 0.4 m before the wall; column 120 has no wall behind it; row 100 there is sky.
+		const int red = at(on, 32, 24, 0) - at(on, 32, 24, 1);
+		printf("  light bounce: floor by the red wall %d,%d,%d (stock %d,%d,%d), open floor %d,%d,%d, most brightness change %.1f\n",
+			at(on, 32, 24, 0), at(on, 32, 24, 1), at(on, 32, 24, 2), at(off, 32, 24, 0), at(off, 32, 24, 1), at(off, 32, 24, 2),
+			at(on, 120, 20, 0), at(on, 120, 20, 1), at(on, 120, 20, 2), brighter(on, off));
+		check(gBounceProg && red >= 12, "Light bounce: without any terrain drawn, the floor by the red wall turns redder");
+		check(brighter(on, off) <= 1.5f && alphaSame, "Light bounce: no pixel's brightness changes, nor its alpha");
+		check(abs(at(on, 120, 20, 0) - at(on, 120, 20, 1)) <= 1 && memcmp(&on[(100 * 128 + 120) * 4], &off[(100 * 128 + 120) * 4], 4) == 0,
+			"Light bounce: the open floor and the sky are unchanged");
+		run(other, 0.06f, false, false, false);
+		scene(0.06f, false, false, false); grab(dbg);
+		check(brighter(other, dbg) <= 1.5f, "Light bounce: a dark room gets no brighter");
+		run(other, 1.0f, true, false, false);
+		int halo = 0; // the card covers columns 21..42, rows 21..89; the wall beside and above it
+		for (int y = 50; y < 96; ++y)
+			for (int x = 10; x < 54; ++x)
+				if (at(other, x, y, 2) < 200) halo = (std::max)(halo, at(other, x, y, 2) - at(on, x, y, 2));
+		const int lit = at(other, 32, 15, 2) - at(on, 32, 15, 2); // the floor 0.2 m in front of the card
+		printf("  light bounce: most blue around the card %d, on the floor before it %d\n", halo, lit);
+		check(halo <= 2, "Light bounce: no halo on the wall around a figure in front of it");
+		check(lit >= 8, "Light bounce: a figure tints the floor at its feet");
+		late = true;
+		run(dbg, 1.0f, true, false, false);
+		late = false;
+		int apart = 0;
+		for (size_t i = 0; i < sizeof(dbg); ++i) apart = (std::max)(apart, abs((int)dbg[i] - (int)other[i]));
+		printf("  light bounce: a figure drawn after the clean copy differs by %d\n", apart);
+		check(apart <= 1, "Light bounce: a figure drawn after a see-through image gives and takes light like any other");
+		run(other, 1.0f, false, true, true);
+		run(dbg, 1.0f, false, true, false);
+		const int kept = at(other, 32, 24, 1) - at(on, 32, 24, 1), smeared = at(dbg, 32, 24, 1) - at(on, 32, 24, 1);
+		scene(1.0f, false, true, false); grab(dbg);
+		printf("  light bounce: green from the smoke %d (without the clean copy %d)\n", kept, smeared);
+		check(abs(kept) <= 1 && smeared >= 3 && memcmp(&other[(60 * 128 + 32) * 4], &dbg[(60 * 128 + 32) * 4], 4) == 0,
+			"Light bounce: smoke gives no light and is not tinted by the wall behind it");
+		int hud[0x200 / sizeof(int)] = {};
+		hud[0x1f8 / sizeof(int)] = hud[0x1fc / sizeof(int)] = 128;
+		scene(1.0f, false, false, false);
+		postBeforeHud(hud);
+		grab(dbg);
+		check(memcmp(dbg, on, sizeof(on)) == 0, "Light bounce: the HUD hook runs it with no terrain drawn and all else off");
+		scene(1.0f, false, false, false);
+		const GLuint held = 0x5454FFF8u;
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, held);
+		glfn.glActiveTexture(GL_TEXTURE2);
+		noteSeeThrough(clearImage);
+		glGetIntegerv(GL_ACTIVE_TEXTURE, &act);
+		GLint kept7 = 0;
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &kept7);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		glDeleteTextures(1, &held);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		check(gBounceClean && act == GL_TEXTURE2 && kept7 == (GLint)held && glGetError() == GL_NO_ERROR,
+			"Light bounce: the clean copy restores the active unit and unit 7");
+		discardPostView();
+		auto both = [&](uint8_t* px, float bounce, bool smooth) { // with ambient occlusion and FXAA, as in the Quality preset
+			gBounce = bounce; gAo = 0.6f; gFxaa = smooth;
+			scene(1.0f, false, false, false);
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 100.0);
+			captureAoView();
+			glLoadIdentity(); glMatrixMode(GL_MODELVIEW);
+			applyFxaa(0, 0, 128, 128);
+			grab(px);
+			gBounce = 1.0f; gAo = 0.0f; gFxaa = false;
+		};
+		both(other, 0.0f, false); // FXAA picks edges by a brightness of its own, so the brightness is compared without it
+		both(dbg, 1.0f, false);
+		const float aoMoved = brighter(dbg, other);
+		both(other, 0.0f, true);
+		both(dbg, 1.0f, true);
+		printf("  light bounce with AO and FXAA: floor %d,%d,%d from %d,%d,%d, most brightness change %.1f\n", at(dbg, 32, 24, 0),
+			at(dbg, 32, 24, 1), at(dbg, 32, 24, 2), at(other, 32, 24, 0), at(other, 32, 24, 1), at(other, 32, 24, 2), aoMoved);
+		check(at(other, 32, 24, 0) < 128 && at(dbg, 32, 24, 0) - at(dbg, 32, 24, 1) >= 10 && aoMoved <= 1.5f &&
+			glGetError() == GL_NO_ERROR, "Light bounce with ambient occlusion and FXAA: both show, occlusion unchanged");
+		gBounceDebug = 1;
+		run(dbg, 1.0f, false, false, false);
+		gBounceDebug = 0;
+		check(at(dbg, 32, 24, 0) - at(dbg, 32, 24, 1) >= 12 && at(dbg, 120, 100, 0) == 128 && abs(at(dbg, 120, 20, 0) - 128) <= 1,
+			"Light bounce debug view: the tint alone, plain grey elsewhere");
+		gBounceDebug = 1;
+		gBloom = 1.0f;
+		both(other, 1.0f, true);
+		gBloom = 0.0f;
+		gBounceDebug = 0;
+		check(memcmp(other, dbg, sizeof(dbg)) == 0, "Light bounce debug view: ambient occlusion, FXAA and bloom stay out of it");
+		// At game size, a red figure with thin legs on a brown floor: the tint in front of it must be one soft patch. Few
+		// samples per pixel once printed copies of each leg on the ground, as streaks that ran along with the player.
+		{
+			const int FW = 960, FH = 540;
+			GLuint fbo = 0, tex[2] = {};
+			glGenTextures(2, tex);
+			for (int i = 0; i < 2; ++i) {
+				glBindTexture(GL_TEXTURE_2D, tex[i]);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+				glTexImage2D(GL_TEXTURE_2D, 0, i ? GL_DEPTH_COMPONENT24 : GL_RGBA8, FW, FH, 0, i ? GL_DEPTH_COMPONENT : GL_RGBA,
+					i ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE, NULL);
+			}
+			glBindTexture(GL_TEXTURE_2D, 0);
+			glfn.glGenFramebuffers(1, &fbo);
+			glfn.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+			glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
+			glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00 /* GL_DEPTH_ATTACHMENT */, GL_TEXTURE_2D, tex[1], 0);
+			glViewport(0, 0, FW, FH);
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.05625, 0.05625, 0.1, 300.0);
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			for (float strength : { 1.0f, 2.0f }) { // the menu's 100% and its most
+			glClearColor(0.5f, 0.6f, 0.7f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glEnable(GL_DEPTH_TEST);
+			captureBounceView("test");
+			glColor4f(0.55f, 0.42f, 0.33f, 1.0f);
+			quad(-60.0f, -1.8f, -0.5f, 60.0f, -1.8f, -100.0f);
+			glColor4f(0.6f, 0.08f, 0.08f, 1.0f);
+			for (float x : { -0.28f, 0.12f }) quad(x, -1.8f, -4.0f, x + 0.16f, -0.9f, -4.0f);
+			quad(-0.3f, -0.9f, -4.0f, 0.3f, 0.0f, -4.0f);
+			gBounce = strength; gBounceDebug = 1;
+			applyFxaa(0, 0, FW, FH);
+			gBounceDebug = 0;
+			std::vector<uint8_t> px((size_t)FW * FH * 4);
+			glReadPixels(0, 0, FW, FH, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+			auto redAt = [&](int x, int y) { return (int)px[((size_t)y * FW + x) * 4] - px[((size_t)y * FW + x) * 4 + 1]; };
+			int peak = 0, patches = 0; // patches: the most separate rises and falls of 2 or more along a row before the feet
+			for (int y = 4; y < 50; ++y) {
+				int low = 0, high = 0, count = 0;
+				bool rising = false;
+				for (int x = 180; x < 780; ++x) {
+					const int v = redAt(x, y);
+					peak = (std::max)(peak, v);
+					if (rising) high = (std::max)(high, v); else low = (std::min)(low, v);
+					if (!rising && v >= low + 2) { rising = true; high = v; ++count; }
+					else if (rising && v <= high - 2) { rising = false; low = v; }
+				}
+				patches = (std::max)(patches, count);
+			}
+			printf("  light bounce before a figure's feet at %.0f%%: tint up to %d, %d patches\n", strength * 100.0f, peak, patches);
+			check(peak >= 4 && peak <= 20 * strength && patches <= 2, "Light bounce: a figure's tint on the ground is faint and soft, one patch a leg");
+			}
+			glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			glfn.glDeleteFramebuffers(1, &fbo);
+			glDeleteTextures(2, tex);
+			glViewport(0, 0, 128, 128);
+			glMatrixMode(GL_PROJECTION); glLoadIdentity();
+		}
+		gBounce = 0.0f;
+		glDisable(GL_DEPTH_TEST);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		gFxaa = fxaaWas; gSharpen = sharpenWas; gBloom = bloomWas; gLastTrsVisDist = visWas;
 	}
 
 	// Colour grade: a dark and a bright half. The tone curve darkens the dark one and brightens the bright one with their
