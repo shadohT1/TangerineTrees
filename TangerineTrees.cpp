@@ -50,6 +50,7 @@
 //  TangerineTrees::SetShapeRim(0..1)
 //  TangerineTrees::SetSoftParticles(0..3)
 //  TangerineTrees::SetSunShafts(0..1)
+//  TangerineTrees::SetBounce(0..2)
 //  TangerineTrees::Preset(nameOrIndex) / NextPreset() / ListPresets()
 //  TangerineTrees::Save() / SavePrefs() / Load() / LoadPrefs() / ResetPrefs()
 //  TangerineTrees::Bench([frames], [label])
@@ -2271,6 +2272,12 @@ static const GLuint TEX_ID_GROUND_COLOR = 0x54540015u;
 static const GLuint TEX_ID_BLD_MASK = 0x54540016u;   // the view's depth and stencil, read as stencil: building pixels
 static const GLuint TEX_ID_SUN_MAP = 0x54540017u;    // depth of the view's shapes as the sun sees them
 static const GLuint TEX_ID_SUN_BLOCK = 0x54540018u;  // depth of the first building or terrain surface the sun meets
+static const GLuint TEX_ID_BOUNCE_CLEAN = 0x54540019u;  // the view before its first see-through draw
+static const GLuint TEX_ID_BOUNCE_SRC = 0x5454001Au;    // light bounce, half the view: its colour and distance
+static const GLuint TEX_ID_BOUNCE_FACING = 0x5454001Bu; // its surfaces' facing
+static const GLuint TEX_ID_BOUNCE_A = 0x5454001Cu;      // the light arriving at each pixel, then smoothed
+static const GLuint TEX_ID_BOUNCE_B = 0x5454001Du;      // the half-smoothed step
+static const GLuint TEX_ID_BOUNCE_DEPTH = 0x5454001Eu;  // the depth that goes with TEX_ID_BOUNCE_CLEAN
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -3052,6 +3059,25 @@ static bool gShaftsLastRan = false;
 static const char* gShaftsLastSkip = "off";
 static float gShaftsLastUv[2] = { 0.0f, 0.0f };
 static float gShaftsLastFwd = 0.0f;
+static float gBounce = 0.0f;           // TangerineTrees::SetBounce(0..2): nearby lit surfaces tint each other (0 = off)
+static int gBounceDebug = 0;           // TangerineTrees::SetBounceDebug: 1 the tint alone, on plain grey
+static GLuint gBounceProg = 0, gBounceFbo = 0;
+static bool gBounceFailed = false;
+static GLint gBounceW = 0, gBounceH = 0;           // TEX_ID_BOUNCE_* allocated size (half the view's)
+static GLint gBounceCleanW = 0, gBounceCleanH = 0; // TEX_ID_BOUNCE_CLEAN's
+static bool gBounceView = false;       // gBounceProj and gBounceVp hold this view's
+static bool gBounceClean = false;      // TEX_ID_BOUNCE_CLEAN holds this view's solid part
+static float gBounceProj[16] = {};
+struct BounceSeen { // for Info: where the view came from, and the images drawn before [0] and after [1] the clean copy
+	const char* from = "none";
+	unsigned solid[2] = {}, clear[2] = {};
+	bool ran = false;
+};
+static BounceSeen gBounceNow, gBounceLast;
+static GLint gBounceVp[4] = {};
+static GLint gLocBounceTex = -1, gLocBounceDepth = -1, gLocBounceSrc = -1, gLocBounceAux = -1, gLocBounceMode = -1,
+	gLocBounceProj = -1, gLocBounceProjOff = -1, gLocBounceVp = -1, gLocBounceWin = -1, gLocBounceOrigin = -1,
+	gLocBounceFade = -1, gLocBounceDir = -1, gLocBounceStrength = -1, gLocBounceClean = -1;
 static float gAo = 0.0f;               // ambient occlusion strength, 0..2 (0 = off)
 static float gAoRadius = 1.5f;         // how far occlusion reaches, metres
 static float gSunShadow = 0.0f;        // screen-space sun shadows' strength, 0..1 (0 = off); needs the map's own sun
@@ -3315,6 +3341,10 @@ static void resetGLHandlesForNewContext() {
 	gAoFailed = false;
 	gAoW = gAoH = 0;
 	gAoProjValid = false;
+	gBounceProg = gBounceFbo = 0;
+	gBounceFailed = false;
+	gBounceW = gBounceH = gBounceCleanW = gBounceCleanH = 0;
+	gBounceView = gBounceClean = false;
 	gGradeProg = 0;
 	gGradeFailed = false;
 	gLutDirty = (gLutN > 0 && !gLutRgba.empty());
@@ -3401,6 +3431,16 @@ static void releaseGLResources() {
 		if (gShaftsFbo) glfn.glDeleteFramebuffers(1, &gShaftsFbo);
 		if (gAoProg) glfn.glDeleteProgram(gAoProg);
 		if (gAoFbo) glfn.glDeleteFramebuffers(1, &gAoFbo);
+		if (gBounceProg) glfn.glDeleteProgram(gBounceProg);
+		if (gBounceFbo) glfn.glDeleteFramebuffers(1, &gBounceFbo);
+		if (gBounceCleanW) {
+			glDeleteTextures(1, &TEX_ID_BOUNCE_CLEAN);
+			glDeleteTextures(1, &TEX_ID_BOUNCE_DEPTH);
+		}
+		if (gBounceW) {
+			const GLuint ids[4] = { TEX_ID_BOUNCE_SRC, TEX_ID_BOUNCE_FACING, TEX_ID_BOUNCE_A, TEX_ID_BOUNCE_B };
+			glDeleteTextures(4, ids);
+		}
 		if (gGroundW) glDeleteTextures(1, &TEX_ID_GROUND_DEPTH);
 		if (gGroundColorW) glDeleteTextures(1, &TEX_ID_GROUND_COLOR);
 		if (gBldMaskW) glDeleteTextures(1, &TEX_ID_BLD_MASK);
@@ -6074,6 +6114,310 @@ static bool ensureAo() {
 	return true;
 }
 
+// Light bounce: nearby lit surfaces tint each other. One frame, no history, at half size.
+// Mode 0: the view's colour and distance (rgb, a), each 2x2 taken from its nearest pixel; a = 0 is sky or lost in haze.
+// Mode 1: its facing, rebuilt from the depth copy as ambient occlusion does. Mode 2: the light arriving from what is
+// within REACH metres: 24 samples, every 16th of one even 384-point spiral, which the 4x4 pixels fixed to the screen
+// share out. Mode 3 averages exactly one such pattern along uDir, not across a jump in distance, then again four times
+// as wide, so the pattern is gone and nothing needs earlier frames. (Sixteen turned copies of one short spiral left rings
+// between them, which printed a thin leg on the ground many times over.)
+// Mode 4 tints the view. The view is finished colour with its light baked in, so a tint keeps each pixel's brightness:
+// no light is added twice, and a dark place, or a player in it, gets no brighter. Mode 5 shows the tint on plain grey.
+// A sample counts only where both surfaces face each other: a player or weapon in front of a wall shows the camera
+// its near side, which the wall behind it does not see, so there is no halo around it.
+static const char* kBounceFS =
+"#version 330 compatibility\n"
+"uniform sampler2D uTex;\n"   // 0, 4, 5: the view; 1: mode 0's result, as 2 and 3 through uSrc
+"uniform sampler2D uDepth;\n"
+"uniform sampler2D uSrc;\n"   // mode 0's result, or the light so far
+"uniform sampler2D uAux;\n"   // 2: facing; 0, 4, 5: the view before the first see-through draw
+"uniform sampler2D uClean;\n" // 0, 4, 5: the depth that goes with it
+"uniform int uMode;\n"
+"uniform vec4 uProj;\n"       // projection [0], [5], [10], [14]
+"uniform vec2 uProjOff;\n"    // projection [8], [9]
+"uniform vec4 uVp;\n"         // the 3D viewport, window pixels
+"uniform vec2 uWin;\n"        // window position of the copy's first pixel
+"uniform vec2 uOrigin;\n"     // subtracted from gl_FragCoord to give the texel
+"uniform vec2 uFade;\n"       // the bounce fades out over this distance range (the haze)
+"uniform vec2 uDir;\n"
+"uniform float uStrength;\n"
+"out vec4 fragColor;\n"
+"const float REACH = 3.0;\n"
+"const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);\n"
+"ivec2 full;\n"
+"float distOf(float d) { return uProj.w / (d * 2.0 - 1.0 + uProj.z); }\n"
+"vec3 posAt(vec2 px, float dist) {\n" // px: full-size pixels of the copy
+"    vec2 ndc = (px + uWin - uVp.xy) / uVp.zw * 2.0 - 1.0;\n"
+"    return vec3((ndc + uProjOff) * dist / uProj.xy, -dist);\n"
+"}\n"
+"float depthAt(ivec2 p) { return texelFetch(uDepth, clamp(p, ivec2(0), full - 1), 0).r; }\n"
+// The surface's own colour: the clean copy, unless something solid was drawn over it since (a gun, a sorted player).
+"vec3 solidAt(ivec2 p) {\n"
+"    return (abs(texelFetch(uClean, p, 0).r - depthAt(p)) < 1e-6 ? texelFetch(uAux, p, 0) : texelFetch(uTex, p, 0)).rgb;\n"
+"}\n"
+"ivec2 nearest(ivec2 h) {\n"
+"    ivec2 best = h * 2;\n"
+"    float d = depthAt(best);\n"
+"    for (int i = 1; i < 4; ++i) {\n"
+"        ivec2 q = h * 2 + ivec2(i & 1, i >> 1);\n"
+"        float e = depthAt(q);\n"
+"        if (e < d) { d = e; best = q; }\n"
+"    }\n"
+"    return min(best, full - 1);\n"
+"}\n"
+"vec3 slope(ivec2 p, vec3 P, ivec2 s) {\n" // the side with the smaller step in distance
+"    vec3 A = posAt(vec2(p + s) + 0.5, distOf(depthAt(p + s))) - P, B = P - posAt(vec2(p - s) + 0.5, distOf(depthAt(p - s)));\n"
+"    if (any(greaterThanEqual(p + s, full))) return B;\n"
+"    if (any(lessThan(p - s, ivec2(0)))) return A;\n"
+"    return abs(A.z) <= abs(B.z) ? A : B;\n"
+"}\n"
+"void main() {\n"
+"    full = textureSize(uDepth, 0);\n"
+"    ivec2 p = ivec2(gl_FragCoord.xy - uOrigin);\n"
+"    if (uMode == 0) {\n"
+"        ivec2 q = nearest(p);\n"
+"        float d = depthAt(q), dist = distOf(d);\n"
+"        if (d >= 1.0 || dist >= uFade.y) { fragColor = vec4(0.0); return; }\n"
+"        fragColor = vec4(solidAt(q), dist);\n"
+"    } else if (uMode == 1) {\n"
+"        ivec2 q = nearest(p);\n"
+"        vec3 P = posAt(vec2(q) + 0.5, distOf(depthAt(q)));\n"
+"        vec3 c = cross(slope(q, P, ivec2(1, 0)), slope(q, P, ivec2(0, 1)));\n"
+"        float cc = dot(c, c);\n"
+"        vec3 N = cc > 1e-24 ? c * inversesqrt(cc) : vec3(0.0, 0.0, 1.0);\n"
+"        fragColor = vec4((dot(N, P) > 0.0 ? -N : N) * 0.5 + 0.5, 1.0);\n"
+"    } else if (uMode == 2) {\n"
+"        ivec2 size = textureSize(uSrc, 0);\n"
+"        float dist = texelFetch(uSrc, p, 0).a;\n"
+"        fragColor = vec4(0.0, 0.0, 0.0, dist);\n"
+"        if (dist <= 0.0) return;\n"
+"        float focal = uProj.x * uVp.z * 0.25;\n" // half-size pixels per metre at 1 m
+"        float r = min(REACH * focal / dist, float(size.y) * 0.25);\n"
+"        if (r < 2.0) return;\n"
+"        vec3 P = posAt(vec2(p) * 2.0 + 1.0, dist);\n"
+"        vec3 N = normalize(texelFetch(uAux, p, 0).xyz * 2.0 - 1.0);\n"
+"        ivec2 cell = p & 3;\n"
+"        int order = (((cell.x ^ cell.y) & 1) << 3) | ((cell.y & 1) << 2) | (((cell.x ^ cell.y) & 2)) | ((cell.y & 2) >> 1);\n" // Bayer 4x4
+"        const int COUNT = 24;\n"
+"        vec3 sum = vec3(0.0);\n"
+"        for (int i = 0; i < COUNT; ++i) {\n"
+"            float k = float(i * 16 + order);\n"
+"            float t = (k + 0.5) / float(COUNT * 16), a = fract(k * 0.61803399) * 6.2831853;\n"
+"            vec2 at = vec2(p) + 0.5 + vec2(cos(a), sin(a)) * (1.0 + t * r);\n"
+"            vec2 edge = min(at, vec2(size) - at);\n"
+"            if (min(edge.x, edge.y) <= 0.0) continue;\n"
+"            ivec2 q = ivec2(at);\n"
+"            vec4 s = texelFetch(uSrc, q, 0);\n"
+"            if (s.a <= 0.0) continue;\n"
+"            vec3 Q = posAt(vec2(q) * 2.0 + 1.0, s.a), V = Q - P;\n"
+"            float vv = dot(V, V);\n"
+"            if (vv >= REACH * REACH || vv < 1e-6) continue;\n"
+"            vec3 L = V * inversesqrt(vv), M = normalize(texelFetch(uAux, q, 0).xyz * 2.0 - 1.0);\n"
+"            float here = clamp(dot(N, L) - 0.1, 0.0, 1.0), there = clamp(-dot(M, L) - 0.1, 0.0, 1.0);\n" // 0.1: a flat floor sees itself
+             // The surface this sample stands for: its share of the spiral's area on screen, laid on its own slope.
+"            float area = 6.2831853 * t * r * r / float(COUNT) * s.a * s.a / (focal * focal * max(dot(M, normalize(-Q)), 0.1));\n"
+"            float w = min(here * there * area / (3.1415927 * vv), 0.25) * (1.0 - vv / (REACH * REACH));\n"
+"            w *= smoothstep(0.0, 0.08 * float(size.y), min(edge.x, edge.y));\n" // leaving the screen fades out, not off
+"            sum += s.rgb * w;\n"
+"        }\n"
+"        fragColor.rgb = min(sum, vec3(1.0));\n"
+"    } else if (uMode == 3) {\n"
+"        vec4 c = texelFetch(uSrc, p, 0);\n"
+"        ivec2 size = textureSize(uSrc, 0);\n"
+"        vec3 sum = c.rgb;\n"
+"        float all = 1.0;\n"
+"        for (int k = -2; k <= 2; ++k) {\n" // 1/2 1 1 1 1/2: each of the pattern's four columns once
+"            if (k == 0) continue;\n"
+"            vec4 t = texelFetch(uSrc, clamp(p + ivec2(uDir) * k, ivec2(0), size - 1), 0);\n"
+"            float w = (abs(k) == 2 ? 0.5 : 1.0) * clamp(2.0 - abs(t.a - c.a) / max(c.a, 0.01) * 20.0, 0.0, 1.0);\n"
+"            sum += t.rgb * w;\n"
+"            all += w;\n"
+"        }\n"
+"        fragColor = vec4(sum / all, c.a);\n"
+"    } else {\n"
+"        p = clamp(p, ivec2(0), full - 1);\n"
+"        vec3 view = texelFetch(uTex, p, 0).rgb;\n"
+"        vec3 c = uMode == 5 ? vec3(0.5) : view;\n"
+"        fragColor = vec4(c, 1.0);\n"
+"        float d = depthAt(p), dist = distOf(d);\n"
+"        if (d >= 1.0 || dist >= uFade.y) return;\n"
+"        ivec2 size = textureSize(uSrc, 0);\n"
+"        vec2 at = (vec2(p) + 0.5) * 0.5 - 0.5, f = fract(at);\n"
+"        vec3 light = vec3(0.0);\n"
+"        float all = 0.0;\n"
+"        for (int i = 0; i < 4; ++i) {\n"
+"            ivec2 o = ivec2(i & 1, i >> 1);\n"
+"            vec4 s = texelFetch(uSrc, clamp(ivec2(floor(at)) + o, ivec2(0), size - 1), 0);\n"
+"            vec2 b = mix(1.0 - f, f, vec2(o));\n"
+"            float w = b.x * b.y * clamp(2.0 - abs(s.a - dist) / dist * 20.0, 0.0, 1.0);\n"
+"            light += s.rgb * w;\n"
+"            all += w;\n"
+"        }\n"
+"        if (all < 1e-3) return;\n"
+"        light /= all;\n"
+"        float from = dot(light, LUMA), own = dot(view, LUMA);\n"
+"        if (from < 1e-4) return;\n"
+         // How much of this pixel's light the bounce is, for a surface that returns 0.4 of it. Near black the picture's
+         // 8 bits hold no reliable hue: 0.04. ponytail: 12 is a look, not physics (4 hardly showed in game); tune it here.
+         // What only a little light reaches, such as the ground by a player's legs, is raised less than a corner of a room.
+"        float part = from / (from + own * 2.5 + 0.04);\n"
+"        float share = min(12.0 * uStrength * part * smoothstep(0.0, 0.05, part), 0.8);\n"
+"        share *= 1.0 - smoothstep(uFade.x, uFade.y, dist);\n"
+         // Smoke, force fields and beams drawn over the surface since: their colour is not the surface's.
+"        vec3 over = abs(view - solidAt(p));\n"
+"        share *= 1.0 - smoothstep(0.02, 0.2, max(over.r, max(over.g, over.b)));\n"
+"        vec3 o = c * mix(vec3(1.0), light / from, share);\n"
+"        float was = dot(c, LUMA);\n"
+"        o *= was / max(dot(o, LUMA), 1e-5);\n"
+"        float top = max(o.r, max(o.g, o.b));\n"
+"        if (top > 1.0) o = mix(vec3(was), o, (1.0 - was) / (top - was));\n" // past white: less colour, the same brightness
+"        fragColor.rgb = o;\n"
+"    }\n"
+"}\n";
+
+#ifdef TT_GPU_TIME
+// Test builds only (build.cmd gputime): the graphics card's own time for one pass, read eight frames late so that
+// nothing waits. Bench collects and prints it.
+static std::vector<double> gGpuMs[2]; // the pass, the clean copy
+template <int K> struct GpuTimer {
+	static const int RING = 8;
+	typedef void(APIENTRY* GenFn)(GLsizei, GLuint*);
+	typedef void(APIENTRY* BeginFn)(GLenum, GLuint);
+	typedef void(APIENTRY* EndFn)(GLenum);
+	typedef void(APIENTRY* ResultFn)(GLuint, GLenum, unsigned __int64*);
+	GpuTimer() {
+		static const GenFn gen = (GenFn)wglGetProcAddress("glGenQueries");
+		static const BeginFn begin = (BeginFn)wglGetProcAddress("glBeginQuery");
+		static const ResultFn result = (ResultFn)wglGetProcAddress("glGetQueryObjectui64v");
+		static GLuint ids[RING] = {};
+		static unsigned frame = 0;
+		if (!ids[0]) gen(RING, ids);
+		if (frame >= RING) {
+			unsigned __int64 ns = 0;
+			result(ids[frame % RING], 0x8866 /* GL_QUERY_RESULT */, &ns);
+			gGpuMs[K].push_back((double)ns / 1e6);
+		}
+		begin(0x88BF /* GL_TIME_ELAPSED */, ids[frame++ % RING]);
+	}
+	~GpuTimer() {
+		static const EndFn end = (EndFn)wglGetProcAddress("glEndQuery");
+		end(0x88BF);
+	}
+};
+#endif
+
+static bool bounceWanted() { return (gBounce > 0.0f || gBounceDebug) && gMode > 0 && !gBounceFailed; }
+
+static bool ensureBounce() {
+	if (gBounceFailed) return false;
+	if (gBounceProg) return true;
+	gBounceProg = glfn.glUniform4fv ? buildProgram(kFxaaVS, kBounceFS) : 0;
+	if (gBounceProg) glfn.glGenFramebuffers(1, &gBounceFbo);
+	if (!gBounceProg || !gBounceFbo) {
+		gBounceFailed = true;
+		warn("TangerineTrees: light bounce unavailable on this driver.");
+		return false;
+	}
+	gLocBounceTex = glfn.glGetUniformLocation(gBounceProg, "uTex");
+	gLocBounceDepth = glfn.glGetUniformLocation(gBounceProg, "uDepth");
+	gLocBounceSrc = glfn.glGetUniformLocation(gBounceProg, "uSrc");
+	gLocBounceAux = glfn.glGetUniformLocation(gBounceProg, "uAux");
+	gLocBounceMode = glfn.glGetUniformLocation(gBounceProg, "uMode");
+	gLocBounceProj = glfn.glGetUniformLocation(gBounceProg, "uProj");
+	gLocBounceProjOff = glfn.glGetUniformLocation(gBounceProg, "uProjOff");
+	gLocBounceVp = glfn.glGetUniformLocation(gBounceProg, "uVp");
+	gLocBounceWin = glfn.glGetUniformLocation(gBounceProg, "uWin");
+	gLocBounceOrigin = glfn.glGetUniformLocation(gBounceProg, "uOrigin");
+	gLocBounceFade = glfn.glGetUniformLocation(gBounceProg, "uFade");
+	gLocBounceDir = glfn.glGetUniformLocation(gBounceProg, "uDir");
+	gLocBounceStrength = glfn.glGetUniformLocation(gBounceProg, "uStrength");
+	gLocBounceClean = glfn.glGetUniformLocation(gBounceProg, "uClean");
+	return true;
+}
+
+// The 3D view's projection for the light bounce, taken at terrain and at buildings: a sealed room draws no terrain.
+// Kept apart from captureAoView's, which also switches ambient occlusion, sun shafts and the sky test.
+static void captureBounceView(const char* from) {
+	if (!bounceWanted()) return;
+	float m[16];
+	glGetFloatv(GL_PROJECTION_MATRIX, m);
+	if (m[11] != -1.0f || m[15] != 0.0f || !(m[0] > 0.0f)) return;
+	memcpy(gBounceProj, m, sizeof(m));
+	glGetIntegerv(GL_VIEWPORT, gBounceVp);
+	gBounceView = gBounceVp[2] > 0 && gBounceVp[3] > 0;
+	gBounceNow.from = from;
+}
+
+// The engine draws every solid image of a view first, then the see-through ones (kind 1 at +4) sorted by distance
+// (SimContainerRenderContext::unlock, 0x00523c20). Those are in the colour but not in the depth, so the view is copied
+// just before the first: smoke, force fields and beams then neither give light nor take it. The depth goes with it, to
+// tell where something solid was still drawn later.
+static void noteSeeThrough(const char* image) {
+	if (!gBounceView || !image) return;
+	const bool clear = *(const int*)(image + 4) == 1;
+	++(clear ? gBounceNow.clear : gBounceNow.solid)[gBounceClean];
+	if (!clear || gBounceClean || !gGlReady || wglGetCurrentContext() != gLastContext) return;
+#ifdef TT_GPU_TIME
+	GpuTimer<1> timer;
+#endif
+	GLint readFbo = 0, drawFbo = 0, src = 0, dst = 0, active = 0, tex = 0;
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+	glGetIntegerv(GL_READ_BUFFER, &src);
+	glGetIntegerv(GL_DRAW_BUFFER, &dst);
+	if (readFbo != drawFbo || src != dst || src == GL_NONE) return;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glfn.glActiveTexture(GL_TEXTURE7);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+	while (glGetError() != GL_NO_ERROR) {}
+	const GLint* vp = gBounceVp;
+	const bool sized = gBounceCleanW == vp[2] && gBounceCleanH == vp[3];
+	for (GLuint id : { TEX_ID_BOUNCE_CLEAN, TEX_ID_BOUNCE_DEPTH }) {
+		glBindTexture(GL_TEXTURE_2D, id);
+		if (sized) {
+			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vp[0], vp[1], vp[2], vp[3]);
+			continue;
+		}
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glCopyTexImage2D(GL_TEXTURE_2D, 0, id == TEX_ID_BOUNCE_CLEAN ? GL_RGBA8 : GL_DEPTH_COMPONENT24, vp[0], vp[1], vp[2], vp[3], 0);
+	}
+	gBounceCleanW = vp[2];
+	gBounceCleanH = vp[3];
+	gBounceClean = glGetError() == GL_NO_ERROR;
+	if (!gBounceClean) gBounceCleanW = gBounceCleanH = 0;
+	glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+	glfn.glActiveTexture((GLenum)active);
+}
+
+// TEX_ID_BOUNCE_SRC, _A, _B (colour or light, and distance) and _FACING at half the view's size.
+static bool ensureBounceTargets(GLint bw, GLint bh, GLint prevDrawFbo) {
+	if (gBounceW == bw && gBounceH == bh) return true;
+	bool ok = true;
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gBounceFbo);
+	for (GLuint id : { TEX_ID_BOUNCE_SRC, TEX_ID_BOUNCE_FACING, TEX_ID_BOUNCE_A, TEX_ID_BOUNCE_B }) {
+		{
+			ScopedGlUploadState glGuard;
+			glfn.glActiveTexture(GL_TEXTURE7);
+			glBindTexture(GL_TEXTURE_2D, id);
+			glTexImage2D(GL_TEXTURE_2D, 0, id == TEX_ID_BOUNCE_FACING ? GL_RGBA8 : 0x881A /* GL_RGBA16F */, bw, bh, 0,
+				GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		}
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, id);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+		glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id, 0);
+		ok = ok && glfn.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	}
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+	gBounceW = ok ? bw : 0;
+	gBounceH = ok ? bh : 0;
+	return ok;
+}
+
 // Colour grading, last of the screen passes: an S-shaped tone curve on brightness (colour kept), then a look-up table in
 // the common strip layout (ReShade's: N*N by N, x = blue * N + red, y = green, row 0 the darkest green) mixed in by
 // uAmount. Unit 7 is the view's copy, unit 6 the table.
@@ -6129,24 +6473,31 @@ static bool gradeActive() { return gToneCurve > 0.0f || (gGrade > 0 && gLutN > 0
 static void pickEffectiveSunDir(float out[3], bool& sunReal);
 
 // Filters the window rectangle x, y, w, h (GL window coordinates, origin bottom left) of the current draw buffer:
-// ambient occlusion (gAo > 0) first, then FXAA (gFxaa), then sharpening (gSharpen > 0) of FXAA's result, then sun shafts
-// (gSunShafts > 0, gated on sunReal and forward view), then bloom (gBloom > 0) added over it, then the colour grade.
+// light bounce (gBounce > 0) first, then ambient occlusion (gAo > 0), then FXAA (gFxaa), then sharpening (gSharpen > 0)
+// of FXAA's result, then sun shafts (gSunShafts > 0, gated on sunReal and forward view), then bloom (gBloom > 0) added over it, then the colour grade.
 // Restores every state it touches.
 static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	// Depth is copied from the draw target. A color-only target would leave the
 	// previous view's depth in the shared texture even at identical dimensions.
 	const bool captured = gAoProjValid;
 	GLint depthBits = 0;
-	if (captured) glGetIntegerv(GL_DEPTH_BITS, &depthBits);
+	if (captured || gBounceView) glGetIntegerv(GL_DEPTH_BITS, &depthBits);
 	const bool view = captured && depthBits > 0;
-	const bool ao = (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) && view && ensureAo();
+	const bool bounce = gBounceView && depthBits > 0 && bounceWanted() && ensureBounce();
+	const bool alone = bounce && gBounceDebug; // its debug view: nothing else is drawn over the tint
+	const bool ao = !alone && (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) && view && ensureAo();
 	gAoProjValid = false; // the next frame's terrain pass sets it again
+	const bool bounceClean = gBounceClean && x == gBounceVp[0] && y == gBounceVp[1] && w == gBounceVp[2] && h == gBounceVp[3];
+	gBounceView = gBounceClean = false; // the next view's first building or terrain takes them again
+	gBounceNow.ran = bounce && w >= 16 && h >= 16;
+	gBounceLast = gBounceNow;
+	gBounceNow = BounceSeen();
 	const bool bldMask = gBldMaskFrame > 0;
 	gBldMaskFrame = 0; // the next frame's first building clears and marks again
 	struct SunViewEnd { // the next view collects its own, whatever returns below; Info keeps this one's counts
 		~SunViewEnd() { gSunLast = gSunStats; endSunView(); }
 	} sunViewEnd;
-	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
+	const bool fxaa = !alone && gFxaa && ensureFxaa(), sharpen = !alone && gSharpen > 0.0f && ensureSharpen();
 	// FXAA, sharpening and sun shafts share TT_SKY_TEST's distance threshold: past 0.85 x visibleDistance, inside the
 	// engine's sky sphere, lies only terrain already lost in the haze; with no distance known, only cleared depth is sky.
 	const float visSkyDist = gLastTrsVisDist > 1.0f ? 0.85f * gLastTrsVisDist : 1e30f;
@@ -6155,7 +6506,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	bool shafts = false;
 	float shaftSunUv[2] = { 0.0f, 0.0f }, shaftAmount = 0.0f;
 	gShaftsLastRan = false;
-	if (gSunShafts <= 0.0f) {
+	if (gSunShafts <= 0.0f || alone) {
 		gShaftsLastSkip = "off";
 	} else if (!view) {
 		gShaftsLastSkip = captured ? "no depth" : "no view/indoors";
@@ -6210,9 +6561,9 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			}
 		}
 	}
-	const bool bloom = gBloom > 0.0f && ensureBloom();
-	const bool grade = gradeActive() && ensureGrade();
-	if (w < 16 || h < 16 || !(ao || fxaa || sharpen || shafts || bloom || grade)) return;
+	const bool bloom = !alone && gBloom > 0.0f && ensureBloom();
+	const bool grade = !alone && gradeActive() && ensureGrade();
+	if (w < 16 || h < 16 || !(bounce || ao || fxaa || sharpen || shafts || bloom || grade)) return;
 	GLint prevProgram = 0, prevVao = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevSampler = 0;
 	GLint prevReadFbo = 0, prevDrawFbo = 0, prevReadBuf = GL_BACK, prevDrawBuf = GL_BACK;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
@@ -6322,6 +6673,93 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		gSkyDepthH = h;
 		depthCopied = false;
 	};
+	// Occlusion and the light bounce work on already-fogged colour, so fade them as haze begins rather than across the
+	// whole visible range, and cap them like contact shadows (60..120 m): farther away a 1.5 m radius only catches
+	// coarse terrain creases and skybox seams.
+	const float visFar = gLastTrsVisDist > 1.0f ? gLastTrsVisDist : 120.0f;
+	const float hazeStart = gLastTrsHazeDist > 0.0f && gLastTrsHazeDist < visFar ? gLastTrsHazeDist : visFar * 0.5f;
+	const float fadeFar = (std::max)(1.0f, (std::min)((std::min)(visFar, hazeStart * 1.1f), 120.0f));
+	const float fadeNear = (std::min)(hazeStart * 0.5f, fadeFar * 0.5f);
+	// Light bounce first: it keeps every pixel's brightness, so ambient occlusion and the stock shadow test read the same.
+	if (bounce && !ensureBounceTargets((w + 1) / 2, (h + 1) / 2, prevDrawFbo)) {
+		gBounceFailed = true;
+		warn("TangerineTrees: light bounce unavailable on this driver (render target).");
+	} else if (bounce) {
+#ifdef TT_GPU_TIME
+		GpuTimer<0> timer;
+#endif
+		GLint samplers[4] = {};
+		for (int i = 0; i < 4; ++i) { // 7 is already free
+			glfn.glActiveTexture(GL_TEXTURE3 + i);
+			if (glfn.hasSamplers) {
+				glGetIntegerv(GL_SAMPLER_BINDING, &samplers[i]);
+				if (samplers[i]) glfn.glBindSampler(3 + i, 0);
+			}
+		}
+		bindSharedDepth(GL_TEXTURE5);
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		depthCopied = true;
+		glfn.glActiveTexture(GL_TEXTURE7);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+		const float* m = gBounceProj;
+		const float proj[4] = { m[0], m[5], m[10], m[14] };
+		const float vp[4] = { (float)gBounceVp[0], (float)gBounceVp[1], (float)gBounceVp[2], (float)gBounceVp[3] };
+		glfn.glUseProgram(gBounceProg);
+		glfn.glUniform1i(gLocBounceTex, 7);
+		glfn.glUniform1i(gLocBounceDepth, 5);
+		glfn.glUniform1i(gLocBounceSrc, 6);
+		glfn.glUniform1i(gLocBounceAux, 4);
+		glfn.glUniform1i(gLocBounceClean, 3);
+		glfn.glActiveTexture(GL_TEXTURE3);
+		glBindTexture(GL_TEXTURE_2D, bounceClean ? TEX_ID_BOUNCE_DEPTH : TEX_ID_AO_DEPTH);
+		glfn.glUniform4fv(gLocBounceProj, 1, proj);
+		glfn.glUniform2f(gLocBounceProjOff, m[8], m[9]);
+		glfn.glUniform4fv(gLocBounceVp, 1, vp);
+		glfn.glUniform2f(gLocBounceWin, (float)x, (float)y);
+		glfn.glUniform2f(gLocBounceFade, fadeNear, fadeFar);
+		glfn.glUniform1f(gLocBounceStrength, gBounce > 0.0f ? gBounce : 1.0f);
+		auto pass = [&](GLuint src, GLuint aux, int mode, float dx, float dy) {
+			glfn.glActiveTexture(GL_TEXTURE4);
+			glBindTexture(GL_TEXTURE_2D, aux);
+			glfn.glActiveTexture(GL_TEXTURE6);
+			glBindTexture(GL_TEXTURE_2D, src);
+			glfn.glUniform1i(gLocBounceMode, mode);
+			glfn.glUniform2f(gLocBounceDir, dx, dy);
+			fullScreen();
+		};
+		auto into = [&](GLuint dst) {
+			glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+		};
+		const GLuint solid = bounceClean ? TEX_ID_BOUNCE_CLEAN : TEX_ID_FXAA;
+		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gBounceFbo);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+		glViewport(0, 0, gBounceW, gBounceH);
+		glfn.glUniform2f(gLocBounceOrigin, 0.0f, 0.0f);
+		into(TEX_ID_BOUNCE_SRC);
+		pass(0, solid, 0, 0.0f, 0.0f);
+		into(TEX_ID_BOUNCE_FACING);
+		pass(0, 0, 1, 0.0f, 0.0f);
+		into(TEX_ID_BOUNCE_A);
+		pass(TEX_ID_BOUNCE_SRC, TEX_ID_BOUNCE_FACING, 2, 0.0f, 0.0f);
+		for (float wide : { 1.0f, 4.0f }) {
+			into(TEX_ID_BOUNCE_B);
+			pass(TEX_ID_BOUNCE_A, 0, 3, wide, 0.0f);
+			into(TEX_ID_BOUNCE_A);
+			pass(TEX_ID_BOUNCE_B, 0, 3, 0.0f, wide);
+		}
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
+		glViewport(x, y, w, h);
+		glfn.glUniform2f(gLocBounceOrigin, (float)x, (float)y);
+		pass(TEX_ID_BOUNCE_A, solid, gBounceDebug ? 5 : 4, 0.0f, 0.0f);
+		for (int i = 0; i < 4; ++i) if (samplers[i]) glfn.glBindSampler(3 + i, (GLuint)samplers[i]);
+		if (drop > 0) { // ambient occlusion's, on unit 6
+			glfn.glActiveTexture(GL_TEXTURE6);
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_GROUND_DEPTH);
+		}
+		glfn.glActiveTexture(GL_TEXTURE7);
+	}
 	if (ao) {
 		bool ok = true;
 		if (gAoW != w || gAoH != h) {
@@ -6356,18 +6794,11 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		}
 		if (ok) {
 			bindSharedDepth(GL_TEXTURE7);
-			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+			if (!depthCopied) glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
 			depthCopied = true;
 			const float* m = gAoProj;
 			const float proj[4] = { m[0], m[5], m[10], m[14] }, vp[4] = { (float)gAoVp[0], (float)gAoVp[1],
 				(float)gAoVp[2], (float)gAoVp[3] };
-			// Occlusion multiplies already-fogged colour, so fade it as haze begins rather than across the whole visible
-			// range, and cap it like contact shadows (60..120 m): farther away a 1.5 m radius only catches coarse
-			// terrain creases and skybox seams.
-			const float visFar = gLastTrsVisDist > 1.0f ? gLastTrsVisDist : 120.0f;
-			const float hazeStart = gLastTrsHazeDist > 0.0f && gLastTrsHazeDist < visFar ? gLastTrsHazeDist : visFar * 0.5f;
-			const float fadeFar = (std::max)(1.0f, (std::min)((std::min)(visFar, hazeStart * 1.1f), 120.0f));
-			const float fadeNear = (std::min)(hazeStart * 0.5f, fadeFar * 0.5f);
 			glfn.glUseProgram(gAoProg);
 			glfn.glUniform1i(gLocAoTex, 7);
 			glfn.glUniform4fv(gLocAoProj, 1, proj);
@@ -8870,6 +9301,7 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	const char* maskCamera = rc ? *((const char* const*)rc + 1) : NULL;
 	const bool view3D = maskSurface && maskCamera && *(const int*)(maskCamera + 0x04) == 0 &&
 		(*(void* const* const*)maskSurface)[0x144 / 4] == SET_DEPTH_MODE;
+	if (view3D) captureBounceView("building");
 	BldStencil mask(true, view3D);
 	gBldDrawing = view3D && self && sunMapWanted() ? (const char*)self - 0x270 : NULL;
 	gInStructure = active;
@@ -8944,6 +9376,7 @@ static void castOwnBody(char* image, void* rc) {
 }
 
 static void __fastcall hookShapeRender(void* self, void* /*edx*/, void* rc) {
+	noteSeeThrough((const char*)self);
 	if (self && rc && ((const char*)self)[0x8d] == 0 && sunMapWanted()) {
 		++gSunStats.hidden;
 		castOwnBody((char*)self, rc);
@@ -9044,6 +9477,7 @@ static bool isJetFlameShape(const char* image, int shapeAt) {
 }
 
 template <int I> static void __fastcall hookFxRender(void* self, void* /*edx*/, void* rc) {
+	noteSeeThrough((const char*)self);
 	const bool was = gInGlowFx;
 	const bool wasSoft = gInSoftFx;
 	const float wasK = gFxBloomK;
@@ -9214,6 +9648,7 @@ typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, in
 
 static void discardPostView() {
 	gAoProjValid = false;
+	gBounceView = gBounceClean = false;
 	gGroundDrop = 0;
 	gBldMaskFrame = 0;
 	endSunView();
@@ -9222,7 +9657,7 @@ static void discardPostView() {
 static void postBeforeHud(const void* ctl) {
 	resetSoftFxView();
 	const bool wantPost = (gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f || gBloom > 0.0f ||
-		gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive()) && gMode > 0;
+		gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive() || bounceWanted()) && gMode > 0;
 	// ensureGLReady also detects a reused context handle and lost objects, so a HUD-first frame (indoors,
 	// or right after Alt-Tab) rebuilds here instead of waiting for the terrain pass to restore post (M8).
 	if (wantPost && ctl && ensureGLReady() && wglGetCurrentContext() == gLastContext) {
@@ -9296,6 +9731,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	gLastTrsVisDist = gLastTrsHazeDist = 0.0f;
 	if (gMode > 0 && (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f))
 		captureAoView(); // sky test & sun shafts
+	captureBounceView("terrain");
 	if (rc && self) {
 		char* camPre = *((char**)rc + 1);
 		char* surfPre = *(char**)rc;
@@ -9846,6 +10282,22 @@ static const char* __cdecl cmdSetAo(void*, int, int argc, const char** argv) {
 	return "True";
 }
 
+static const char* __cdecl cmdSetBounce(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 2.0f) return "False";
+	gBounce = v;
+	print("TangerineTrees: light bounce = %s%%", std::to_string(lroundf(v * 100.0f)).c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdSetBounceDebug(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v) || v < 0 || v > 1) return "False";
+	gBounceDebug = v;
+	print("TangerineTrees: light bounce debug view = %s", v ? "tint" : "off");
+	return "True";
+}
+
 static const char* __cdecl cmdSetSunShadow(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v) || v < 0.0f || v > 1.0f) return "False";
@@ -10294,6 +10746,10 @@ static void tickBench() {
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
 	if (!gBench.hasPrev) {
+#ifdef TT_GPU_TIME
+		gGpuMs[0].clear();
+		gGpuMs[1].clear();
+#endif
 		gBench.prevTick = now;
 		gBench.hasPrev = true;
 		return;
@@ -10335,6 +10791,18 @@ static void tickBench() {
 			gBench.label.c_str(), modeName(gMode), (int)gBench.frameMs.size(),
 			avgFps, avgF, p50, p95, p99, maxF, avgP, passP99);
 		print("%s", line);
+#ifdef TT_GPU_TIME
+		for (std::vector<double>& all : gGpuMs) {
+			if (all.empty()) continue;
+			double sum = 0.0;
+			for (double ms : all) sum += ms;
+			std::sort(all.begin(), all.end());
+			snprintf(line, sizeof(line), "TangerineTrees GPU [%s | N=%d]: %s avg=%.3fms P50=%.3fms P95=%.3fms max=%.3fms",
+				gBench.label.c_str(), (int)all.size(), &all == gGpuMs ? "light bounce" : "clean copy", sum / (double)all.size(),
+				percentileOf(all, 0.50), percentileOf(all, 0.95), all.back());
+			print("%s", line);
+		}
+#endif
 	}
 }
 
@@ -10569,6 +11037,8 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "skyclamp") v = gSkyClamp ? 1.0f : 0.0f;
 	else if (key == "bloomdebug") v = (float)gBloomDebug;
 	else if (key == "ao") v = gAo;
+	else if (key == "bounce") v = gBounce;
+	else if (key == "bouncedebug") v = (float)gBounceDebug;
 	else if (key == "aoradius") v = gAoRadius;
 	else if (key == "aobias") v = gAoBias;
 	else if (key == "sunshadow") v = gSunShadow;
@@ -10593,7 +11063,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 			"occlusion | skyblend | atmofog | mist | fxaa | sharpen | bloom | bloomdebug | antitile | terraindrop | facets | "
 			"edges | polygrid | picmip | saturation | shadowlift | skyambient | worldhaze | skyclamp | buildings | "
 			"buildingrelief | buildingglow | buildingshine | buildinglamps | buildingnormals | buildingdetail | buildingdebug | "
-			"shapelight | shapeskyfill | shapespec | shaperim | softparticles | sunshafts)");
+			"shapelight | shapeskyfill | shapespec | shaperim | softparticles | sunshafts | bounce | bouncedebug)");
 		return "";
 	}
 	snprintf(result, sizeof(result), "%g", v);
@@ -10641,6 +11111,8 @@ static void resetToDefaults() {
 	gSharpen = 0.3f;
 	gBloom = 1.0f;
 	gAo = 0.0f;
+	gBounce = 0.0f;
+	gBounceDebug = 0;
 	gAoRadius = 1.5f;
 	gSunShadow = 0.0f;
 	gHillShadow = 0.3f;
@@ -10748,6 +11220,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("sharpen", gSharpen, 0.0f, 1.0f);
 	tryFloat("bloom", gBloom, 0.0f, 4.0f);
 	tryFloat("ao", gAo, 0.0f, 2.0f);
+	tryFloat("bounce", gBounce, 0.0f, 2.0f);
 	tryFloat("aoradius", gAoRadius, 0.25f, 5.0f);
 	tryFloat("aobias", gAoBias, 0.0f, 0.9f);
 	tryFloat("sunshadow", gSunShadow, 0.0f, 1.0f);
@@ -10887,6 +11360,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gSharpen - 0.3f) > 1e-3f) fprintf(fp, "Sharpen=%.6g\n", gSharpen);
 	if (fabsf(gBloom - 1.0f) > 1e-3f) fprintf(fp, "Bloom=%.6g\n", gBloom);
 	if (gAo != (p.quality ? kQuality.ao : 0.0f)) fprintf(fp, "Ao=%.6g\n", gAo);
+	if (gBounce != 0.0f) fprintf(fp, "Bounce=%.6g\n", gBounce);
 	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.6g\n", gAoRadius);
 	if (gAoBias != 0.5f) fprintf(fp, "AoBias=%.6g\n", gAoBias);
 	if (gSunShadow != (p.quality ? kQuality.sun : 0.0f)) fprintf(fp, "SunShadow=%.6g\n", gSunShadow);
@@ -11070,6 +11544,10 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	else
 		snprintf(line, sizeof(line), "  Sun shafts: %.2f | skipped (%s)", gSunShafts, gShaftsLastSkip);
 	print("%s", line);
+	snprintf(line, sizeof(line), "  Light bounce: %.2f | %s | view from %s | %u solid before the first see-through; %u see-through, %u solid after",
+		gBounce, gBounceLast.ran ? "active" : !bounceWanted() ? "off" : "no view", gBounceLast.from, gBounceLast.solid[0],
+		gBounceLast.clear[0] + gBounceLast.clear[1], gBounceLast.solid[1]);
+	print("%s", line);
 	gStructDraws[0] = gStructDraws[1] = gShapeDraws[0] = gShapeDraws[1] = 0;
 	gShapeLitDraws = 0;
 	gSoftFxDraws = 0;
@@ -11117,6 +11595,8 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetBloomItem", cmdSetBloomItem, 0);
 	addCommand(console, 0, "TangerineTrees::ResetBloomItem", cmdResetBloomItem, 0);
 	addCommand(console, 0, "TangerineTrees::SetAo", cmdSetAo, 0);
+	addCommand(console, 0, "TangerineTrees::SetBounce", cmdSetBounce, 0);
+	addCommand(console, 0, "TangerineTrees::SetBounceDebug", cmdSetBounceDebug, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoRadius", cmdSetAoRadius, 0);
 	addCommand(console, 0, "TangerineTrees::SetSunShadow", cmdSetSunShadow, 0);
 	addCommand(console, 0, "TangerineTrees::SetHillShadow", cmdSetHillShadow, 0);

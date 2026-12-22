@@ -16,6 +16,11 @@ if /i "%~1"=="groundbench" (
     %CXX% /DTT_GROUND_BENCH /FoRelease\GroundBench.obj /LD TangerineTrees.cpp /link /OUT:Release\GroundBench.dll opengl32.lib ole32.lib windowscodecs.lib user32.lib gdi32.lib || exit /b 1
     exit /b 0
 )
+rem gputime: a test build whose Bench also prints the light bounce's own time on the graphics card.
+if /i "%~1"=="gputime" (
+    %CXX% /DTT_GPU_TIME /FoRelease\GpuTime.obj /LD TangerineTrees.cpp /link /OUT:Release\GpuTime.dll opengl32.lib ole32.lib windowscodecs.lib || exit /b 1
+    exit /b 0
+)
 set "CXX=%CXX% /FoRelease\"
 %CXX% /LD TangerineTrees.cpp /link /OUT:%OUT% opengl32.lib ole32.lib windowscodecs.lib || exit /b 1
 echo Built %~dp0%OUT%
