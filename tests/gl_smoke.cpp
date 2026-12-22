@@ -4470,12 +4470,18 @@ static void testOpenGL() {
 		int frameState = 0; // gBldMaskFrame before applyFxaa
 		bool looseRules = true; // looseBatchClearsMask: never inside another draw's scope or without depth writes
 		bool mapRules = true;   // noteCaster and drawSunMaps: what may cast, and all state put back
-		// Two buildings in ITRGeometry's layout: the floor of the scene, with a link (no wall) hanging above it, and a roof.
+		// Buildings in ITRGeometry's layout: the floor of the scene, with a link (no wall) hanging above it, and roofs. Each
+		// in an InteriorShape, listed by its number in the object manager of the terrain.
 		struct TestBuilding {
-			char geometry[0xd4] = {}, surfaces[2 * 0x14] = {};
+			char geometry[0xd4] = {}, surfaces[2 * 0x14] = {}, instance[0xb4] = {}, object[0x2c8] = {};
 			uint16_t vertices[8][2] = {};
 			float points[8][3] = {};
 			TestBuilding(float x0, float y0, float x1, float y1, float z, float linkZ) {
+				static const float inPlace[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+				memcpy(object + 0xa4, inPlace, sizeof(inPlace));
+				*(int*)(object + 0x50) = 4; *(char**)(object + 0x2c4) = instance;
+				*(void* const**)(object + 0x270) = INTERIOR_RENDER_SLOT - 1;
+				*(char**)(instance + 0xb0) = geometry;
 				for (int i = 0; i < 8; ++i) {
 					const int c = i % 4;
 					const float p[3] = { c == 1 || c == 2 ? x1 : x0, c >= 2 ? y1 : y0, i < 4 ? z : linkZ };
@@ -4490,21 +4496,53 @@ static void testOpenGL() {
 				*(int*)(geometry + 0x08) = 2; *(char**)(geometry + 0x18) = surfaces;
 				*(int*)(geometry + 0x6c) = 8; *(void**)(geometry + 0x7c) = vertices;
 				*(int*)(geometry + 0x80) = 8; *(void**)(geometry + 0x90) = points;
-				memcpy(geometry + 0xbc, points, 24);
+				const float box[6] = { x0, y0, z, x1, y1, linkZ };
+				memcpy(geometry + 0xbc, box, sizeof(box));
 			}
 		};
-		static const TestBuilding floorBuilding(-7, 1, 7, 6, -6, -5.5f), roofBuilding(3.5f, 0, 7, 5, -5, -4.5f);
+		static TestBuilding floorBuilding(-7, 1, 7, 6, -6, -5.5f), roofBuilding(3.5f, 0, 7, 5, -5, -4.5f),
+			roofOverhead(17, -3, 23, 3, -8, -7.5f), // turned and moved to 2 m above the eye, off screen: the view looks down
+			farBuilding(-3, 200, 3, 206, 2, 2.5f),  // beside the map
+			notABuilding(-7, -7, 7, 7, 2, 2.5f);    // over everything, but of another class
+		{
+			static const float turned[12] = { 0, 1, 0, -1, 0, 0, 0, 0, 1, 0, -20, 10 };
+			memcpy(roofOverhead.object + 0xa4, turned, sizeof(turned));
+			*(void**)(notABuilding.object + 0x270) = NULL;
+		}
+		static char manager[0xc4 + 4096 * 4] = {}, simTerrain[0x50] = {};
+		*(char**)(simTerrain + 0x4c) = *(char**)(manager + 0x4c) = manager;
+		auto listBuildings = [&](std::initializer_list<TestBuilding*> list) {
+			char** next = (char**)(manager + 0xc4 + 4095 * 4);
+			for (TestBuilding* b : list) { *next = b->object; next = (char**)(b->object + 0x0c); }
+			*next = NULL;
+			gSunWorld = simTerrain;
+		};
+		// Terrain of 2 m squares: flat at the floor's height, with a ridge 3 m high along x = 8 for 16 (and 17, whose ridge
+		// squares are holes). The view is over the next copy of the terrain, which repeats every 256 squares.
+		std::vector<float> ground(257 * 257, -6.0f);
+		std::vector<uint8_t> squares(256 * 256 * 2, 0);
+		auto drawTerrain = [&](int blocker) {
+			for (int y = 0; y < 257; ++y) ground[y * 257 + 132] = blocker == 18 ? -6.0f : -3.0f;
+			for (int y = 0; y < 256; ++y) squares[(y * 256 + 131) * 2] = squares[(y * 256 + 132) * 2] = blocker == 17 ? 8 : 0;
+			glPushMatrix();
+			glTranslatef(-256.0f - 512.0f, -256.0f, 0.0f);
+			static int map = 0;
+			noteTerrain(&map, ground.data(), squares.data(), 2, ++gCacheEpoch);
+			glPopMatrix();
+		};
 		// A shape as hookCullFaces and hookSurfaceFlush see it: two triangles, of which the engine keeps and draws only
 		// the second (the first faces away). It runs before the terrain pass, like shapes in front of a building.
 		// 6 a wide shape, 7 one outside the view whose shadow falls inside it, 8 the first-person weapon, 9 a flyer 12 m
 		// up the sun's ray, 10 the same over a roof. Under a steep sun: 11 the player's own body behind the eye, 12 the
-		// same shape without a body, 13 something 4 m above the weapon.
+		// same shape when the body could not be drawn, 13 something 4 m above the weapon, 14 a shape that close to a camera
+		// outside the player, 15 the body under a roof. 16 to 18 the flyer over terrain (drawTerrain).
 		auto castShape = [&](int blocker) {
 			const float boxes[8][5] = { { -1, 1, 4, 4.5f, -5.6f }, { 6.3f, 1, 7.5f, 4, -5.6f },
 				{ 0.0f, 0.4f, 0.4f, 1.2f, -1.9f }, { 11, 1, 13, 4, -3.6f }, { 11, 1, 13, 4, -3.6f },
 				{ -0.6f, -0.6f, 1, 0.6f, 0.3f }, { -0.6f, -0.6f, 1, 0.6f, 0.3f }, { -0.6f, -0.6f, 2, 0.6f, 3.2f } };
-			const float* b = boxes[blocker - 6];
-			gOwnDraw = blocker == 11 || blocker == 13;
+			const float* b = boxes[blocker >= 16 ? 3 : blocker >= 14 ? 5 : blocker - 6];
+			gOwnDraw = blocker == 11 || blocker == 13 || blocker == 15;
+			gSunStats.hidden = blocker == 8 || (blocker >= 11 && blocker != 14 && blocker < 16); // hookShapeRender's count
 			const float verts[4][4] = { { b[0], b[1], b[4] }, { b[2], b[1], b[4] }, { b[2], b[3], b[4] }, { b[0], b[3], b[4] } };
 			static const int corners[6] = { 0, 1, 2, 2, 3, 0 };
 			float kept[3][4];
@@ -4523,14 +4561,17 @@ static void testOpenGL() {
 			note(flushed);                                              // another 3D view: dropped when the maps are drawn
 			glPopMatrix(); glMatrixMode(GL_MODELVIEW);
 			note(flushed);
-			auto drawBuilding = [](const TestBuilding& b, const TestBuilding& own) {
-				const int batch[5] = { 4, 4, 0, 0, (int)(intptr_t)own.points[4] };
-				noteBlocker(b.geometry, batch);
-			};
-			if (gBldMeshes.empty()) drawBuilding(floorBuilding, roofBuilding); // a batch that is not made of its points
-			mapRules = mapRules && gBlockers.empty() && gSunStats.misplaced == (gShapeShadow && gBldMeshes.empty() ? 1u : 0u);
-			drawBuilding(floorBuilding, floorBuilding);
-			if (blocker == 10) drawBuilding(roofBuilding, roofBuilding);
+			if (blocker == 10) listBuildings({ &notABuilding, &floorBuilding, &farBuilding, &roofBuilding });
+			else if (blocker == 15) listBuildings({ &notABuilding, &floorBuilding, &farBuilding, &roofOverhead });
+			else listBuildings({ &notABuilding, &floorBuilding, &farBuilding });
+			if (blocker == 15) { // the engine's own way to place that roof
+				BldDrawn drawn = { roofOverhead.object, {} };
+				glPushMatrix(); glTranslatef(0, -20, 10); glRotatef(90, 0, 0, 1);
+				glGetFloatv(GL_MODELVIEW_MATRIX, drawn.modelview);
+				glPopMatrix();
+				gBldDrawn.push_back(drawn);
+			}
+			if (blocker >= 16) drawTerrain(blocker);
 			SunMesh bad = mesh; // an engine pointer that is not readable must not be followed
 			bad.corners = (const int*)16;
 			gSunMesh = bad;
@@ -4540,6 +4581,8 @@ static void testOpenGL() {
 		};
 		// floorBld: the receiver is a building. blocker: 1 a building, 2 a shape drawn after everything else, 3 a batch
 		// outside every render hook (a mounted weapon), as hookSurfaceFlush draws it, 6 to 10 castShape's.
+		// pressed: 11 to 15 with that ground 0.6 m from the eye, in the middle 64 pixels of a 1080p screen.
+		bool pressed = false;
 		auto drawScene = [&](bool floorBld, int blocker, std::vector<uint8_t>& out) {
 			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 			glViewport(0, 0, S, S);
@@ -4550,7 +4593,8 @@ static void testOpenGL() {
 			glStencilMask(0xff);
 			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 			glClearStencil(0);
-			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 200.0);
+			const double half = pressed ? 0.1 * S / 1920 : 0.1;
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-half, half, -half, half, 0.1, 200.0);
 			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
 			glEnable(GL_DEPTH_TEST);
 			glDepthFunc(GL_LEQUAL);
@@ -4578,8 +4622,8 @@ static void testOpenGL() {
 			// The same batch closer than 2 m, as the first-person weapon (4), and just past it (5), over a floor 0.4 m behind.
 			if (blocker == 8) { BldStencil nearFloor(true); quad(-3.0f, 0.2f, 3.0f, 3.0f, -2.3f); }
 			if (blocker == 10) { BldStencil roof(true); quad(3.5f, 0, 7, 5, -5); }
-			if (blocker >= 11) { // the ground at the player's feet, and the weapon in front of the eye
-				{ BldStencil feet(true); quad(-3, -3, 3, 3, -1.5f); }
+			if (blocker >= 11 && blocker < 16) { // the ground at the player's feet, and the weapon in front of the eye
+				{ BldStencil feet(true); quad(-3, -3, 3, 3, pressed ? -0.6f : -1.5f); }
 				BldStencil weapon(false, looseBatchClearsMask());
 				quad(0, 0, 0.3f, 0.3f, -0.8f);
 			}
@@ -4599,6 +4643,7 @@ static void testOpenGL() {
 				};
 				state(was, matWas);
 				mapRules = mapRules && drawSunMaps() && gCasters.size() == 1 && gSunStats.otherProj == 1; // applyFxaa draws them again
+				mapRules = mapRules && gBlockers.size() == (blocker == 10 || blocker == 15 ? 2u : 1u);
 				state(now, matNow);
 				mapRules = mapRules && memcmp(was, now, sizeof(was)) == 0 && memcmp(matWas, matNow, sizeof(matWas)) == 0;
 				glDisable(GL_CULL_FACE); glCullFace(GL_BACK);
@@ -4668,6 +4713,16 @@ static void testOpenGL() {
 		drawScene(true, 8, mapHeld);
 		drawScene(true, 9, mapFar);
 		drawScene(true, 10, mapRoof);
+		const bool twoBuildings = gBldMeshes.size() == 2;
+		std::vector<uint8_t> ridge, holes, flat;
+		drawScene(true, 16, ridge);
+		drawScene(true, 17, holes);
+		drawScene(true, 18, flat);
+		printf("  terrain: flyer behind a ridge %d, through its holes %d, over flat ground %d\n",
+			at(ridge, 0.24f, 2.5f), at(holes, 0.24f, 2.5f), at(flat, 0.24f, 2.5f));
+		check(at(ridge, 0.24f, 2.5f) >= 250, "Shape shadow: a hill between the flyer and the ground takes the shadow");
+		check(at(holes, 0.24f, 2.5f) < 210 && at(flat, 0.24f, 2.5f) < 210,
+			"Shape shadow: holes in the terrain let it through, and the ground it falls on does not hide it");
 		gShapeShadow = 0;
 		drawScene(true, 7, marchOutside);
 		const int onRoof = at(mapRoof, 4.5f * 6 / 5, 2.5f * 6 / 5); // the roof is 5 m away, the floor 6 m
@@ -4684,16 +4739,25 @@ static void testOpenGL() {
 		check(shaded(mapHeld) == 0, "Shape shadow: the first-person weapon casts nothing");
 		check(at(mapFar, 0.24f, 2.5f) < 210 && at(mapRoof, 0.24f, 2.5f) >= 250 && onRoof < 210,
 			"Shape shadow: a flyer shades the ground 12 m below; a roof between takes the shadow and the floor under it stays lit");
-		check(mapRules && gBldMeshes.size() == 2 && gBldMeshes[0].count == 6 && glGetError() == GL_NO_ERROR,
+		check(mapRules && twoBuildings && gBldMeshes[0].count == 6 && glGetError() == GL_NO_ERROR,
 			"Shape shadow: only the view's own opaque meshes cast, links are not walls, all state restored");
 		{ // first person: the player's own body
 			static const float steep[] = { -0.3f, 0, -0.95f };
-			std::vector<uint8_t> body, noBody, above;
+			std::vector<uint8_t> body, noBody, above, outside, indoors;
 			gPlanetShadowDir = steep;
 			gShapeShadow = 1;
 			drawScene(true, 11, body);
 			drawScene(true, 12, noBody);
 			drawScene(true, 13, above);
+			drawScene(true, 14, outside);
+			drawScene(true, 15, indoors);
+			std::vector<uint8_t> close, closeNoBody;
+			pressed = true;
+			drawScene(true, 11, close);
+			drawScene(true, 12, closeNoBody);
+			pressed = false;
+			printf("  own body: on a surface 0.6 m away %d of %d px, without a body %d\n", shaded(close), S * S, shaded(closeNoBody));
+			check(shaded(close) == S * S && shaded(closeNoBody) == 0, "Own body: its shadow stays whole on a wall right in front of the eye");
 			gShapeShadow = 0;
 			gPlanetShadowDir = dir;
 			auto px = [&](const std::vector<uint8_t>& p, float x, float y, float away) { // a point that far from the eye
@@ -4706,6 +4770,11 @@ static void testOpenGL() {
 				"Own body: a body behind the eye shades the ground at its feet, closer than 2 m, and only where the sun puts it");
 			check(px(body, 0.15f, 0.15f, 0.8f) >= 250 && px(above, 0.15f, 0.15f, 0.8f) < 210,
 				"Own body: it does not darken the weapon it holds; a flyer above still does");
+			printf("  own body: under a roof %d px | a shape close to a camera outside the player %d\n", shaded(indoors),
+				px(outside, -0.5f, 0.3f, 1.5f));
+			check(shaded(indoors) == 0, "Own body: under a roof the camera does not see, where no sun falls, it casts nothing");
+			check(gBldOff >= 0 && gBldOff < 1e-4f, "Shape shadow: a building stands where the engine's matrix puts it");
+			check(px(outside, -0.5f, 0.3f, 1.5f) < 210, "Shape shadow: a shape within 2 m of a camera outside the player keeps its shadow");
 			check(shaded(noBody) == 0 && mapRules && glGetError() == GL_NO_ERROR,
 				"Own body: without it, nothing closer than 2 m casts");
 			// The eye inside a box: the engine keeps a face when dot(normal, vertex - eye) <= 0, so none of an inside-out view.
@@ -4724,6 +4793,17 @@ static void testOpenGL() {
 			memcpy(&flags, out, 4);
 			check(flags == 3 && memcmp(out + 1, player + 1, 9 * sizeof(float)) == 0 && out[10] == 9 && out[11] == 20 && out[12] == 32,
 				"Own body: a mounted item follows the player's place and heading");
+		}
+		{
+			char* const page = (char*)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+			DWORD was = 0;
+			bool ok = sunReadable(page, 8) && sunReadable(page + 8, 8184) && !sunReadable((void*)16, 4);
+			VirtualProtect(page, 4096, PAGE_NOACCESS, &was);
+			endSunView();
+			ok = ok && !sunReadable(page, 8) && !sunReadable(page + 4000, 200) && sunReadable(page + 4096, 4096);
+			VirtualFree(page, 0, MEM_RELEASE);
+			endSunView();
+			check(ok, "Shape shadow: a remembered memory check ends with the view and never covers unreadable memory");
 		}
 		{ // the camera moves, a point of the world stays put: it may only move by whole texels of the map
 			const float posWas[3] = { gViewPos[0], gViewPos[1], gViewPos[2] }, world[3] = { 3, 5, -20 };

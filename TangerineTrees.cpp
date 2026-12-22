@@ -94,8 +94,8 @@ static void** const ENDFRAME_SLOT = (void**)0x00660c64;           // SimGame::en
 static void** const TERRAIN_RENDER_SLOT = (void**)0x00667940;     // SimTerrain::RenderImage::render vtable slot
 static void* const TERRAIN_RENDER_ORIG = (void*)0x00534ef0;       // SimTerrain::RenderImage::render
 static void* const SET_DEPTH_MODE = (void*)0x00423390;            // OpenGL GFXSurface vtable +0x144
-#ifndef TANGERINE_TEST
 static void** const INTERIOR_RENDER_SLOT = (void**)0x0065aa34;    // InteriorShape::RenderImage::render vtable slot
+#ifndef TANGERINE_TEST
 static void* const INTERIOR_RENDER_ORIG = (void*)0x0049d610;      // InteriorShape::RenderImage::render
 static const char* const GFX_HAS_VERTEX_ARRAYS = (const char*)0x00701318; // engine detected GL >= 1.1
 static const char* const GFX_USE_VERTEX_ARRAYS = (const char*)0x006c712c; // engine vertex-array switch
@@ -256,6 +256,7 @@ static void warn(const char* fmt, const char* a = "", const char* b = "") { prin
 #define GL_STREAM_DRAW                      0x88E0
 #define GL_STATIC_DRAW                      0x88E4
 #define GL_DEPTH_COMPONENT16                0x81A5
+#define GL_DEPTH_CLAMP                      0x864F
 #define GL_STREAM_READ                      0x88E1
 #define GL_READ_ONLY                        0x88B8
 #define GL_TEXTURE_BASE_LEVEL               0x813C
@@ -2269,7 +2270,7 @@ static const GLuint TEX_ID_GROUND_DEPTH = 0x54540014u;
 static const GLuint TEX_ID_GROUND_COLOR = 0x54540015u;
 static const GLuint TEX_ID_BLD_MASK = 0x54540016u;   // the view's depth and stencil, read as stencil: building pixels
 static const GLuint TEX_ID_SUN_MAP = 0x54540017u;    // depth of the view's shapes as the sun sees them
-static const GLuint TEX_ID_SUN_BLOCK = 0x54540018u;  // depth of the first building surface below them
+static const GLuint TEX_ID_SUN_BLOCK = 0x54540018u;  // depth of the first building or terrain surface the sun meets
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -3076,13 +3077,13 @@ static GLint gBldStencilBits = -1;     // the view's stencil bits, read at the f
 static GLsizei gBldMaskW = 0, gBldMaskH = 0;
 static GLint gLocAoBldMask = -1, gLocAoBldMaskOn = -1;
 // Shape shadows from a sun map: the whole of every shape in view is drawn from the sun, not just the pixels or the faces
-// the camera sees. A second map holds the first building surface below each shape, which ends its shadow: a flyer shades
-// the roof, not the room below. Replaces the contact march while SetContactMask is 2.
+// the camera sees. A second map holds the first building or terrain surface the sun meets. Only that surface can be in a
+// shape's shadow, as nothing below it is in the sun: a flyer shades the roof, not the room, and the near side of a hill,
+// not the valley behind it. Replaces the contact march while SetContactMask is 2.
 static int gShapeShadow = 1;           // TangerineTrees::SetShapeShadow, not saved: 1 sun map, 0 contact march
 static const GLsizei SUN_MAP_SIZE = 4096;
 static const float SUN_MAP_R = 64.0f, SUN_MAP_SPAN = 600.0f; // metres: half its width, and its whole depth
-static GLuint gSunFbo[2] = {};         // the shapes, and the buildings below them
-static GLuint gSunBlockProg = 0;
+static GLuint gSunFbo[2] = {};         // the shapes, and the buildings and terrain
 static bool gSunFailed = false;        // in this GL context
 static bool gSunNoHook = false;        // hookCullFaces could not be installed: the march stays
 static float gSunMap[3][4] = {};       // eye space to the sun map's clip space, by rows
@@ -3104,11 +3105,24 @@ static std::vector<float> gCasterVerts;
 static std::vector<SunBatch> gCasters, gBlockers;
 struct BldMesh { const void *geometry, *points; int surfaces; float box[6]; GLuint vbo; GLsizei count; };
 static std::vector<BldMesh> gBldMeshes; // buildings' triangles, one buffer per geometry
+// Info: where the engine drew each building of this view (its InteriorShape), and the largest difference from noteBlocker's
+// own placing in any matrix element, -1 not yet seen.
+struct BldDrawn { const char* object; float modelview[16]; };
+static std::vector<BldDrawn> gBldDrawn;
+static float gBldOff = -1.0f;
+static const char* gSunWorld = NULL;    // the SimTerrain this view drew: leads to the map's buildings (noteBuildings)
 static GLuint gSunVao = 0, gCasterVbo = 0;
+// The whole map's terrain at full detail, in blocks of 16x16 squares, and where this view drew it (seen).
+struct SunTerrain { GLuint vbo, ebo; const void* block; int squareSize; uint64_t epoch; float modelview[16], proj[16]; bool seen; };
+static SunTerrain gSunTerrain = {};
 // Info: meshes that passed the engine's face step, those that became casters and their triangles, opaque batches that
-// matched no mesh, batches of another view, buildings and their triangles, buildings whose batch is not made of their
-// points; in first person the player's own meshes, those that became casters, and the mounted items asked for.
-struct SunStats { unsigned meshes, casters, triangles, unmatched, otherProj, buildings, wallTriangles, misplaced, ownMeshes, own, ownItems; };
+// matched no mesh, batches of another view, buildings over the map and their triangles; in first person the player's own
+// meshes, those that became casters, and the mounted items asked for; players whose eyes the camera is at, terrain blocks
+// drawn, all buildings listed.
+struct SunStats {
+	unsigned meshes, casters, triangles, unmatched, otherProj, buildings, wallTriangles, ownMeshes, own, ownItems, hidden,
+		terrainBlocks, listed;
+};
 static SunStats gSunStats = {}, gSunLast = {};
 static float gAoProj[16] = {};          // the 3D view's projection, taken at the terrain pass
 static GLint gAoVp[4] = {};             // and its viewport (window pixels)
@@ -3313,7 +3327,8 @@ static void resetGLHandlesForNewContext() {
 	gBldMaskW = gBldMaskH = 0;
 	gBldMaskFrame = 0;
 	gBldStencilOk = false;
-	gSunFbo[0] = gSunFbo[1] = gSunBlockProg = gSunVao = gCasterVbo = 0;
+	gSunFbo[0] = gSunFbo[1] = gSunVao = gCasterVbo = 0;
+	gSunTerrain = {};
 	gSunFailed = false;
 	gBldMeshes.clear(); // their buffers are gone with the context
 	gCasters.clear();
@@ -3395,8 +3410,8 @@ static void releaseGLResources() {
 			glDeleteTextures(2, ids);
 			glfn.glDeleteVertexArrays(1, &gSunVao);
 			glfn.glDeleteBuffers(1, &gCasterVbo);
-			if (gSunBlockProg) glfn.glDeleteProgram(gSunBlockProg);
 		}
+		if (gSunTerrain.vbo) glfn.glDeleteBuffers(2, &gSunTerrain.vbo); // and ebo, next to it
 		for (const BldMesh& m : gBldMeshes) if (m.vbo) glfn.glDeleteBuffers(1, &m.vbo);
 		if (gAoW) {
 			const GLuint ids[3] = { TEX_ID_AO_DEPTH, TEX_ID_AO_A, TEX_ID_AO_B };
@@ -5263,7 +5278,7 @@ static const char* kAoFS =
 "uniform int uBldMaskOn;\n"
 "uniform int uSunOn;\n"          // 0 march, 1 the sun map holds this view's shapes, 2 no shape drawn: no shadow
 "uniform sampler2D uSunDepth;\n" // the shapes nearest the sun
-"uniform sampler2D uSunBlock;\n" // the first building surface below them
+"uniform sampler2D uSunBlock;\n" // the first building or terrain surface the sun meets
 "uniform vec4 uSunMap[3];\n"     // eye space to their clip space
 "out vec4 fragColor;\n"
 "ivec2 size;\n"
@@ -5312,7 +5327,7 @@ static const char* kAoFS =
 "        vec3 dy = axisDiff(p, P, dist, ivec2(0, 1), okY);\n"
 "        vec3 c = cross(dx, dy);\n"
 "        float cc = dot(c, c);\n"
-"        if (!okX || !okY || !(cc > 1e-12)) {\n"
+"        if (!okX || !okY || !(cc > 1e-24)) {\n" // the pixel's area on the surface, squared: 1e-12 is a wall 0.6 m away at 1080p
 "            fragColor = uMode == 3 ? vec4(0.5, 0.5, 1.0, 1.0) : vec4(1.0, enc, 1.0);\n"
 "            return;\n"
 "        }\n"
@@ -5368,7 +5383,7 @@ static const char* kAoFS =
 // The weapon in first person is inside its owner's shadow: only what is farther up than the owner reaches shades it.
 "                    float clear = ground ? 0.0 : uBldMaskOn != 0 && dist < 2.0 ? 3.0 : 0.6;\n"
 "                    float slope = dot(N, uSun), shade = 0.0;\n"
-// How far this surface may lie below its own depth in the buildings' map: more where the sun grazes it. A real floor in
+// How far this surface may lie below its own depth in the second map: more where the sun grazes it. A real floor in
 // between is metres away.
 "                    float slack = 0.15 + min(0.1 * sqrt(1.0 - min(slope * slope, 1.0)) / slope, 1.0);\n"
 // 4x4 texels with cubic B-spline weights: the player's own shadow is 2 m from the eye, where blending 2x2 shows 3 cm steps.
@@ -5518,6 +5533,20 @@ static bool sunBatch(SunBatch& batch) {
 	return true;
 }
 
+// isReadableMemoryRange for what is asked at every mesh and building: Windows takes about 4 us to answer, so an answer
+// holds for its whole region until the view ends.
+struct MemoryRegion { uintptr_t from, to; };
+static MemoryRegion gSunReadable[16] = {};
+static unsigned gSunReadableNext = 0;
+static bool sunReadable(const void* addr, size_t len) {
+	const uintptr_t at = (uintptr_t)addr;
+	for (const MemoryRegion& r : gSunReadable) if (at >= r.from && at < r.to && len <= r.to - at) return true;
+	MEMORY_BASIC_INFORMATION mbi;
+	if (!isReadableMemoryRange(addr, len) || VirtualQuery(addr, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+	gSunReadable[gSunReadableNext++ % 16] = { (uintptr_t)mbi.BaseAddress, (uintptr_t)mbi.BaseAddress + mbi.RegionSize };
+	return true;
+}
+
 // A shape batch is about to be drawn: keep all faces of its mesh, those turned away from the camera too. verts is the
 // flush's own array {count, cap, -, -, data}; the mesh is this batch's only when it starts with the corners the engine
 // kept, still in object space.
@@ -5528,18 +5557,18 @@ static void noteCaster(const int* verts) {
 	SunBatch batch = {};
 	if (!sunMapWanted() || gBldMarkScope || !verts || verts[0] <= 0 || !sunBatch(batch)) return;
 	const float* const drawn = (const float*)(intptr_t)verts[4];
-	if (mesh.faces <= 0 || mesh.first < 0 || verts[0] != mesh.kept || !isReadableMemoryRange(drawn, 3 * sizeof(float)) ||
-		!isReadableMemoryRange(mesh.verts + 4 * mesh.first, 3 * sizeof(float)) ||
+	if (mesh.faces <= 0 || mesh.first < 0 || verts[0] != mesh.kept || !sunReadable(drawn, 3 * sizeof(float)) ||
+		!sunReadable(mesh.verts + 4 * mesh.first, 3 * sizeof(float)) ||
 		memcmp(drawn, mesh.verts + 4 * mesh.first, 3 * sizeof(float)) != 0) {
 		++gSunStats.unmatched;
 		return;
 	}
 	const size_t at = gCasterVerts.size(), corners = (size_t)mesh.faces * 3;
 	if (corners > 65536 * 3 || at > 9 * 400000) return; // far past any real view
-	if (!isReadableMemoryRange(mesh.corners, corners * sizeof(int))) return;
+	if (!sunReadable(mesh.corners, corners * sizeof(int))) return;
 	const auto range = std::minmax_element(mesh.corners, mesh.corners + corners);
 	if (*range.first < 0 || *range.second > 1 << 20 ||
-		!isReadableMemoryRange(mesh.verts, ((size_t)*range.second + 1) * 4 * sizeof(float)))
+		!sunReadable(mesh.verts, ((size_t)*range.second + 1) * 4 * sizeof(float)))
 		return;
 	gCasterVerts.resize(at + corners * 3);
 	for (size_t i = 0; i < corners; ++i)
@@ -5598,11 +5627,41 @@ static bool buildingTriangles(const char* g, std::vector<float>& out) {
 	return !out.empty();
 }
 
-// A building's first batch is about to be drawn: remember its triangles, which end the shadows that fall on them. verts is
-// the batch's own array {count, cap, -, -, data}; the engine copies the building's points into it as they are.
-static void noteBlocker(const char* geometry, const int* verts) {
+// Row k of the map's matrix times a modelview: how far each object axis moves a point in the map. Returns where the
+// object's origin lies.
+static float sunMapRow(const float modelview[16], int k, float row[3]) {
+	float at = gSunMap[k][3];
+	for (int i = 0; i < 3; ++i) {
+		row[i] = 0;
+		for (int c = 0; c < 3; ++c) row[i] += gSunMap[k][c] * modelview[i * 4 + c];
+		at += gSunMap[k][i] * modelview[12 + i];
+	}
+	return at;
+}
+
+// A building of the map (InteriorShape), on screen or not: its triangles end the shadows that fall on them. Its matrix at
+// +0xa0: flags, a 3x3 rotation by rows for row vectors, the translation.
+static void noteBlocker(const char* object, const char* geometry) {
 	SunBatch batch = {};
-	if (!sunMapWanted() || !sunBatch(batch) || !isReadableMemoryRange(geometry, 0xd4)) return;
+	const float* const world = (const float*)(object + 0xa4);
+	if (!sunReadable(geometry, 0xd4)) return;
+	const float* const box = (const float*)(geometry + 0xbc); // least corner, greatest corner
+	for (int i = 0; i < 4; ++i)
+		for (int k = 0; k < 3; ++k)
+			for (int c = 0; c < 3; ++c)
+				batch.modelview[i * 4 + k] += gViewRot[c * 3 + k] * (world[i * 3 + c] - (i == 3 ? gViewPos[c] : 0.0f));
+	batch.modelview[15] = 1.0f;
+	for (const BldDrawn& d : gBldDrawn)
+		if (d.object == object)
+			for (int i = 0; i < 16; ++i) gBldOff = (std::max)(gBldOff, fabsf(d.modelview[i] - batch.modelview[i]));
+	for (int k = 0; k < 3; ++k) { // beside the map, or below all of it: cannot stand between the sun and what it covers
+		float row[3], reach = 0, mid = sunMapRow(batch.modelview, k, row);
+		for (int i = 0; i < 3; ++i) {
+			mid += row[i] * 0.5f * (box[i] + box[3 + i]);
+			reach += fabsf(row[i]) * 0.5f * (box[3 + i] - box[i]);
+		}
+		if (!(mid - reach <= 1.0f && (k == 2 || mid + reach >= -1.0f))) return;
+	}
 	const void* const points = *(const void* const*)(geometry + 0x90);
 	const int surfaces = *(const int*)(geometry + 0x08);
 	const BldMesh* mesh = NULL;
@@ -5610,16 +5669,6 @@ static void noteBlocker(const char* geometry, const int* verts) {
 		if (m.geometry == geometry && m.points == points && m.surfaces == surfaces &&
 			memcmp(m.box, geometry + 0xbc, sizeof(m.box)) == 0) { mesh = &m; break; }
 	if (!mesh) {
-		// The matrices of this batch must be those of the points: its first corner is one of them.
-		const int count = *(const int*)(geometry + 0x80);
-		const char* const drawn = verts && verts[0] > 0 ? (const char*)(intptr_t)verts[4] : NULL;
-		bool own = false;
-		if (count > 0 && count <= 65536 && isReadableMemoryRange(points, (size_t)count * 12) && isReadableMemoryRange(drawn, 12))
-			for (int i = 0; i < count && !own; ++i) own = memcmp((const char*)points + i * 12, drawn, 12) == 0;
-		if (!own) {
-			++gSunStats.misplaced;
-			return;
-		}
 		if (gBldMeshes.size() >= 512) { // several maps' worth: start again
 			for (const BldMesh& m : gBldMeshes) if (m.vbo) glfn.glDeleteBuffers(1, &m.vbo);
 			gBldMeshes.clear();
@@ -5648,7 +5697,78 @@ static void noteBlocker(const char* geometry, const int* verts) {
 	gSunStats.wallTriangles += (unsigned)mesh->count / 3;
 }
 
+// Every building of the map, from the engine's own list, as those off screen stand in the sun's way too. Only reads.
+// SimTerrain +0x4c: the client's SimManager (its own +0x4c is itself, 0x0051eb20), whose +0xc4 is a table of 4096 chains
+// of all its objects (SimIdDictionary::insert, 0x005257f0; next at +0x0c). An InteriorShape has bit 4 at +0x50 and its
+// render image at +0x270 (0x00498f00). The image is drawn with the matrix at +0xa0 (0x00497d50) and the ITRInstance at
+// +0x2c4, whose +0xb0 is the geometry of its present detail level (_setDetailLevel, 0x004f3240), there from when the
+// building is made.
+// ponytail: a building off screen keeps the detail level it was last drawn with.
+static void noteBuildings() {
+	if (!sunReadable(gSunWorld, 0x50)) return;
+	const char* const manager = *(const char* const*)(gSunWorld + 0x4c);
+	if (!sunReadable(manager, 0xc4 + 4096 * sizeof(void*)) || *(const char* const*)(manager + 0x4c) != manager) return;
+	int left = 1 << 17; // objects to look at, should a chain ever loop
+	for (int i = 0; i < 4096; ++i)
+		for (const char* o = ((const char* const*)(manager + 0xc4))[i]; o && --left > 0; o = *(const char* const*)(o + 0x0c)) {
+			if (!sunReadable(o, 0x54)) break;
+			if (!(*(const uint32_t*)(o + 0x50) & 4) || !sunReadable(o, 0x2c8)) continue;
+			if ((uintptr_t)INTERIOR_RENDER_SLOT - *(const uintptr_t*)(o + 0x270) >= 0x40) continue; // that class's vtable
+			const char* const instance = *(const char* const*)(o + 0x2c4);
+			if (!sunReadable(instance, 0xb4)) continue;
+			++gSunStats.listed;
+			noteBlocker(o, *(const char* const*)(instance + 0xb0));
+		}
+}
+
+// The terrain pass is about to draw: remember where, and once per map (epoch) the ground itself. h: 257x257 heights by
+// rows. squares: 2 bytes each, flags first, where any of 0x38 is a hole (GridBlock::getPolys, 0x0056d7f0, skips those).
+static void noteTerrain(const void* block, const float* h, const uint8_t* squares, int squareSize, uint64_t epoch) {
+	SunTerrain& t = gSunTerrain;
+	if (!sunMapWanted()) return;
+	glGetFloatv(GL_MODELVIEW_MATRIX, t.modelview);
+	glGetFloatv(GL_PROJECTION_MATRIX, t.proj);
+	t.seen = true;
+	if (t.vbo && t.block == block && t.squareSize == squareSize && t.epoch == epoch) return;
+	t.block = block;
+	t.squareSize = squareSize;
+	t.epoch = epoch;
+	std::vector<float> verts;
+	verts.reserve(257 * 257 * 3);
+	for (int y = 0; y < 257; ++y)
+		for (int x = 0; x < 257; ++x) {
+			const float z = h[y * 257 + x];
+			verts.insert(verts.end(), { (float)(x * squareSize), (float)(y * squareSize), isfinite(z) ? z : 0.0f });
+		}
+	std::vector<uint32_t> ids;
+	ids.reserve(256 * 256 * 6);
+	for (int tile = 0; tile < 256; ++tile)
+		for (int i = 0; i < 256; ++i) {
+			const int x = (tile & 15) * 16 + (i & 15), y = (tile >> 4) * 16 + (i >> 4);
+			const uint32_t a = y * 257 + x, b = a + 1, c = a + 258, d = a + 257; // corners anticlockwise
+			if (squares[(y * 256 + x) * 2] & 0x38) ids.insert(ids.end(), 6, a); // no area: every block keeps its size
+			else if ((x + y) & 1) ids.insert(ids.end(), { a, b, d, b, c, d });
+			else ids.insert(ids.end(), { a, b, c, a, c, d }); // kEvenSquaresMain
+		}
+	GLint buffer = 0;
+	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
+	if (!t.vbo) {
+		glfn.glGenBuffers(1, &t.vbo);
+		glfn.glGenBuffers(1, &t.ebo);
+	}
+	// Both through GL_ARRAY_BUFFER: the element binding belongs to whichever vertex array the engine has bound.
+	glfn.glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+	glfn.glBufferData(GL_ARRAY_BUFFER, verts.size() * sizeof(float), verts.data(), GL_STATIC_DRAW);
+	glfn.glBindBuffer(GL_ARRAY_BUFFER, t.ebo);
+	glfn.glBufferData(GL_ARRAY_BUFFER, ids.size() * sizeof(uint32_t), ids.data(), GL_STATIC_DRAW);
+	glfn.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)buffer);
+}
+
 static void endSunView() {
+	gSunTerrain.seen = false;
+	gSunWorld = NULL;
+	gBldDrawn.clear();
+	memset(gSunReadable, 0, sizeof(gSunReadable));
 	gCasterVerts.clear();
 	gCasters.clear();
 	gBlockers.clear();
@@ -5682,13 +5802,42 @@ static bool aimSunMap() {
 	return true;
 }
 
-static const char* kSunBlockVS =
-"#version 330 compatibility\n"
-"void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n";
-static const char* kSunBlockFS = // keeps the building surfaces below the nearest shape (0.1 m of slack: feet, elevators)
-"#version 330 compatibility\n"
-"uniform sampler2D uCasters;\n"
-"void main() { if (gl_FragCoord.z < texelFetch(uCasters, ivec2(gl_FragCoord.xy), 0).r - 0.1 / 600.0) discard; }\n"; // SUN_MAP_SPAN
+// The blocks of terrain that can stand between the sun and the map's square, out to 900 m from its middle. 0.3 m lower,
+// so that floors level with the ground, or just under it, keep their shadows.
+// ponytail: always full detail. The engine coarsens ground only past 500 m at 1920x1080, far outside the map; if that
+// ground came closer it could lie under this one and lose its shadows. Then draw the view's own terrain instead.
+static void drawSunTerrain() {
+	const SunTerrain& t = gSunTerrain;
+	if (!t.seen || !t.vbo || memcmp(t.proj, gAoProj, sizeof(t.proj)) != 0) return;
+	// The map's box in terrain coordinates: the rows of map * modelview are at right angles, so each inverts by itself.
+	float mid[2] = {}, reach[2] = {};
+	for (int k = 0; k < 3; ++k) {
+		float row[3];
+		const float at = sunMapRow(t.modelview, k, row), n = row[0] * row[0] + row[1] * row[1] + row[2] * row[2];
+		for (int i = 0; i < 2; ++i) {
+			mid[i] += row[i] / n * ((k == 2 ? -1.0f : 0.0f) - at);
+			reach[i] += fabsf(row[i]) / n * (k == 2 ? 2.0f : 1.0f);
+		}
+	}
+	const float size = 16.0f * t.squareSize;
+	int from[2], to[2];
+	for (int i = 0; i < 2; ++i) {
+		if (!(fabsf(mid[i]) < 1e6f && reach[i] < 4096.0f)) return;
+		from[i] = (int)floorf((mid[i] - reach[i]) / size);
+		to[i] = (int)floorf((mid[i] + reach[i]) / size);
+	}
+	if ((to[0] - from[0] + 1) * (to[1] - from[1] + 1) > 4096) return; // squares of 1 or 2 m: no such map is known
+	glfn.glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+	glVertexPointer(3, GL_FLOAT, 0, NULL);
+	glfn.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t.ebo); // of gSunVao
+	for (int y = from[1]; y <= to[1]; ++y)
+		for (int x = from[0]; x <= to[0]; ++x) { // the terrain repeats every 16 blocks
+			glLoadMatrixf(t.modelview);
+			glTranslatef((x - (x & 15)) * size, (y - (y & 15)) * size, -0.3f);
+			glDrawElements(GL_TRIANGLES, 256 * 6, GL_UNSIGNED_INT, (const void*)(((y & 15) * 16 + (x & 15)) * 256 * 6 * sizeof(uint32_t)));
+			++gSunStats.terrainBlocks;
+		}
+}
 
 static bool ensureSunMaps() {
 	if (gSunFbo[0]) return true;
@@ -5722,24 +5871,20 @@ static bool ensureSunMaps() {
 	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevFbo[1]);
 	glfn.glGenVertexArrays(1, &gSunVao);
 	glfn.glGenBuffers(1, &gCasterVbo);
-	gSunBlockProg = buildProgram(kSunBlockVS, kSunBlockFS);
-	if (!gSunBlockProg) gSunFailed = true;
 	if (gSunFailed) warn("TangerineTrees: shape sun shadows unavailable on this driver.");
 	return !gSunFailed;
 }
 
-// Draws the view's shapes, then the buildings below them, from the sun. Runs once, when the view is complete: shapes in
+// Draws the view's shapes, then its buildings and the terrain, from the sun. Runs once, when the view is complete: shapes in
 // front of a building come before the terrain pass that tells where the camera looks. False: nothing casts in this view.
 static bool drawSunMaps() {
-	auto drop = [](std::vector<SunBatch>& batches) { // other views: the commander map, a model in a menu
-		const size_t before = batches.size();
-		batches.erase(std::remove_if(batches.begin(), batches.end(), [](const SunBatch& b) {
-			return memcmp(b.proj, gAoProj, sizeof(b.proj)) != 0; }), batches.end());
-		gSunStats.otherProj += (unsigned)(before - batches.size());
-	};
-	drop(gCasters);
-	drop(gBlockers);
+	const size_t before = gCasters.size();
+	gCasters.erase(std::remove_if(gCasters.begin(), gCasters.end(), [](const SunBatch& b) { // the commander map, a model in a menu
+		return memcmp(b.proj, gAoProj, sizeof(b.proj)) != 0; }), gCasters.end());
+	gSunStats.otherProj += (unsigned)(before - gCasters.size());
 	if (gCasters.empty() || !aimSunMap() || !ensureSunMaps()) return false;
+	gBlockers.clear();
+	noteBuildings();
 	GLint readFbo = 0, drawFbo = 0, program = 0, vao = 0, buffer = 0, active = GL_TEXTURE0, tex = 0, sampler = 0;
 	float projection[16];
 	GLfloat clear = 1.0f;
@@ -5767,8 +5912,9 @@ static bool drawSunMaps() {
 	glMatrixMode(GL_MODELVIEW);
 	glPushMatrix();
 	glLoadIdentity();
-	// Without the player's own body nothing closer to the camera than 2 m casts: a weapon alone would float.
-	if (std::none_of(gCasters.begin(), gCasters.end(), [](const SunBatch& b) { return b.own; })) {
+	// The camera is at a player's eyes but the body could not be drawn: nothing closer than 2 m casts, or the weapon alone
+	// would. From outside the player (chase camera, vehicle) everything does.
+	if (gSunStats.hidden && std::none_of(gCasters.begin(), gCasters.end(), [](const SunBatch& b) { return b.own; })) {
 		static const GLdouble pastHeld[4] = { 0.0, 0.0, -1.0, -2.0 };
 		glClipPlane(GL_CLIP_PLANE0, pastHeld);
 		glEnable(GL_CLIP_PLANE0);
@@ -5806,12 +5952,12 @@ static bool drawSunMaps() {
 	glVertexPointer(3, GL_FLOAT, 0, NULL);
 	draw(gCasters);
 	glDisable(GL_CLIP_PLANE0);
-	glfn.glUseProgram(gSunBlockProg);
-	glfn.glUniform1i(glfn.glGetUniformLocation(gSunBlockProg, "uCasters"), 0);
-	glBindTexture(GL_TEXTURE_2D, TEX_ID_SUN_MAP);
 	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gSunFbo[1]);
 	glClear(GL_DEPTH_BUFFER_BIT);
+	glEnable(GL_DEPTH_CLAMP); // what stands farther up the sun's rays than the map reaches still blocks them
 	draw(gBlockers);
+	drawSunTerrain();
+	glDisable(GL_DEPTH_CLAMP);
 	glClearDepth(clear);
 	glPopMatrix();
 	glMatrixMode(GL_PROJECTION);
@@ -7034,6 +7180,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	glMatrixMode(GL_MODELVIEW);
 	glPushMatrix();
 	glMultMatrixf(glMat);
+	noteTerrain(block, (const float*)((const char*)block + 0x18), matMap, squareSize, gCacheEpoch);
 
 	glEnable(GL_DEPTH_TEST);
 	glDepthFunc(GL_LEQUAL);
@@ -8679,7 +8826,7 @@ static void endSoftFx(const SoftFxState& st) {
 // stock fog amount are untouched, and any failed check leaves the stock draw exactly as it was.
 static void* gOrigInteriorRender = NULL;
 static bool gInStructure = false; // a building is drawing with the structure program; its batches pass the flush hook
-static const char* gBlockInstance = NULL; // the ITRInstance being drawn, until its first batch gives the matrices
+static const char* gBldDrawing = NULL; // the InteriorShape being drawn, until its first batch gives the matrix
 
 static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	StructFogState st;
@@ -8724,16 +8871,12 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	const bool view3D = maskSurface && maskCamera && *(const int*)(maskCamera + 0x04) == 0 &&
 		(*(void* const* const*)maskSurface)[0x144 / 4] == SET_DEPTH_MODE;
 	BldStencil mask(true, view3D);
-	gBlockInstance = view3D && self && sunMapWanted() ? *(const char* const*)((const char*)self + 0x54) : NULL;
-	if (!active) {
-		((TerrainRenderFn)gOrigInteriorRender)(self, rc);
-		gBlockInstance = NULL;
-		return;
-	}
-	gInStructure = true;
+	gBldDrawing = view3D && self && sunMapWanted() ? (const char*)self - 0x270 : NULL;
+	gInStructure = active;
 	((TerrainRenderFn)gOrigInteriorRender)(self, rc);
 	gInStructure = false;
-	gBlockInstance = NULL;
+	gBldDrawing = NULL;
+	if (!active) return;
 	endStructureFog(st);
 }
 
@@ -8801,7 +8944,10 @@ static void castOwnBody(char* image, void* rc) {
 }
 
 static void __fastcall hookShapeRender(void* self, void* /*edx*/, void* rc) {
-	if (self && rc && ((const char*)self)[0x8d] == 0 && sunMapWanted()) castOwnBody((char*)self, rc);
+	if (self && rc && ((const char*)self)[0x8d] == 0 && sunMapWanted()) {
+		++gSunStats.hidden;
+		castOwnBody((char*)self, rc);
+	}
 	// The main image sits at ShapeBase+0x2ac; Car keeps an array of these images elsewhere, so check the owner.
 	const char* owner = self ? (const char*)self - 0x2ac : NULL;
 	const bool moveable = owner && *(void* const*)owner == MOVEABLE_VTABLE;
@@ -8966,13 +9112,13 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	}
 	// Buildings: ITRRender::renderSurfacesOGLSP (0x004f8840) sets each material's state, then flushes here.
 	if (gInStructure) updateStructBloomMark();
-	// Before unmask's scope. A building's geometry is read here, after the engine has picked its detail level.
-	if (gBlockInstance) {
-		if (isReadableMemoryRange(gBlockInstance + 0xb0, sizeof(void*))) noteBlocker(*(const char* const*)(gBlockInstance + 0xb0), verts);
-		gBlockInstance = NULL;
-	} else if (!gInStructure && !gInForceField && !gInGlowFx && !gInSoftFx) {
-		noteCaster(verts);
+	if (gBldDrawing) {
+		BldDrawn drawn = { gBldDrawing, {} };
+		glGetFloatv(GL_MODELVIEW_MATRIX, drawn.modelview);
+		gBldDrawn.push_back(drawn);
+		gBldDrawing = NULL;
 	}
+	if (!gInStructure && !gInForceField && !gInGlowFx && !gInSoftFx) noteCaster(verts); // before unmask's scope
 	BldStencil unmask(false, looseBatchClearsMask());
 	const char* s = (const char*)self;
 	int layers = *(const int*)(s + 0x244) == *(const int*)(s + 0x180);
@@ -9222,6 +9368,9 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 			for (int i = 0; i < 3; ++i) gViewRot[c * 3 + i] = m[c * 4 + i];
 		for (int c = 0; c < 3; ++c) gViewPos[c] = -(m[c * 4] * m[12] + m[c * 4 + 1] * m[13] + m[c * 4 + 2] * m[14]);
 		QueryPerformanceCounter(&gViewTick);
+		// SimTerrain::RenderImage +0x18 is its SimTerrain (constructor, 0x005352f0).
+		const char* const owner = (const char*)self + 0x18;
+		gSunWorld = isReadableMemoryRange(owner, sizeof(void*)) ? *(const char* const*)owner : NULL;
 	}
 	// SetContactMask(2), the default: terrain is marked like buildings, so only shapes cast contact shadows. With 1,
 	// terrain in front of a building (the camera's own, drawn first) clears the building's mark.
@@ -10909,9 +11058,9 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gContactMask, gBldStencilOk ? "yes" : "no", gBldStencilBits);
 	print("%s", line);
 	snprintf(line, sizeof(line), "  Shape shadow: %d%s | meshes %u, casters %u (%u tris), unmatched %u, other view %u | "
-		"buildings %u (%u tris), misplaced %u | own body %u of %u meshes, %u items, gun off %.4f | light %.2f %.2f %.2f",
+		"buildings %u of %u (%u tris, off %.4f), terrain blocks %u | own body %u of %u meshes, %u items, gun off %.4f | light %.2f %.2f %.2f",
 		gShapeShadow, gSunNoHook ? " (no hook)" : gSunFailed ? " (failed)" : "", gSunLast.meshes, gSunLast.casters, gSunLast.triangles,
-		gSunLast.unmatched, gSunLast.otherProj, gSunLast.buildings, gSunLast.wallTriangles, gSunLast.misplaced,
+		gSunLast.unmatched, gSunLast.otherProj, gSunLast.buildings, gSunLast.listed, gSunLast.wallTriangles, gBldOff, gSunLast.terrainBlocks,
 		gSunLast.own, gSunLast.ownMeshes, gSunLast.ownItems, gOwnGunOff,
 		gPlanetShadowDir[0], gPlanetShadowDir[1], gPlanetShadowDir[2]);
 	print("%s", line);
