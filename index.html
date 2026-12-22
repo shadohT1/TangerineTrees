@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tribes stock vs remaster</title>
+<meta name="description" content="Side by side picture comparison of Starsiege: Tribes 1.40, stock against the TangerineTrees remaster. Drag a slider across each screenshot to reveal the same shot in either version, or switch every picture at once. Large game screenshots on a deep teal page, grouped by map. Also known as a before and after slider or image comparison gallery.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Saira+Semi+Condensed:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:dark;--bg:#0c3539;--deep:#072528;--ink:#e6f4f1;--soft:#a9cdc8;--red:#e2492f}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:76px}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 "Saira Semi Condensed","Segoe UI",sans-serif;overflow-x:clip}
+header,section,footer{padding:clamp(24px,3.5vw,48px) max(4vw,16px)}
+header>*,section>*,footer>*{max-width:1240px;margin-inline:auto}
+header{padding-bottom:20px}
+h1{font-size:clamp(34px,5vw,52px);line-height:1.05;margin-block:0 10px;font-weight:700}
+h2{font-size:clamp(26px,3.2vw,36px);line-height:1.1;margin-block:0 6px;font-weight:700}
+p{margin-block:0}
+header p,section>p{color:var(--soft);max-width:66ch;margin-inline:0}
+header .in,section .in{max-width:1240px}
+nav{position:sticky;top:0;z-index:5;background:var(--deep);padding:8px max(4vw,16px)}
+nav div{max-width:1240px;margin-inline:auto;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+nav span{color:var(--soft);margin-right:4px}
+button{font:500 16px/1 inherit;font-family:inherit;color:var(--ink);background:transparent;border:1px solid #3d777a;border-radius:4px;min-height:44px;padding:0 16px;cursor:pointer}
+button:hover{border-color:var(--ink)}
+button[aria-pressed=true]{background:var(--red);border-color:var(--red);color:#fff}
+:focus-visible{outline:3px solid #fff;outline-offset:2px}
+section:nth-of-type(even){background:var(--deep)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(18px,2.4vw,32px);margin-top:20px}
+figure{margin:0}
+figure.wide{grid-column:1/-1}
+.cmp{position:relative;aspect-ratio:16/9;overflow:hidden;background:#041416;cursor:ew-resize;touch-action:pan-y;user-select:none;-webkit-user-select:none;--x:50%}
+.cmp img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
+.cmp .stock{clip-path:inset(0 calc(100% - var(--x)) 0 0)}
+.cmp i{position:absolute;top:0;bottom:0;left:var(--x);width:3px;margin-left:-1.5px;background:#fff;box-shadow:0 0 6px #0009;pointer-events:none}
+.cmp i::after{content:"\2039\00a0\203a";position:absolute;top:50%;left:50%;width:44px;height:44px;margin:-22px;border-radius:50%;background:var(--red);color:#fff;font:700 22px/40px sans-serif;text-align:center;box-shadow:0 1px 6px #0009}
+.cmp b{position:absolute;top:12px;padding:3px 10px;background:#041416cc;font-weight:500;font-size:15px;pointer-events:none;border-radius:3px}
+.cmp b.l{left:12px}.cmp b.r{right:12px}
+.cmp input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;pointer-events:none}
+.cmp:has(input:focus-visible){outline:3px solid #fff;outline-offset:2px}
+.cmp:fullscreen{aspect-ratio:auto;width:100vw;height:100vh}
+.cmp:fullscreen img{object-fit:contain}
+figcaption{display:flex;gap:12px;align-items:center;justify-content:space-between;padding-top:10px}
+figcaption button{flex:none;padding:0 12px;font-size:15px}
+footer{background:var(--deep);color:var(--soft)}
+footer p+p{margin-top:8px}
+footer a{color:var(--ink)}
+@media(max-width:700px){.grid{grid-template-columns:minmax(0,1fr)}nav span{display:none}button{padding:0 12px}}
+</style>
+</head>
+<body>
+<header>
+<h1>Tribes stock vs remaster</h1>
+<p style="margin-inline:auto;max-width:1240px">Drag across any picture. Stock Tribes 1.40 is on the left of the line, the TangerineTrees remaster on the right.</p>
+</header>
+<nav aria-label="All pictures"><div><span>Set every picture to</span>
+<button id="all-stock" data-v="100">Stock</button><button id="all-half" data-v="50" aria-pressed="true">Half and half</button><button id="all-new" data-v="0">Remaster</button></div></nav>
+<main id="maps"></main>
+<footer>
+<p>Each pair was taken in the same game from the same camera, about a second apart, so clouds, rain and moving parts can differ slightly. The pictures are 1920x1080 and unedited apart from compression.</p>
+<p>Remaster: the TangerineTrees Quality preset with bloom at 150%, light bounce at 200%, reflections at 100% and a light cool colour grade, plus a sky from the MarmaladeSkies plugin. Light bounce and reflections are newer than v0.7.3 and not in a release yet. Stock: both plugins turned off.</p>
+<p><a href="https://github.com/shadohT1/TangerineTrees">TangerineTrees on GitHub</a></p>
+</footer>
+<script>
+{
+const maps = [
+{"name": "Raindance", "text": "Rain, green hills and the gold room inside the tower.", "shots": [{"id": "rpgwater-out-far", "text": "The base across the valley.", "wide": true}, {"id": "rpgwater-out-tower", "text": "The tower and its platform.", "wide": false}, {"id": "rpgwater-hall", "text": "The main hall of the base.", "wide": false}, {"id": "rpgwater-tower", "text": "Inside the gold tower, bare metal on the walls and floor.", "wide": false}, {"id": "rpgwater-player", "text": "A light armour with a disc launcher in the tower.", "wide": false}, {"id": "rpgwater-weapon-a", "text": "The same room in first person.", "wide": false}, {"id": "rpgwater-weapon-b", "text": "And in third person.", "wide": false}]},
+{"name": "Rollercoaster", "text": "Desert hills under an orange sky.", "shots": [{"id": "rollercoaster-out", "text": "Both halves of the floating base.", "wide": true}, {"id": "rollercoaster-bridge", "text": "The bridge to the main building.", "wide": false}, {"id": "rollercoaster-station", "text": "An inventory station inside.", "wide": false}]},
+{"name": "Broadside", "text": "A dark tower over green hills, with long lit corridors inside.", "shots": [{"id": "broadside-out", "text": "The tower on its platform.", "wide": true}, {"id": "broadside-lobby", "text": "The entrance hall.", "wide": false}, {"id": "broadside-control", "text": "The control room.", "wide": false}, {"id": "broadside-corridor", "text": "The corridor behind the door.", "wide": true}]},
+{"name": "Ice Ridge", "text": "Snow outside, yellow lamps and dark steel below.", "shots": [{"id": "iceridge-station", "text": "The inventory room.", "wide": true}, {"id": "iceridge-out", "text": "The bunker in the snow.", "wide": false}, {"id": "iceridge-deep", "text": "The lowest room of the base.", "wide": false}]}
+];
+const root = document.getElementById('maps');
+root.innerHTML = maps.map(m => `<section><h2>${m.name}</h2><p style="margin-inline:auto;max-width:1240px">${m.text}</p><div class="grid">${m.shots.map(s => `
+<figure class="${s.wide ? 'wide' : ''}"><div class="cmp">
+<img src="img/${s.id}_new.webp" alt="${s.text} Remaster." loading="lazy" width="1920" height="1080">
+<img class="stock" src="img/${s.id}_stock.webp" alt="The same view in stock Tribes." loading="lazy" width="1920" height="1080">
+<i></i><b class="l">Stock</b><b class="r">Remaster</b>
+<input type="range" id="r-${s.id}" min="0" max="100" value="50" aria-label="How much of the stock picture shows: ${s.text}"></div>
+<figcaption><span>${s.text}</span><button id="f-${s.id}">Full screen</button></figcaption></figure>`).join('')}</div></section>`).join('');
+
+const buttons = [...document.querySelectorAll('nav button')];
+const press = v => buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === String(v))));
+const set = (c, v) => {
+  v = Math.max(0, Math.min(100, v));
+  c.style.setProperty('--x', v + '%');
+  c.querySelector('input').value = v;
+  c.querySelector('.l').hidden = v < 12;
+  c.querySelector('.r').hidden = v > 88;
+};
+document.querySelectorAll('.cmp').forEach(c => {
+  const move = e => {
+    const r = c.getBoundingClientRect();
+    set(c, (e.clientX - r.left) / r.width * 100);
+    press(-1);
+  };
+  c.addEventListener('pointerdown', e => {
+    if (e.button) return;
+    c.setPointerCapture(e.pointerId);
+    move(e);
+  });
+  c.addEventListener('pointermove', e => { if (c.hasPointerCapture(e.pointerId)) move(e); });
+  c.querySelector('input').addEventListener('input', e => { set(c, +e.target.value); press(-1); });
+  c.closest('figure').querySelector('button').addEventListener('click', () => {
+    if (c.requestFullscreen) c.requestFullscreen().catch(() => {});
+  });
+});
+buttons.forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('.cmp').forEach(c => set(c, +b.dataset.v));
+  press(b.dataset.v);
+}));
+}
+</script>
+</body>
+</html>
