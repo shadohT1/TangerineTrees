@@ -4,7 +4,7 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 
 ## Install
 
-1. Download `TangerineTrees-v0.7.3.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases). Use the full ZIP when upgrading from v0.6.5 to get the new building textures, colour grades and menu. From v0.7.0 or later you don't need the ZIP: take `TangerineTrees.dll` and, for the menu fixes, save [`TerrainPicker.acs.cs`](https://github.com/shadohT1/TangerineTrees/raw/v0.7.3/config/Modules/TerrainPicker.acs.cs) over the one in `config\Modules\` and [`hud.cs`](https://github.com/shadohT1/TangerineTrees/raw/v0.7.3/config/libs/std.hud/hud.cs) over the one in `config\libs\std.hud\`.
+1. Download `TangerineTrees-v0.8.0.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases). Use the full ZIP when upgrading from v0.6.5 to get the new building textures, colour grades and menu. From v0.7.0 or later you don't need the ZIP: take `TangerineTrees.dll` and, for the menu, save [`TerrainPicker.acs.cs`](https://github.com/shadohT1/TangerineTrees/raw/v0.8.0/config/Modules/TerrainPicker.acs.cs) over the one in `config\Modules\` and, from before v0.7.3, [`hud.cs`](https://github.com/shadohT1/TangerineTrees/raw/v0.8.0/config/libs/std.hud/hud.cs) over the one in `config\libs\std.hud\`.
 2. With Tribes closed, extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\`, `detail\`, `buildings\` and `luts\`) into your Tribes `plugins\` folder. For the optional menu, copy the ZIP's `config\` contents into the game's `config\` folder.
 3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
 
@@ -30,7 +30,7 @@ With the zip's `config\libs\` folder copied to your Tribes `config\libs\`, the m
 | Fog | sky colour fog, near mist, haze bank, fog follows sky, old horizon clamp |
 | Buildings | building remaster, relief, shine, lamp highlights, sunlit relief, anti-tiling, detail range, shape lighting, shape sky fill, shape sheen, shape rim light |
 | Screen | bloom, bloom per effect, building glow, smoothing (FXAA), sharpen, ambient occlusion and its radius, sun shadows, sun shafts, soft particles, AO, bloom and building debug views |
-| Colour | tone curve, colour grade (a look from `plugins\TangerineTrees\luts`), grade strength |
+| Colour | tone curve, colour grade (a look from `plugins\TangerineTrees\luts`), grade strength, light bounce, reflections, and a debug view of each |
 
 **Bloom per effect** on the Screen tab opens a screen of sliders, one section at a time (the **Show** line steps through them):
 
@@ -57,7 +57,9 @@ Tribes 1.40 can sometimes crash while starting, most likely because the stock pl
 2. **Keep classic-map geometry unchanged.** Reuses 100% of Tribes 1.40's live `TerrainRenderState` (`*0x00753d1c`) geomorphed vertices, edge subdivision tree, haze values, and terrain transform (`SimTerrain::RenderImage + 0xc4`).
 3. **Instant return to stock.** Starts enabled in `Mode 5` (`balanced` preset) automatically, and returns immediately to untouched stock rendering whenever disabled (`Mode 0` / `TangerineTrees::Disable()`).
 
-## Current status (`v0.7.3`)
+## Current status (`v0.8.0`)
+
+v0.8.0 adds light bounce, where lit surfaces tint what is near them, and reflections on bare metal in buildings. The `quality` preset turns both on. Ambient occlusion now stays on deep inside bases, and lamp highlights no longer leave a bright sliver at some metal wall edges.
 
 v0.7.3 makes the menu's sliders drag again after you leave a game and load another map, and opens the menu where you last put it.
 
