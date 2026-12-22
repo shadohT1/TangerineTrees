@@ -205,15 +205,20 @@ static bool isInteriorHookSupported() {
 }
 #endif
 
-static void print(const char* fmt, const char* a = "", const char* b = "") {
+// Console line type: 0 is the engine's normal text (CMDConsole::printf, echo), 1 the colour it uses for
+// "Unknown command" and script errors. Keep 1 for real problems so they stand out.
+static void printType(int type, const char* fmt, const char* a, const char* b) {
 #ifdef TANGERINE_TEST
+	(void)type;
 	fprintf(stderr, fmt, a, b);
 	fputc('\n', stderr);
 #else
 	if (*CONSOLE)
-		consolePrintf(*CONSOLE, 1, fmt, a, b);
+		consolePrintf(*CONSOLE, type, fmt, a, b);
 #endif
 }
+static void print(const char* fmt, const char* a = "", const char* b = "") { printType(0, fmt, a, b); }
+static void warn(const char* fmt, const char* a = "", const char* b = "") { printType(1, fmt, a, b); }
 
 // ---------------------------------------------------------------------------------------
 // Minimal OpenGL 3.3 compatibility + Texture2DArray + Anisotropy extension loader.
@@ -249,6 +254,8 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_PIXEL_PACK_BUFFER_BINDING        0x88ED
 #define GL_PIXEL_UNPACK_BUFFER_BINDING      0x88EF
 #define GL_STREAM_DRAW                      0x88E0
+#define GL_STATIC_DRAW                      0x88E4
+#define GL_DEPTH_COMPONENT16                0x81A5
 #define GL_STREAM_READ                      0x88E1
 #define GL_READ_ONLY                        0x88B8
 #define GL_TEXTURE_BASE_LEVEL               0x813C
@@ -257,6 +264,10 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_TEXTURE_COMPARE_MODE             0x884C
 #define GL_VERTEX_ARRAY_BINDING             0x85B5
 #define GL_SAMPLER_BINDING                  0x8919
+#define GL_DEPTH_STENCIL                    0x84F9
+#define GL_UNSIGNED_INT_24_8                0x84FA
+#define GL_DEPTH24_STENCIL8                 0x88F0
+#define GL_DEPTH_STENCIL_TEXTURE_MODE       0x90EA
 #define GL_BLEND_DST_RGB                    0x80C8
 #define GL_BLEND_SRC_RGB                    0x80C9
 #define GL_BLEND_DST_ALPHA                  0x80CA
@@ -2256,6 +2267,9 @@ static const GLuint TEX_ID_HILLSHADOW = 0x54540012u; // 512x512 R8 height-grid h
 static const GLuint TEX_ID_FX_DEPTH = 0x54540013u;   // copy of opaque scene depth for soft particles
 static const GLuint TEX_ID_GROUND_DEPTH = 0x54540014u;
 static const GLuint TEX_ID_GROUND_COLOR = 0x54540015u;
+static const GLuint TEX_ID_BLD_MASK = 0x54540016u;   // the view's depth and stencil, read as stencil: building pixels
+static const GLuint TEX_ID_SUN_MAP = 0x54540017u;    // depth of the view's shapes as the sun sees them
+static const GLuint TEX_ID_SUN_BLOCK = 0x54540018u;  // depth of the first building surface below them
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -3051,6 +3065,51 @@ static GLint gLocAoTex = -1, gLocAoMode = -1, gLocAoProj = -1, gLocAoProjOff = -
 	gLocAoScene = -1, gLocAoSceneDepth = -1, gLocGroundColor = -1;
 static bool gGroundColorValid = false;
 static GLsizei gGroundColorW = 0, gGroundColorH = 0;
+// Only shapes cast contact shadows by default: interior and terrain lightmaps and hill shadows already hold the sun
+// shadows buildings and terrain cast, and a screen-space march sees only their silhouettes (outlines on the ground,
+// thin lines behind ridges, sun shadows inside sealed rooms).
+static int gContactMask = 2;           // TangerineTrees::SetContactMask, not saved: 2 shapes only, 1 terrain occludes
+                                       // too, 0 terrain and buildings too (v0.7.0)
+static bool gBldStencilOk = false;     // stencil texturing (GL 4.3), checked by ensureAo
+static int gBldMaskFrame = 0;          // this frame: 0 nothing marked, 1 bit cleared and buildings marked, -1 no stencil
+static GLint gBldStencilBits = -1;     // the view's stencil bits, read at the first mark (Info)
+static GLsizei gBldMaskW = 0, gBldMaskH = 0;
+static GLint gLocAoBldMask = -1, gLocAoBldMaskOn = -1;
+// Shape shadows from a sun map: the whole of every shape in view is drawn from the sun, not just the pixels or the faces
+// the camera sees. A second map holds the first building surface below each shape, which ends its shadow: a flyer shades
+// the roof, not the room below. Replaces the contact march while SetContactMask is 2.
+static int gShapeShadow = 1;           // TangerineTrees::SetShapeShadow, not saved: 1 sun map, 0 contact march
+static const GLsizei SUN_MAP_SIZE = 4096;
+static const float SUN_MAP_R = 64.0f, SUN_MAP_SPAN = 600.0f; // metres: half its width, and its whole depth
+static GLuint gSunFbo[2] = {};         // the shapes, and the buildings below them
+static GLuint gSunBlockProg = 0;
+static bool gSunFailed = false;        // in this GL context
+static bool gSunNoHook = false;        // hookCullFaces could not be installed: the march stays
+static float gSunMap[3][4] = {};       // eye space to the sun map's clip space, by rows
+static float gViewPos[3] = {};         // the camera in the world, taken with gViewRot
+static GLint gLocAoSunOn = -1, gLocAoSunDepth = -1, gLocAoSunBlock = -1, gLocAoSunMap = -1;
+// The mesh the engine is choosing camera-facing triangles from (hookCullFaces); the flush that follows draws them.
+struct SunMesh {
+	int faces;               // 0: none pending
+	const float* verts;      // 4 floats each, object space
+	const int* corners;      // 3 vertex numbers per face
+	int kept, first;         // corners the engine kept, and the first of them
+};
+static SunMesh gSunMesh = {};
+static bool gOwnDraw = false;          // castOwnBody is running: meshes are copied, nothing reaches the screen
+static float gOwnGunOff = -1.0f;       // Info: largest difference from the engine's own placing of the weapon, -1 not yet seen
+// What this view casts and what stops it, in object space with its matrices, drawn once by drawSunMaps.
+struct SunBatch { float modelview[16], proj[16]; GLuint vbo; GLint first; GLsizei count; bool own; };
+static std::vector<float> gCasterVerts;
+static std::vector<SunBatch> gCasters, gBlockers;
+struct BldMesh { const void *geometry, *points; int surfaces; float box[6]; GLuint vbo; GLsizei count; };
+static std::vector<BldMesh> gBldMeshes; // buildings' triangles, one buffer per geometry
+static GLuint gSunVao = 0, gCasterVbo = 0;
+// Info: meshes that passed the engine's face step, those that became casters and their triangles, opaque batches that
+// matched no mesh, batches of another view, buildings and their triangles, buildings whose batch is not made of their
+// points; in first person the player's own meshes, those that became casters, and the mounted items asked for.
+struct SunStats { unsigned meshes, casters, triangles, unmatched, otherProj, buildings, wallTriangles, misplaced, ownMeshes, own, ownItems; };
+static SunStats gSunStats = {}, gSunLast = {};
 static float gAoProj[16] = {};          // the 3D view's projection, taken at the terrain pass
 static GLint gAoVp[4] = {};             // and its viewport (window pixels)
 static bool gAoProjValid = false;       // set by this frame's terrain pass when it is a perspective view
@@ -3163,7 +3222,7 @@ static GLuint compileShader(GLenum type, const char* src, const char* src2 = NUL
 		char log[1024] = {};
 		GLsizei n = 0;
 		glfn.glGetShaderInfoLog(sh, sizeof(log) - 1, &n, log);
-		print("TangerineTrees: shader compile error: %s", log);
+		warn("TangerineTrees: shader compile error: %s", log);
 		glfn.glDeleteShader(sh);
 		return 0;
 	}
@@ -3191,7 +3250,7 @@ static GLuint buildProgram(const char* vsrc, const char* fsrc, const char* fsrc2
 		char log[1024] = {};
 		GLsizei n = 0;
 		glfn.glGetProgramInfoLog(prog, sizeof(log) - 1, &n, log);
-		print("TangerineTrees: program link error: %s", log);
+		warn("TangerineTrees: program link error: %s", log);
 		glfn.glDeleteProgram(prog);
 		return 0;
 	}
@@ -3251,6 +3310,15 @@ static void resetGLHandlesForNewContext() {
 	gGroundColorW = gGroundColorH = 0;
 	gGroundColorValid = false;
 	gGroundDrop = 0;
+	gBldMaskW = gBldMaskH = 0;
+	gBldMaskFrame = 0;
+	gBldStencilOk = false;
+	gSunFbo[0] = gSunFbo[1] = gSunBlockProg = gSunVao = gCasterVbo = 0;
+	gSunFailed = false;
+	gBldMeshes.clear(); // their buffers are gone with the context
+	gCasters.clear();
+	gBlockers.clear();
+	gCasterVerts.clear();
 	gFxaaTexW = gFxaaTexH = 0;
 	gMistDist = 0.0f;
 	gMapNormalsEpoch = 0;
@@ -3320,6 +3388,16 @@ static void releaseGLResources() {
 		if (gAoFbo) glfn.glDeleteFramebuffers(1, &gAoFbo);
 		if (gGroundW) glDeleteTextures(1, &TEX_ID_GROUND_DEPTH);
 		if (gGroundColorW) glDeleteTextures(1, &TEX_ID_GROUND_COLOR);
+		if (gBldMaskW) glDeleteTextures(1, &TEX_ID_BLD_MASK);
+		if (gSunFbo[0]) {
+			glfn.glDeleteFramebuffers(2, gSunFbo);
+			const GLuint ids[2] = { TEX_ID_SUN_MAP, TEX_ID_SUN_BLOCK };
+			glDeleteTextures(2, ids);
+			glfn.glDeleteVertexArrays(1, &gSunVao);
+			glfn.glDeleteBuffers(1, &gCasterVbo);
+			if (gSunBlockProg) glfn.glDeleteProgram(gSunBlockProg);
+		}
+		for (const BldMesh& m : gBldMeshes) if (m.vbo) glfn.glDeleteBuffers(1, &m.vbo);
 		if (gAoW) {
 			const GLuint ids[3] = { TEX_ID_AO_DEPTH, TEX_ID_AO_A, TEX_ID_AO_B };
 			glDeleteTextures(3, ids);
@@ -3421,7 +3499,7 @@ static bool ensureGLReady() {
 
 	if (!loadGLFuncs()) {
 		gGlFailed = true;
-		print("TangerineTrees: OpenGL 3.3 extensions unavailable.");
+		warn("TangerineTrees: OpenGL 3.3 extensions unavailable.");
 		return false;
 	}
 
@@ -3550,7 +3628,7 @@ static bool ensureGLReady() {
 				char log[1024] = {};
 				GLsizei n = 0;
 				glfn.glGetProgramInfoLog(gShapeProg, sizeof(log) - 1, &n, log);
-				print("TangerineTrees: shape program link error: %s", log);
+				warn("TangerineTrees: shape program link error: %s", log);
 				glfn.glDeleteProgram(gShapeProg);
 				gShapeProg = 0;
 			}
@@ -3609,7 +3687,7 @@ static bool ensureGLReady() {
 				char log[1024] = {};
 				GLsizei n = 0;
 				glfn.glGetProgramInfoLog(gSoftFxProg, sizeof(log) - 1, &n, log);
-				print("TangerineTrees: soft particle program link error: %s", log);
+				warn("TangerineTrees: soft particle program link error: %s", log);
 				glfn.glDeleteProgram(gSoftFxProg);
 				gSoftFxProg = 0;
 			}
@@ -4850,7 +4928,7 @@ static bool ensureSharpen() {
 	gSharpProg = buildProgram(kFxaaVS, kSharpFS);
 	if (!gSharpProg) {
 		gSharpFailed = true;
-		print("TangerineTrees: sharpening unavailable on this driver.");
+		warn("TangerineTrees: sharpening unavailable on this driver.");
 		return false;
 	}
 	gLocSharpTex = glfn.glGetUniformLocation(gSharpProg, "uTex");
@@ -4912,7 +4990,7 @@ static bool ensureBloom() {
 	if (gBloomProg) glfn.glGenFramebuffers(1, &gBloomFbo);
 	if (!gBloomProg || !gBloomFbo) {
 		gBloomFailed = true;
-		print("TangerineTrees: bloom unavailable on this driver.");
+		warn("TangerineTrees: bloom unavailable on this driver.");
 		return false;
 	}
 	gLocBloomTex = glfn.glGetUniformLocation(gBloomProg, "uTex");
@@ -5057,7 +5135,7 @@ static bool ensureSunShafts() {
 	if (gShaftsProg) glfn.glGenFramebuffers(1, &gShaftsFbo);
 	if (!gShaftsProg || !gShaftsFbo) {
 		gShaftsFailed = true;
-		print("TangerineTrees: sun shafts unavailable on this driver.");
+		warn("TangerineTrees: sun shafts unavailable on this driver.");
 		return false;
 	}
 	gLocShaftTex = glfn.glGetUniformLocation(gShaftsProg, "uTex");
@@ -5145,7 +5223,7 @@ static bool ensureFxaa() {
 	gFxaaProg = buildProgram(kFxaaVS, kFxaaFS);
 	if (!gFxaaProg) {
 		gFxaaFailed = true;
-		print("TangerineTrees: FXAA unavailable on this driver.");
+		warn("TangerineTrees: FXAA unavailable on this driver.");
 		return false;
 	}
 	gLocFxaaTex = glfn.glGetUniformLocation(gFxaaProg, "uTex");
@@ -5181,6 +5259,12 @@ static const char* kAoFS =
 "uniform sampler2D uScene;\n"      // mode 5: this frame's colour copy, stock shadows already in it
 "uniform sampler2D uSceneDepth;\n" // mode 5: the shared depth copy
 "uniform sampler2D uGroundColor;\n" // same receiver before the stock shadow
+"uniform usampler2D uBldMask;\n"    // the view's stencil: 0x80 marks a building pixel
+"uniform int uBldMaskOn;\n"
+"uniform int uSunOn;\n"          // 0 march, 1 the sun map holds this view's shapes, 2 no shape drawn: no shadow
+"uniform sampler2D uSunDepth;\n" // the shapes nearest the sun
+"uniform sampler2D uSunBlock;\n" // the first building surface below them
+"uniform vec4 uSunMap[3];\n"     // eye space to their clip space
 "out vec4 fragColor;\n"
 "ivec2 size;\n"
 "float depthAt(ivec2 p) { return texelFetch(uTex, clamp(p, ivec2(0), size - 1), 0).r; }\n"
@@ -5274,7 +5358,33 @@ static const char* kAoFS =
 "            }\n"
 "            const float stride = 5.0 / 16.0;\n"
 "            float bias = 0.03 + dist * 0.003;\n"
-"            for (int s = 1; s <= 16 && nearby > 0.0; ++s) {\n"
+"            if (uSunOn == 1) {\n"
+"                vec3 c = vec3(dot(uSunMap[0], vec4(Q0, 1.0)), dot(uSunMap[1], vec4(Q0, 1.0)), dot(uSunMap[2], vec4(Q0, 1.0)));\n"
+"                float edge = max(max(abs(c.x), abs(c.y)), abs(c.z));\n"
+"                if (edge < 1.0) {\n"
+"                    vec2 t = (c.xy * 0.5 + 0.5) * vec2(textureSize(uSunDepth, 0)) - 0.5, f = fract(t);\n"
+// Buildings and terrain are not among the shapes, so they need no bias. A shape is: only parts well clear of it shade it.
+"                    bool ground = uBldMaskOn != 0 && (texelFetch(uBldMask, p, 0).r & 0x80u) != 0u;\n"
+// The weapon in first person is inside its owner's shadow: only what is farther up than the owner reaches shades it.
+"                    float clear = ground ? 0.0 : uBldMaskOn != 0 && dist < 2.0 ? 3.0 : 0.6;\n"
+"                    float slope = dot(N, uSun), shade = 0.0;\n"
+// How far this surface may lie below its own depth in the buildings' map: more where the sun grazes it. A real floor in
+// between is metres away.
+"                    float slack = 0.15 + min(0.1 * sqrt(1.0 - min(slope * slope, 1.0)) / slope, 1.0);\n"
+// 4x4 texels with cubic B-spline weights: the player's own shadow is 2 m from the eye, where blending 2x2 shows 3 cm steps.
+"                    vec2 g = 1.0 - f;\n"
+"                    vec2 w0 = g * g * g / 6.0, w1 = (3.0 * f * f * f - 6.0 * f * f + 4.0) / 6.0, w3 = f * f * f / 6.0, w2 = 1.0 - w0 - w1 - w3;\n"
+"                    vec4 wx = vec4(w0.x, w1.x, w2.x, w3.x), wy = vec4(w0.y, w1.y, w2.y, w3.y);\n"
+"                    for (int i = 0; i < 16; ++i) {\n"
+"                        ivec2 o = ivec2(i & 3, i >> 2), q = ivec2(floor(t)) + o - 1;\n"
+"                        float gap = (c.z * 0.5 + 0.5 - texelFetch(uSunDepth, q, 0).r) * 600.0;\n" // metres (SUN_MAP_SPAN)
+"                        float below = (c.z * 0.5 + 0.5 - texelFetch(uSunBlock, q, 0).r) * 600.0;\n"
+"                        if (gap > clear && below < slack) shade += wx[o.x] * wy[o.y];\n"
+"                    }\n"
+"                    contact = 1.0 - uShadow * nearby * shade * (1.0 - smoothstep(0.9, 1.0, edge));\n"
+"                }\n"
+"            }\n"
+"            for (int s = 1; s <= 16 && nearby > 0.0 && uSunOn == 0; ++s) {\n"
 "                vec3 Q = Q0 + uSun * ((float(s) - jitter) * stride);\n"
 "                if (Q.z > -0.05) break;\n"
 "                vec2 ndc = vec2(uProj.x * Q.x + uProjOff.x * Q.z, uProj.y * Q.y + uProjOff.y * Q.z) / -Q.z;\n"
@@ -5282,9 +5392,17 @@ static const char* kAoFS =
 "                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) break;\n"
 "                float dq = depthAt(q);\n"
 "                if (dq >= 1.0) continue;\n"
-"                float front = -Q.z - uProj.w / (dq * 2.0 - 1.0 + uProj.z);\n" // how far the scene there is in front of the ray
-// Allow one march step past the bias. A thicker depth slab projects detached silhouettes onto the ground.
-"                if (front > bias && front < bias + stride) { contact = 1.0 - uShadow * nearby; break; }\n"
+"                float there = uProj.w / (dq * 2.0 - 1.0 + uProj.z);\n"
+// With the mask on, nothing closer than 2 m casts: that is the first-person weapon, whose owner is not drawn.
+// ponytail: a player that close loses its contact shadow too; mark the weapon's own batches if that shows.
+"                if (uBldMaskOn != 0 && there < 2.0) continue;\n"
+"                float front = -Q.z - there;\n" // how far the scene there is in front of the ray
+// Allow one march interval past the bias. A thicker depth slab projects detached silhouettes onto the
+// ground, a thinner one leaves out the far side of a body.
+"                if (front > bias && front < bias + stride) {\n"
+"                    if (uBldMaskOn != 0 && (texelFetch(uBldMask, q, 0).r & 0x80u) != 0u) continue;\n" // a building: its shadow is baked
+"                    contact = 1.0 - uShadow * nearby; break;\n"
+"                }\n"
 "            }\n"
 "        }\n"
 "        float fade = smoothstep(uFade.x, uFade.y, dist);\n"
@@ -5330,6 +5448,384 @@ static void captureAoView() {
 	glGetFloatv(GL_PROJECTION_MATRIX, gAoProj);
 	glGetIntegerv(GL_VIEWPORT, gAoVp);
 	gAoProjValid = gAoProj[11] == -1.0f && gAoProj[15] == 0.0f && gAoProj[0] > 0.0f && gAoVp[2] > 0 && gAoVp[3] > 0;
+}
+
+// While contact shadows are on, a building (and terrain, with SetContactMask(2)) sets stencil bit 0x80 where it passes
+// depth and a shape (or terrain, with 1) drawn later clears it, so the bit marks the pixels that cast no contact. The
+// first mark of each frame clears the bit. Other stencil bits and all state are kept; with fewer than 8 stencil bits
+// nothing is marked.
+static bool gBldStencilScope = false; // inside a BldStencil: that draw has already chosen whether to mark or clear
+static bool gBldMarkScope = false;    // and it marks: a building, or terrain
+struct BldStencil {
+	const bool outer = gBldStencilScope, outerMark = gBldMarkScope;
+	bool on = false;
+	explicit BldStencil(bool mark, bool view = true) {
+		gBldStencilScope = true;
+		gBldMarkScope = mark;
+		if (!view || !gContactMask || !gBldStencilOk || gMode <= 0 || gSunShadow <= 0.0f || !*gPlanetShadows ||
+			gBldMaskFrame < 0 || (!gBldMaskFrame && !mark)) // nothing marked yet: nothing to clear
+			return;
+		if (!gBldMaskFrame) {
+			GLint bits = 0;
+			glGetIntegerv(GL_STENCIL_BITS, &bits);
+			gBldStencilBits = bits;
+			gBldMaskFrame = bits >= 8 ? 1 : -1;
+			if (gBldMaskFrame < 0) return;
+			glPushAttrib(GL_STENCIL_BUFFER_BIT | GL_SCISSOR_BIT);
+			glDisable(GL_SCISSOR_TEST);
+			glStencilMask(0x80);
+			glClearStencil(0);
+			glClear(GL_STENCIL_BUFFER_BIT);
+			glPopAttrib();
+		}
+		glPushAttrib(GL_STENCIL_BUFFER_BIT);
+		glEnable(GL_STENCIL_TEST);
+		glStencilFunc(GL_ALWAYS, mark ? 0x80 : 0, 0x80);
+		glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+		glStencilMask(0x80);
+		on = true;
+	}
+	~BldStencil() {
+		if (on) glPopAttrib();
+		gBldStencilScope = outer;
+		gBldMarkScope = outerMark;
+	}
+	BldStencil(const BldStencil&) = delete;
+	BldStencil& operator=(const BldStencil&) = delete;
+};
+
+// A batch drawn outside the building, terrain and ShapeBase hooks, such as a mounted weapon, clears the mark where it
+// owns the depth, so it still casts contact shadows. Effects without depth writes leave the mark.
+static bool looseBatchClearsMask() {
+	if (gBldStencilScope || gBldMaskFrame <= 0) return false;
+	GLboolean depthWrite = GL_FALSE;
+	glGetBooleanv(GL_DEPTH_WRITEMASK, &depthWrite);
+	return depthWrite && glIsEnabled(GL_DEPTH_TEST);
+}
+
+static bool sunMapWanted() {
+	return gShapeShadow && !gSunFailed && !gSunNoHook && gContactMask == 2 && gMode > 0 && gSunShadow > 0.0f && *gPlanetShadows && gGlReady;
+}
+
+// The current matrices, and whether this is a perspective draw that writes depth (not the engine's own shadow bitmap).
+static bool sunBatch(SunBatch& batch) {
+	GLboolean depthWrite = GL_FALSE;
+	glGetBooleanv(GL_DEPTH_WRITEMASK, &depthWrite);
+	if (!depthWrite || !glIsEnabled(GL_DEPTH_TEST)) return false;
+	glGetFloatv(GL_PROJECTION_MATRIX, batch.proj);
+	if (batch.proj[11] != -1.0f || batch.proj[15] != 0.0f) return false;
+	glGetFloatv(GL_MODELVIEW_MATRIX, batch.modelview);
+	return true;
+}
+
+// A shape batch is about to be drawn: keep all faces of its mesh, those turned away from the camera too. verts is the
+// flush's own array {count, cap, -, -, data}; the mesh is this batch's only when it starts with the corners the engine
+// kept, still in object space.
+// ponytail: a mesh with no face towards the camera is never flushed and casts nothing; closed models always have one.
+static void noteCaster(const int* verts) {
+	const SunMesh mesh = gSunMesh;
+	gSunMesh.faces = 0;
+	SunBatch batch = {};
+	if (!sunMapWanted() || gBldMarkScope || !verts || verts[0] <= 0 || !sunBatch(batch)) return;
+	const float* const drawn = (const float*)(intptr_t)verts[4];
+	if (mesh.faces <= 0 || mesh.first < 0 || verts[0] != mesh.kept || !isReadableMemoryRange(drawn, 3 * sizeof(float)) ||
+		!isReadableMemoryRange(mesh.verts + 4 * mesh.first, 3 * sizeof(float)) ||
+		memcmp(drawn, mesh.verts + 4 * mesh.first, 3 * sizeof(float)) != 0) {
+		++gSunStats.unmatched;
+		return;
+	}
+	const size_t at = gCasterVerts.size(), corners = (size_t)mesh.faces * 3;
+	if (corners > 65536 * 3 || at > 9 * 400000) return; // far past any real view
+	if (!isReadableMemoryRange(mesh.corners, corners * sizeof(int))) return;
+	const auto range = std::minmax_element(mesh.corners, mesh.corners + corners);
+	if (*range.first < 0 || *range.second > 1 << 20 ||
+		!isReadableMemoryRange(mesh.verts, ((size_t)*range.second + 1) * 4 * sizeof(float)))
+		return;
+	gCasterVerts.resize(at + corners * 3);
+	for (size_t i = 0; i < corners; ++i)
+		memcpy(&gCasterVerts[at + i * 3], mesh.verts + 4 * mesh.corners[i], 3 * sizeof(float));
+	batch.first = (GLint)(at / 3);
+	batch.count = (GLsizei)corners;
+	batch.own = gOwnDraw;
+	gCasters.push_back(batch);
+	gSunStats.own += gOwnDraw;
+	++gSunStats.casters;
+	gSunStats.triangles += (unsigned)mesh.faces;
+}
+
+// In first person the eye is inside the player, where a mesh may have no face turned towards it and would never be
+// flushed. A point in front of the first face keeps at least that one, and noteCaster takes the whole mesh from there.
+// planes: 4 floats a face, the normal first.
+static void eyeBeforeFirstFace(const float* verts, const int* corners, const float* planes, float eye[3]) {
+	for (int i = 0; i < 3; ++i) eye[i] = verts[4 * corners[0] + i] + planes[i];
+}
+
+// out = item * body as the engine's matrices: flags, a 3x3 rotation by rows for row vectors, a translation.
+static void mountOnBody(const float item[13], const float body[13], float out[13]) {
+	const uint32_t flags = *(const uint32_t*)item | *(const uint32_t*)body;
+	memcpy(out, &flags, sizeof(flags));
+	for (int r = 0; r < 4; ++r)
+		for (int c = 0; c < 3; ++c) {
+			const float* row = item + 1 + 3 * r;
+			out[1 + 3 * r + c] = row[0] * body[1 + c] + row[1] * body[4 + c] + row[2] * body[7 + c] + (r == 3 ? body[10 + c] : 0.0f);
+		}
+}
+
+// Every surface of an ITRGeometry as triangles, from the layout ITRGeometry::read (0x004f23d0) fills and
+// renderSurfacesOGLSP (0x004f8840) draws: surfaces of 0x14 bytes, each a fan of vertices naming points.
+static bool buildingTriangles(const char* g, std::vector<float>& out) {
+	out.clear();
+	if (!isReadableMemoryRange(g, 0xd4)) return false;
+	const int surfaces = *(const int*)(g + 0x08), vertices = *(const int*)(g + 0x6c), points = *(const int*)(g + 0x80);
+	const char* const surface = *(const char* const*)(g + 0x18);
+	const uint16_t* const vertex = *(const uint16_t* const*)(g + 0x7c);
+	const float* const point = *(const float* const*)(g + 0x90);
+	if (surfaces <= 0 || surfaces > 65536 || vertices <= 0 || vertices > 1 << 20 || points <= 0 || points > 65536 ||
+		!isReadableMemoryRange(surface, (size_t)surfaces * 0x14) || !isReadableMemoryRange(vertex, (size_t)vertices * 4) ||
+		!isReadableMemoryRange(point, (size_t)points * 12))
+		return false;
+	for (int i = 0; i < surfaces; ++i) {
+		const char* s = surface + i * 0x14;
+		const int first = *(const int*)(s + 8), count = *(const uint8_t*)(s + 0x10);
+		if ((s[0] & 1) || count < 3 || first < 0 || first > vertices - count) continue; // bit 0: a link, not a wall
+		for (int k = 2; k < count; ++k)
+			for (int c : { 0, k - 1, k }) {
+				const int p = vertex[(first + c) * 2];
+				if (p >= points) return false;
+				out.insert(out.end(), point + p * 3, point + p * 3 + 3);
+			}
+	}
+	return !out.empty();
+}
+
+// A building's first batch is about to be drawn: remember its triangles, which end the shadows that fall on them. verts is
+// the batch's own array {count, cap, -, -, data}; the engine copies the building's points into it as they are.
+static void noteBlocker(const char* geometry, const int* verts) {
+	SunBatch batch = {};
+	if (!sunMapWanted() || !sunBatch(batch) || !isReadableMemoryRange(geometry, 0xd4)) return;
+	const void* const points = *(const void* const*)(geometry + 0x90);
+	const int surfaces = *(const int*)(geometry + 0x08);
+	const BldMesh* mesh = NULL;
+	for (const BldMesh& m : gBldMeshes) // the engine reuses memory: the same address must also hold the same building
+		if (m.geometry == geometry && m.points == points && m.surfaces == surfaces &&
+			memcmp(m.box, geometry + 0xbc, sizeof(m.box)) == 0) { mesh = &m; break; }
+	if (!mesh) {
+		// The matrices of this batch must be those of the points: its first corner is one of them.
+		const int count = *(const int*)(geometry + 0x80);
+		const char* const drawn = verts && verts[0] > 0 ? (const char*)(intptr_t)verts[4] : NULL;
+		bool own = false;
+		if (count > 0 && count <= 65536 && isReadableMemoryRange(points, (size_t)count * 12) && isReadableMemoryRange(drawn, 12))
+			for (int i = 0; i < count && !own; ++i) own = memcmp((const char*)points + i * 12, drawn, 12) == 0;
+		if (!own) {
+			++gSunStats.misplaced;
+			return;
+		}
+		if (gBldMeshes.size() >= 512) { // several maps' worth: start again
+			for (const BldMesh& m : gBldMeshes) if (m.vbo) glfn.glDeleteBuffers(1, &m.vbo);
+			gBldMeshes.clear();
+			gBlockers.clear();
+		}
+		BldMesh made = { geometry, points, surfaces, {}, 0, 0 };
+		memcpy(made.box, geometry + 0xbc, sizeof(made.box));
+		std::vector<float> tris;
+		if (buildingTriangles(geometry, tris)) {
+			GLint prevBuf = 0;
+			glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuf);
+			glfn.glGenBuffers(1, &made.vbo);
+			glfn.glBindBuffer(GL_ARRAY_BUFFER, made.vbo);
+			glfn.glBufferData(GL_ARRAY_BUFFER, tris.size() * sizeof(float), tris.data(), GL_STATIC_DRAW);
+			glfn.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prevBuf);
+			made.count = (GLsizei)(tris.size() / 3);
+		}
+		gBldMeshes.push_back(made);
+		mesh = &gBldMeshes.back();
+	}
+	if (!mesh->vbo) return;
+	batch.vbo = mesh->vbo;
+	batch.count = mesh->count;
+	gBlockers.push_back(batch);
+	++gSunStats.buildings;
+	gSunStats.wallTriangles += (unsigned)mesh->count / 3;
+}
+
+static void endSunView() {
+	gCasterVerts.clear();
+	gCasters.clear();
+	gBlockers.clear();
+	gSunMesh.faces = 0;
+	gSunStats = {};
+}
+
+// The map covers a ball of SUN_MAP_R ahead of the camera, seen along the sun's rays. It moves in whole texels, so edges
+// stay still while the camera moves.
+static bool aimSunMap() {
+	const float* d = gPlanetShadowDir;
+	const float* r = gViewRot;
+	const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+	if (!isfinite(len) || len < 0.5f || len > 2.0f) return false;
+	const float w[3] = { -d[0] / len, -d[1] / len, -d[2] / len }; // toward the sun
+	float a[3] = { -w[1], w[0], 0.0f }, b[3];                     // world axes across the rays
+	const float al = sqrtf(a[0] * a[0] + a[1] * a[1]);
+	if (al < 0.01f) { a[0] = 1.0f; a[1] = 0.0f; }
+	else { a[0] /= al; a[1] /= al; }
+	b[0] = w[1] * a[2] - w[2] * a[1]; b[1] = w[2] * a[0] - w[0] * a[2]; b[2] = w[0] * a[1] - w[1] * a[0];
+	const float* axes[3] = { a, b, w };
+	for (int k = 0; k < 3; ++k) {
+		const float s = k == 2 ? -2.0f / SUN_MAP_SPAN : 1.0f / SUN_MAP_R; // depth grows away from the sun
+		for (int i = 0; i < 3; ++i) gSunMap[k][i] = s * (r[i] * axes[k][0] + r[3 + i] * axes[k][1] + r[6 + i] * axes[k][2]);
+		// The ball's centre is at eye (0, 0, -0.8 R).
+		const float ahead = 0.8f * SUN_MAP_R * (r[2] * axes[k][0] + r[5] * axes[k][1] + r[8] * axes[k][2]);
+		const float texel = 2.0f * SUN_MAP_R / SUN_MAP_SIZE;
+		const float eye = axes[k][0] * gViewPos[0] + axes[k][1] * gViewPos[1] + axes[k][2] * gViewPos[2];
+		gSunMap[k][3] = s * (k == 2 ? ahead : eye - floorf((eye - ahead) / texel) * texel);
+	}
+	return true;
+}
+
+static const char* kSunBlockVS =
+"#version 330 compatibility\n"
+"void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n";
+static const char* kSunBlockFS = // keeps the building surfaces below the nearest shape (0.1 m of slack: feet, elevators)
+"#version 330 compatibility\n"
+"uniform sampler2D uCasters;\n"
+"void main() { if (gl_FragCoord.z < texelFetch(uCasters, ivec2(gl_FragCoord.xy), 0).r - 0.1 / 600.0) discard; }\n"; // SUN_MAP_SPAN
+
+static bool ensureSunMaps() {
+	if (gSunFbo[0]) return true;
+	GLint prevFbo[2] = {};
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, prevFbo);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, prevFbo + 1);
+	while (glGetError() != GL_NO_ERROR) {}
+	{
+		ScopedGlUploadState glGuard;
+		glfn.glActiveTexture(GL_TEXTURE0); // the guard puts its binding back
+		for (GLuint id : { TEX_ID_SUN_MAP, TEX_ID_SUN_BLOCK }) {
+			glBindTexture(GL_TEXTURE_2D, id);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT16, SUN_MAP_SIZE, SUN_MAP_SIZE, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, NULL);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+		}
+	}
+	gSunFailed = glGetError() != GL_NO_ERROR; // out of memory
+	glfn.glGenFramebuffers(2, gSunFbo);
+	for (int i = 0; i < 2; ++i) {
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, gSunFbo[i]);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00 /* GL_DEPTH_ATTACHMENT */, GL_TEXTURE_2D,
+			i ? TEX_ID_SUN_BLOCK : TEX_ID_SUN_MAP, 0);
+		glDrawBuffer(GL_NONE);
+		glReadBuffer(GL_NONE);
+		if (glfn.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) gSunFailed = true;
+	}
+	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevFbo[0]);
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevFbo[1]);
+	glfn.glGenVertexArrays(1, &gSunVao);
+	glfn.glGenBuffers(1, &gCasterVbo);
+	gSunBlockProg = buildProgram(kSunBlockVS, kSunBlockFS);
+	if (!gSunBlockProg) gSunFailed = true;
+	if (gSunFailed) warn("TangerineTrees: shape sun shadows unavailable on this driver.");
+	return !gSunFailed;
+}
+
+// Draws the view's shapes, then the buildings below them, from the sun. Runs once, when the view is complete: shapes in
+// front of a building come before the terrain pass that tells where the camera looks. False: nothing casts in this view.
+static bool drawSunMaps() {
+	auto drop = [](std::vector<SunBatch>& batches) { // other views: the commander map, a model in a menu
+		const size_t before = batches.size();
+		batches.erase(std::remove_if(batches.begin(), batches.end(), [](const SunBatch& b) {
+			return memcmp(b.proj, gAoProj, sizeof(b.proj)) != 0; }), batches.end());
+		gSunStats.otherProj += (unsigned)(before - batches.size());
+	};
+	drop(gCasters);
+	drop(gBlockers);
+	if (gCasters.empty() || !aimSunMap() || !ensureSunMaps()) return false;
+	GLint readFbo = 0, drawFbo = 0, program = 0, vao = 0, buffer = 0, active = GL_TEXTURE0, tex = 0, sampler = 0;
+	float projection[16];
+	GLfloat clear = 1.0f;
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+	glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+	glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	glfn.glActiveTexture(GL_TEXTURE0);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+	if (glfn.hasSamplers) {
+		glGetIntegerv(GL_SAMPLER_BINDING, &sampler);
+		if (sampler) glfn.glBindSampler(0, 0);
+	}
+	glGetFloatv(GL_DEPTH_CLEAR_VALUE, &clear);
+	glPushAttrib(GL_ENABLE_BIT | GL_VIEWPORT_BIT | GL_SCISSOR_BIT | GL_DEPTH_BUFFER_BIT | GL_TRANSFORM_BIT | GL_POLYGON_BIT);
+	glMatrixMode(GL_PROJECTION);
+	glGetFloatv(GL_PROJECTION_MATRIX, projection);
+	float m[16] = {};
+	for (int k = 0; k < 3; ++k)
+		for (int i = 0; i < 4; ++i) m[i * 4 + k] = gSunMap[k][i];
+	m[15] = 1.0f;
+	glLoadMatrixf(m);
+	glMatrixMode(GL_MODELVIEW);
+	glPushMatrix();
+	glLoadIdentity();
+	// Without the player's own body nothing closer to the camera than 2 m casts: a weapon alone would float.
+	if (std::none_of(gCasters.begin(), gCasters.end(), [](const SunBatch& b) { return b.own; })) {
+		static const GLdouble pastHeld[4] = { 0.0, 0.0, -1.0, -2.0 };
+		glClipPlane(GL_CLIP_PLANE0, pastHeld);
+		glEnable(GL_CLIP_PLANE0);
+	}
+	glDisable(GL_CULL_FACE);
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_STENCIL_TEST);
+	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_LIGHTING);
+	glDisable(GL_POLYGON_OFFSET_FILL);
+	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_LEQUAL);
+	glDepthMask(GL_TRUE);
+	glDepthRange(0.0, 1.0);
+	glClearDepth(1.0);
+	glViewport(0, 0, SUN_MAP_SIZE, SUN_MAP_SIZE);
+	glfn.glBindVertexArray(gSunVao);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	auto draw = [](const std::vector<SunBatch>& batches) {
+		for (const SunBatch& b : batches) {
+			if (b.vbo) {
+				glfn.glBindBuffer(GL_ARRAY_BUFFER, b.vbo);
+				glVertexPointer(3, GL_FLOAT, 0, NULL);
+			}
+			glLoadMatrixf(b.modelview);
+			glDrawArrays(GL_TRIANGLES, b.first, b.count);
+		}
+	};
+	glfn.glUseProgram(0);
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gSunFbo[0]);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glfn.glBindBuffer(GL_ARRAY_BUFFER, gCasterVbo);
+	glfn.glBufferData(GL_ARRAY_BUFFER, gCasterVerts.size() * sizeof(float), gCasterVerts.data(), GL_STREAM_DRAW);
+	glVertexPointer(3, GL_FLOAT, 0, NULL);
+	draw(gCasters);
+	glDisable(GL_CLIP_PLANE0);
+	glfn.glUseProgram(gSunBlockProg);
+	glfn.glUniform1i(glfn.glGetUniformLocation(gSunBlockProg, "uCasters"), 0);
+	glBindTexture(GL_TEXTURE_2D, TEX_ID_SUN_MAP);
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gSunFbo[1]);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	draw(gBlockers);
+	glClearDepth(clear);
+	glPopMatrix();
+	glMatrixMode(GL_PROJECTION);
+	glLoadMatrixf(projection);
+	glPopAttrib();
+	glfn.glBindVertexArray((GLuint)vao);
+	glfn.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)buffer);
+	glfn.glUseProgram((GLuint)program);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+	if (sampler) glfn.glBindSampler(0, (GLuint)sampler);
+	glfn.glActiveTexture((GLenum)active);
+	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)readFbo);
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)drawFbo);
+	return true;
 }
 
 #ifdef TT_GROUND_BENCH
@@ -5398,7 +5894,7 @@ static bool ensureAo() {
 	if (gAoProg) glfn.glGenFramebuffers(1, &gAoFbo);
 	if (!gAoProg || !gAoFbo) {
 		gAoFailed = true;
-		print("TangerineTrees: ambient occlusion unavailable on this driver.");
+		warn("TangerineTrees: ambient occlusion unavailable on this driver.");
 		return false;
 	}
 	gLocAoTex = glfn.glGetUniformLocation(gAoProg, "uTex");
@@ -5420,6 +5916,15 @@ static bool ensureAo() {
 	gLocAoScene = glfn.glGetUniformLocation(gAoProg, "uScene");
 	gLocAoSceneDepth = glfn.glGetUniformLocation(gAoProg, "uSceneDepth");
 	gLocGroundColor = glfn.glGetUniformLocation(gAoProg, "uGroundColor");
+	gLocAoBldMask = glfn.glGetUniformLocation(gAoProg, "uBldMask");
+	gLocAoBldMaskOn = glfn.glGetUniformLocation(gAoProg, "uBldMaskOn");
+	gLocAoSunOn = glfn.glGetUniformLocation(gAoProg, "uSunOn");
+	gLocAoSunDepth = glfn.glGetUniformLocation(gAoProg, "uSunDepth");
+	gLocAoSunBlock = glfn.glGetUniformLocation(gAoProg, "uSunBlock");
+	gLocAoSunMap = glfn.glGetUniformLocation(gAoProg, "uSunMap");
+	int major = 0, minor = 0;
+	gBldStencilOk = gLocAoBldMask >= 0 && gLocAoBldMaskOn >= 0 && sscanf(gGlVersionStr.c_str(), "%d.%d", &major, &minor) == 2 &&
+		(major > 4 || (major == 4 && minor >= 3));
 	return true;
 }
 
@@ -5460,7 +5965,7 @@ static bool ensureGrade() {
 	gGradeProg = buildProgram(kFxaaVS, kGradeFS);
 	if (!gGradeProg) {
 		gGradeFailed = true;
-		print("TangerineTrees: colour grading unavailable on this driver.");
+		warn("TangerineTrees: colour grading unavailable on this driver.");
 		return false;
 	}
 	gLocGradeTex = glfn.glGetUniformLocation(gGradeProg, "uTex");
@@ -5490,6 +5995,11 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	const bool view = captured && depthBits > 0;
 	const bool ao = (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug) && view && ensureAo();
 	gAoProjValid = false; // the next frame's terrain pass sets it again
+	const bool bldMask = gBldMaskFrame > 0;
+	gBldMaskFrame = 0; // the next frame's first building clears and marks again
+	struct SunViewEnd { // the next view collects its own, whatever returns below; Info keeps this one's counts
+		~SunViewEnd() { gSunLast = gSunStats; endSunView(); }
+	} sunViewEnd;
 	const bool fxaa = gFxaa && ensureFxaa(), sharpen = gSharpen > 0.0f && ensureSharpen();
 	// FXAA, sharpening and sun shafts share TT_SKY_TEST's distance threshold: past 0.85 x visibleDistance, inside the
 	// engine's sky sphere, lies only terrain already lost in the haze; with no distance known, only cleared depth is sky.
@@ -5695,7 +6205,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
 			if (!ok) {
 				gAoFailed = true;
-				print("TangerineTrees: ambient occlusion unavailable on this driver (render target).");
+				warn("TangerineTrees: ambient occlusion unavailable on this driver (render target).");
 			}
 		}
 		if (ok) {
@@ -5738,6 +6248,57 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			glfn.glUniform1f(gLocAoShadow, shadow);
 			glfn.glUniform1i(gLocGroundDepth, drop > 0 ? 6 : 7);
 			glfn.glUniform3f(gLocGroundLift, drop * gViewRot[6], drop * gViewRot[7], drop * gViewRot[8]);
+			// Building pixels for the contact march (BldStencil), on unit 2: no other sampler of this program uses it.
+			GLint maskSampler = 0;
+			bool maskOn = false;
+			if (bldMask && shadow > 0.0f && gAoDebug != 2) {
+				glfn.glActiveTexture(GL_TEXTURE2);
+				if (glfn.hasSamplers) {
+					glGetIntegerv(GL_SAMPLER_BINDING, &maskSampler);
+					if (maskSampler) glfn.glBindSampler(2, 0);
+				}
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_BLD_MASK);
+				if (gBldMaskW != w || gBldMaskH != h) {
+					{
+						ScopedGlUploadState glGuard;
+						glfn.glActiveTexture(GL_TEXTURE2);
+						glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, w, h, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+					}
+					glfn.glActiveTexture(GL_TEXTURE2);
+					glBindTexture(GL_TEXTURE_2D, TEX_ID_BLD_MASK);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+					glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+					gBldMaskW = w;
+					gBldMaskH = h;
+				}
+				glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+				maskOn = glGetError() == GL_NO_ERROR;
+				glfn.glActiveTexture(GL_TEXTURE7);
+			}
+			glfn.glUniform1i(gLocAoBldMask, 2);
+			glfn.glUniform1i(gLocAoBldMaskOn, maskOn ? 1 : 0);
+			// Without the mask ground and shapes look alike: march (0). 2: no shape in this view.
+			const int sunOn = !maskOn || !sunMapWanted() ? 0 : drawSunMaps() ? 1 : gSunFailed ? 0 : 2;
+			GLint sunSampler[2] = {};
+			glfn.glUniform1i(gLocAoSunOn, sunOn);
+			glfn.glUniform1i(gLocAoSunDepth, 0);
+			glfn.glUniform1i(gLocAoSunBlock, 1);
+			if (sunOn == 1) {
+				glfn.glUniform4fv(gLocAoSunMap, 3, gSunMap[0]);
+				for (int i = 0; i < 2; ++i) {
+					glfn.glActiveTexture(GL_TEXTURE0 + i);
+					if (glfn.hasSamplers) {
+						glGetIntegerv(GL_SAMPLER_BINDING, &sunSampler[i]);
+						if (sunSampler[i]) glfn.glBindSampler(i, 0);
+					}
+					glBindTexture(GL_TEXTURE_2D, i ? TEX_ID_SUN_BLOCK : TEX_ID_SUN_MAP);
+				}
+				glfn.glActiveTexture(GL_TEXTURE7);
+			}
 			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gAoFbo);
 			auto pass = [&](GLuint src, GLuint dst, int mode, float dx, float dy) {
 				glfn.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
@@ -5756,6 +6317,8 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 				pass(TEX_ID_AO_A, TEX_ID_AO_B, 1, 1.0f, 0.0f);
 				pass(TEX_ID_AO_B, TEX_ID_AO_A, 1, 0.0f, 1.0f);
 			}
+			if (maskSampler) glfn.glBindSampler(2, (GLuint)maskSampler);
+			for (int i = 0; i < 2; ++i) if (sunSampler[i]) glfn.glBindSampler(i, (GLuint)sunSampler[i]);
 			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
 			// Multiplied into the view, colour only (the debug view shows it alone).
 			glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFbo);
@@ -5842,7 +6405,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		if (!ensureQuarterTargets(bw, bh, gShaftsFbo, prevDrawFbo)) {
 			gShaftsFailed = true;
 			gShaftsLastSkip = "render target";
-			print("TangerineTrees: sun shafts unavailable on this driver (render target).");
+			warn("TangerineTrees: sun shafts unavailable on this driver (render target).");
 		} else {
 			if (!copied) {
 				glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
@@ -5907,7 +6470,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 		bool ok = ensureQuarterTargets(bw, bh, gBloomFbo, prevDrawFbo);
 		if (!ok) {
 			gBloomFailed = true;
-			print("TangerineTrees: bloom unavailable on this driver (render target).");
+			warn("TangerineTrees: bloom unavailable on this driver (render target).");
 		}
 		if (ok) {
 			glfn.glUseProgram(gBloomProg);
@@ -7803,7 +8366,7 @@ static void tickBuildings() {
 		delete gBldLoad;
 		gBldLoad = NULL;
 		gBldLoaded = true;
-		if (outOfMemory) print("TangerineTrees: building references not loaded, out of memory");
+		if (outOfMemory) warn("TangerineTrees: building references not loaded, out of memory");
 		else print("TangerineTrees: %s building references loaded in %s ms", std::to_string(gBldMasters.size()).c_str(),
 			std::to_string(ms).c_str());
 	}
@@ -8116,6 +8679,7 @@ static void endSoftFx(const SoftFxState& st) {
 // stock fog amount are untouched, and any failed check leaves the stock draw exactly as it was.
 static void* gOrigInteriorRender = NULL;
 static bool gInStructure = false; // a building is drawing with the structure program; its batches pass the flush hook
+static const char* gBlockInstance = NULL; // the ITRInstance being drawn, until its first batch gives the matrices
 
 static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	StructFogState st;
@@ -8155,13 +8719,21 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 			beginStructureFog(surface, st, fogSync, relief);
 	}
 	++gStructDraws[active ? 1 : 0];
+	const char* maskSurface = rc ? *(const char* const*)rc : NULL;
+	const char* maskCamera = rc ? *((const char* const*)rc + 1) : NULL;
+	const bool view3D = maskSurface && maskCamera && *(const int*)(maskCamera + 0x04) == 0 &&
+		(*(void* const* const*)maskSurface)[0x144 / 4] == SET_DEPTH_MODE;
+	BldStencil mask(true, view3D);
+	gBlockInstance = view3D && self && sunMapWanted() ? *(const char* const*)((const char*)self + 0x54) : NULL;
 	if (!active) {
 		((TerrainRenderFn)gOrigInteriorRender)(self, rc);
+		gBlockInstance = NULL;
 		return;
 	}
 	gInStructure = true;
 	((TerrainRenderFn)gOrigInteriorRender)(self, rc);
 	gInStructure = false;
+	gBlockInstance = NULL;
 	endStructureFog(st);
 }
 
@@ -8174,13 +8746,71 @@ static bool gShapeFogSync = false, gShapeRelief = false, gInMoveable = false, gI
 typedef void(__thiscall* SurfaceFlushFn)(void* self, int prim, int* idx, int* verts, int* normals, int* uvs,
 	int* colors, int* haze, int arrays);
 
+// The player whose eyes the camera is at: Player::onSimRenderQueryImage (0x004ac4a0) still poses and queues its main
+// image, but clears the byte that has BaseShadowRenderImage::render draw the model (image +0x8d; +0x8c is the engine's
+// own shadow). This runs that draw with the byte set and gOwnDraw on, so the flush copies each mesh for the sun map and
+// draws nothing. The engine's own call follows untouched. Then the same for what the player carries: getImage
+// (0x004b1fc0) leaves out packs in first person, but they stay mounted. Drawing the weapon's meshes twice is harmless.
+static void* const IMAGE_RENDER = (void*)0x00402150;    // BaseShadowRenderImage::render
+static void* const MOUNT_TRANSFORM = (void*)0x004b1da0; // Player::getImageTransform: an item on the player, false: no such mount
+typedef int(__thiscall* MountTransformFn)(void* player, int slot, float* out);
+static bool gOwnItemsOk = false;                        // both begin with the known bytes
+
+static void castOwnBody(char* image, void* rc) {
+	char* const owner = image - 0x2ac;
+	const char* surface = *(const char* const*)rc;
+	char* camera = *((char* const*)rc + 1);
+	if (*(char* const*)(image + 0x23c) != owner || !surface || !camera || *(const int*)(camera + 0x04) != 0 ||
+		(*(void* const* const*)surface)[0x144 / 4] != SET_DEPTH_MODE)
+		return;
+	// The newest entry of the camera's visibility stack: 0 has TS::Camera::testVisibility (0x00582c20) keep every part,
+	// in view or not. The stack may move while the model draws.
+	const int depth = *(const int*)(camera + 0x120);
+	auto visible = [&]() { return *(uint32_t**)(camera + 0x130) + depth - 1; };
+	if (depth < 1 || depth > 256 || !isReadableMemoryRange(visible(), sizeof(uint32_t))) return;
+	const uint32_t seen = *visible();
+	*visible() = 0;
+	gOwnDraw = true;
+	auto draw = [&](char* img, void* render) {
+		const char shadow = img[0x8c], model = img[0x8d];
+		img[0x8c] = 0;
+		img[0x8d] = 1;
+		((TerrainRenderFn)render)(img, rc);
+		img[0x8c] = shadow;
+		img[0x8d] = model;
+	};
+	draw(image, gOrigShapeRender);
+	for (int i = 0; i < 8 && gOwnItemsOk; ++i) {
+		char* item = owner + 0x16cc + i * 0x374;
+		float mount[13], place[13];
+		if (*(const int*)(item - 0x28) == -1 || !*(void* const*)(item + 0x88)) continue; // no item, or no model
+		if (!(((MountTransformFn)MOUNT_TRANSFORM)(owner, i, mount) & 0xff)) continue;
+		memcpy(place, item + 0x50, sizeof(place));
+		mountOnBody(mount, (const float*)(owner + 0xa0), (float*)(item + 0x50));
+		if (i == 0) { // the weapon is the one item the engine has placed itself this frame: Info compares
+			gOwnGunOff = 0.0f;
+			for (int k = 1; k < 13; ++k) gOwnGunOff = (std::max)(gOwnGunOff, fabsf(((const float*)(item + 0x50))[k] - place[k]));
+		}
+		draw(item, IMAGE_RENDER);
+		memcpy(item + 0x50, place, sizeof(place));
+		++gSunStats.ownItems;
+	}
+	gOwnDraw = false;
+	gSunMesh.faces = 0;
+	*visible() = seen;
+}
+
 static void __fastcall hookShapeRender(void* self, void* /*edx*/, void* rc) {
+	if (self && rc && ((const char*)self)[0x8d] == 0 && sunMapWanted()) castOwnBody((char*)self, rc);
 	// The main image sits at ShapeBase+0x2ac; Car keeps an array of these images elsewhere, so check the owner.
 	const char* owner = self ? (const char*)self - 0x2ac : NULL;
 	const bool moveable = owner && *(void* const*)owner == MOVEABLE_VTABLE;
 	// Force fields: in stock scripts the six DoorForceField datablocks are the only Moveables with isTranslucent, a byte
 	// at datablock +0xf4 (StaticBaseData::unpack) that StaticShape's query (0x004dde10) reads through owner +0x7e8.
 	const char* data = moveable ? *(const char* const*)(owner + 0x7e8) : NULL;
+	// A shape in front of a building still casts contact shadows. A translucent force field leaves the building's depth,
+	// so it keeps the building's mark.
+	BldStencil unmask(false, !(data && data[0xf4] != 0));
 	const bool prevFogSync = gShapeFogSync, prevRelief = gShapeRelief;
 	const bool prevInMoveable = gInMoveable, prevInShapeBase = gInShapeBase, prevInForceField = gInForceField;
 	gInForceField = data && data[0xf4] != 0 && gMode > 0;
@@ -8295,12 +8925,55 @@ static void* const FX_HOOK_FNS[FX_HOOK_COUNT] = { (void*)hookFxRender<0>, (void*
 	(void*)hookFxRender<2>, (void*)hookFxRender<3>, (void*)hookFxRender<4>, (void*)hookFxRender<5>,
 	(void*)hookFxRender<6> };
 
+// The engine's math object (0x006d5bf8 points to it; one class per CPU type) has at vtable +4 the step that keeps a
+// mesh's faces turned towards the camera: TS::CelAnimMesh::render (0x00586500) calls it before each flush with the whole
+// mesh in object space. It returns the number of corners kept and lists their vertex numbers. The engine's own result
+// is passed on untouched (but for castOwnBody's unseen draw); noteCaster reads the inputs when that mesh is flushed.
+static void** const ENGINE_MATH = (void**)0x006d5bf8;
+static void** const PLAIN_CULL_SLOT = (void**)0x006648a8;            // the plain class's entry (vtable 0x006648a4, +4)
+static BYTE* const PLAIN_CULL = (BYTE*)0x0050cb70;                   // and its routine, 1020 bytes
+static void* gOrigCullFaces = NULL;
+typedef int(__fastcall* CullFacesFn)(void* self, void* edx, int faces, const float* verts, const int* corners,
+	const int* uvCorners, const float* planes, const float* eye, int* keptCorners, int* keptUvCorners);
+
+static int __fastcall hookCullFaces(void* self, void* edx, int faces, const float* verts, const int* corners,
+	const int* uvCorners, const float* planes, const float* eye, int* keptCorners, int* keptUvCorners) {
+	float front[3];
+	if (gOwnDraw && faces > 0) {
+		eyeBeforeFirstFace(verts, corners, planes, front);
+		eye = front;
+		++gSunStats.ownMeshes;
+	}
+	const int kept = ((CullFacesFn)gOrigCullFaces)(self, edx, faces, verts, corners, uvCorners, planes, eye, keptCorners,
+		keptUvCorners);
+	gSunMesh.faces = 0;
+	if (gShapeShadow && kept > 0) {
+		gSunMesh = { faces, verts, corners, kept, keptCorners[0] };
+		++gSunStats.meshes;
+	}
+	return kept;
+}
+
 // OpenGL::Surface::drawSurfaceToBitmap (0x00424790): uvs = four texcoord arrays {count, cap, -, -, data}, haze = the
 // per-vertex haze amounts (1 = none). Its layer count and haze test are repeated here exactly.
 static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int* idx, int* verts, int* normals,
 	int* uvs, int* colors, int* haze, int arrays) {
+	if (gOwnDraw) { // not drawn; the flush would also have dropped a used-up environment map
+		noteCaster(verts);
+		int* const tex = (int*)((char*)self + 0x244);
+		if (*tex == *(const int*)((const char*)self + 0x180)) *tex = -1;
+		return;
+	}
 	// Buildings: ITRRender::renderSurfacesOGLSP (0x004f8840) sets each material's state, then flushes here.
 	if (gInStructure) updateStructBloomMark();
+	// Before unmask's scope. A building's geometry is read here, after the engine has picked its detail level.
+	if (gBlockInstance) {
+		if (isReadableMemoryRange(gBlockInstance + 0xb0, sizeof(void*))) noteBlocker(*(const char* const*)(gBlockInstance + 0xb0), verts);
+		gBlockInstance = NULL;
+	} else if (!gInStructure && !gInForceField && !gInGlowFx && !gInSoftFx) {
+		noteCaster(verts);
+	}
+	BldStencil unmask(false, looseBatchClearsMask());
 	const char* s = (const char*)self;
 	int layers = *(const int*)(s + 0x244) == *(const int*)(s + 0x180);
 	for (int i = 0; i < 4; ++i) layers += uvs[i * 5] != 0;
@@ -8396,6 +9069,8 @@ typedef void(__fastcall* ControlRenderFn)(void* ctl, void* edx, int* surface, in
 static void discardPostView() {
 	gAoProjValid = false;
 	gGroundDrop = 0;
+	gBldMaskFrame = 0;
+	endSunView();
 }
 
 static void postBeforeHud(const void* ctl) {
@@ -8545,8 +9220,12 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 #endif
 		for (int c = 0; c < 3; ++c)
 			for (int i = 0; i < 3; ++i) gViewRot[c * 3 + i] = m[c * 4 + i];
+		for (int c = 0; c < 3; ++c) gViewPos[c] = -(m[c * 4] * m[12] + m[c * 4 + 1] * m[13] + m[c * 4 + 2] * m[14]);
 		QueryPerformanceCounter(&gViewTick);
 	}
+	// SetContactMask(2), the default: terrain is marked like buildings, so only shapes cast contact shadows. With 1,
+	// terrain in front of a building (the camera's own, drawn first) clears the building's mark.
+	BldStencil unmask(gContactMask == 2);
 	TerrainDrop drop(gMode == 5 && rc && self); // until return: the engine's terrain and the terrain pass
 	((TerrainRenderFn)gOrigTerrainRender)(self, rc);
 
@@ -8921,11 +9600,11 @@ static const char* __cdecl cmdSetBloomItem(void*, int, int argc, const char** ar
 	}
 	k = roundf(k * 100.0f) / 100.0f;
 	if (bloomNames(argv[1]).empty()) {
-		print("TangerineTrees: no weapon %s; ListBloomItems() lists them", argv[1]);
+		warn("TangerineTrees: no weapon %s; ListBloomItems() lists them", argv[1]);
 		return "False";
 	}
 	if (!setBloomItem(argv[1], k, false)) {
-		print("TangerineTrees: failed to save %s", bloomUserPath().c_str());
+		warn("TangerineTrees: failed to save %s", bloomUserPath().c_str());
 		return "False";
 	}
 	print("TangerineTrees: %s blooms at %s%%", bloomLabel(argv[1]).c_str(), std::to_string(lroundf(k * 100.0f)).c_str());
@@ -8934,7 +9613,7 @@ static const char* __cdecl cmdSetBloomItem(void*, int, int argc, const char** ar
 static const char* __cdecl cmdResetBloomItem(void*, int, int argc, const char** argv) {
 	if (argc < 2 || !argv[1] || !argv[1][0]) return "False";
 	if (!setBloomItem(argv[1], 1.0f, true)) {
-		print("TangerineTrees: failed to save %s", bloomUserPath().c_str());
+		warn("TangerineTrees: failed to save %s", bloomUserPath().c_str());
 		return "False";
 	}
 	return "True";
@@ -8969,7 +9648,7 @@ static bool chooseGrade(int g) {
 	WicSession wic;
 	CachedImage img;
 	if (!decodeImageRgbaWic(wic, path, img) || !((img.h == 16 || img.h == 32) && img.w == img.h * img.h)) {
-		print("TangerineTrees: %s is not a colour grade (a 256x16 or 1024x32 strip).", path.c_str());
+		warn("TangerineTrees: %s is not a colour grade (a 256x16 or 1024x32 strip).", path.c_str());
 		return false;
 	}
 	gLutRgba = std::move(img.rgba);
@@ -9057,6 +9736,23 @@ static const char* __cdecl cmdSetAoDebug(void*, int, int argc, const char** argv
 	if (argc < 2 || !parseStrictInt(argv[1], v) || v < 0 || v > 2) return "False";
 	gAoDebug = v;
 	print("TangerineTrees: ambient occlusion debug view = %s", v == 1 ? "occlusion" : v == 2 ? "facing" : "off");
+	return "True";
+}
+
+static const char* __cdecl cmdSetContactMask(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v) || v < 0 || v > 2) return "False";
+	gContactMask = v;
+	print("TangerineTrees: contact shadows cast by %s", v == 2 ? "shapes only" : v ? "shapes and terrain" :
+		"shapes, terrain and buildings");
+	return "True";
+}
+
+static const char* __cdecl cmdSetShapeShadow(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v) || v < 0 || v > 1) return "False";
+	gShapeShadow = v;
+	print("TangerineTrees: shape sun shadows = %s", v ? "whole model" : "contact march");
 	return "True";
 }
 
@@ -9440,7 +10136,7 @@ static void tickBench() {
 		char reason[256];
 		snprintf(reason, sizeof(reason), "GroundBench rejected %s: moved=%d contact=%d copied=%d hold=%d client=%ldx%ld",
 			gBench.label.c_str(), groundMoved, contactSeen, copied, holdGroundColor, client.right, client.bottom);
-		print("%s", reason);
+		warn("%s", reason);
 		gBench.active = holdGroundColor = false;
 		return;
 	}
@@ -9661,7 +10357,7 @@ static const char* __cdecl cmdPreset(void*, int, int argc, const char** argv) {
 		applyPreset(idx);
 		return kPresets[gCurrentPreset].name;
 	}
-	print("TangerineTrees: unknown preset '%s' (run TangerineTrees::ListPresets();)", argv[1]);
+	warn("TangerineTrees: unknown preset '%s' (run TangerineTrees::ListPresets();)", argv[1]);
 	return "False";
 }
 
@@ -9729,6 +10425,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "sunshadow") v = gSunShadow;
 	else if (key == "hillshadow") v = gHillShadow;
 	else if (key == "aodebug") v = (float)gAoDebug;
+	else if (key == "contactmask") v = (float)gContactMask;
 	else if (key == "buildings") v = gBldEnabled ? 1.0f : 0.0f;
 	else if (key == "buildingrelief") v = gBldRelief;
 	else if (key == "buildingglow") v = gBldGlow;
@@ -9800,6 +10497,8 @@ static void resetToDefaults() {
 	gHillShadow = 0.3f;
 	gAoBias = 0.5f;
 	gAoDebug = 0;
+	gContactMask = 2;
+	gShapeShadow = 1;
 	gToneCurve = 0.0f;
 	gGrade = 0;
 	gGradeStrength = 1.0f;
@@ -10086,7 +10785,7 @@ static void loadAllPrefs(bool announce) {
 static const char* __cdecl cmdSavePrefs(void*, int, int, const char**) {
 	const std::string path = getPrefsPath();
 	if (!savePrefsToFile(path)) {
-		print("TangerineTrees: failed to save prefs to %s", path.c_str());
+		warn("TangerineTrees: failed to save prefs to %s", path.c_str());
 		return "False";
 	}
 	print("TangerineTrees: saved prefs to %s (preset=%s)", path.c_str(), kPresets[gCurrentPreset].name);
@@ -10206,6 +10905,16 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	snprintf(line, sizeof(line), "  Shape light: %s | fill=%.2f spec=%.2f rim=%.2f | per-pixel batches=%u | softFx=%.2fm (%u batches)",
 		gShapeLight ? "on" : "off", gShapeSkyFill, gShapeSpec, gShapeRim, gShapeLitDraws, gSoftParticles, gSoftFxDraws);
 	print("%s", line);
+	snprintf(line, sizeof(line), "  Contact mask: %d (2 shapes only) | stencil texturing %s | stencil bits %d (-1 not yet read)",
+		gContactMask, gBldStencilOk ? "yes" : "no", gBldStencilBits);
+	print("%s", line);
+	snprintf(line, sizeof(line), "  Shape shadow: %d%s | meshes %u, casters %u (%u tris), unmatched %u, other view %u | "
+		"buildings %u (%u tris), misplaced %u | own body %u of %u meshes, %u items, gun off %.4f | light %.2f %.2f %.2f",
+		gShapeShadow, gSunNoHook ? " (no hook)" : gSunFailed ? " (failed)" : "", gSunLast.meshes, gSunLast.casters, gSunLast.triangles,
+		gSunLast.unmatched, gSunLast.otherProj, gSunLast.buildings, gSunLast.wallTriangles, gSunLast.misplaced,
+		gSunLast.own, gSunLast.ownMeshes, gSunLast.ownItems, gOwnGunOff,
+		gPlanetShadowDir[0], gPlanetShadowDir[1], gPlanetShadowDir[2]);
+	print("%s", line);
 	if (gShaftsLastRan)
 		snprintf(line, sizeof(line), "  Sun shafts: %.2f | active (fwd=%.2f uv=%.2f,%.2f)",
 			gSunShafts, gShaftsLastFwd, gShaftsLastUv[0], gShaftsLastUv[1]);
@@ -10263,6 +10972,8 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetSunShadow", cmdSetSunShadow, 0);
 	addCommand(console, 0, "TangerineTrees::SetHillShadow", cmdSetHillShadow, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoDebug", cmdSetAoDebug, 0);
+	addCommand(console, 0, "TangerineTrees::SetContactMask", cmdSetContactMask, 0);
+	addCommand(console, 0, "TangerineTrees::SetShapeShadow", cmdSetShapeShadow, 0);
 	addCommand(console, 0, "TangerineTrees::SetAoBias", cmdSetAoBias, 0);
 	addCommand(console, 0, "TangerineTrees::SetToneCurve", cmdSetToneCurve, 0);
 	addCommand(console, 0, "TangerineTrees::SetGrade", cmdSetGrade, 0);
@@ -10337,23 +11048,38 @@ static HookResult installHook(void** slot, void* hook, void*& predecessor) {
 	return restored ? HookInstalled : HookProtectionError;
 }
 
+// Installed only where the plain class still names the known routine and that routine removes its eight arguments from
+// the stack (ret 0x20), as every class's version of it then must.
+static bool hookFaceCulling() {
+	if (!isReadableMemoryRange(PLAIN_CULL_SLOT, sizeof(void*)) || *PLAIN_CULL_SLOT != PLAIN_CULL ||
+		!isReadableMemoryRange(PLAIN_CULL, 1040))
+		return false;
+	bool pops8 = false;
+	for (int i = 1000; i < 1032 && !pops8; ++i) pops8 = PLAIN_CULL[i] == 0xc2 && PLAIN_CULL[i + 1] == 0x20 && PLAIN_CULL[i + 2] == 0;
+	void** math = isReadableMemoryRange(ENGINE_MATH, sizeof(void*)) ? (void**)*ENGINE_MATH : NULL;
+	if (!pops8 || !isReadableMemoryRange(math, sizeof(void*))) return false;
+	void** const vtable = (void**)*math;
+	return isReadableMemoryRange(vtable, 2 * sizeof(void*)) && isReadableMemoryRange(vtable[1], 16) &&
+		installHook(vtable + 1, (void*)hookCullFaces, gOrigCullFaces) != HookFailed;
+}
+
 static void setup() {
 	if (!isSupportedTribesExe()) {
 		setVariable("TangerineTrees::Loaded", "False");
-		print("TangerineTrees: unsupported Tribes.exe.");
+		warn("TangerineTrees: unsupported Tribes.exe.");
 		return;
 	}
 	HookResult result = installHook(TERRAIN_RENDER_SLOT, (void*)hookTerrainRender, gOrigTerrainRender);
 	if (result == HookFailed) {
 		setVariable("TangerineTrees::Loaded", "False");
-		print("TangerineTrees: could not install SimTerrain::RenderImage::render hook.");
+		warn("TangerineTrees: could not install SimTerrain::RenderImage::render hook.");
 		return;
 	}
 	if (result == HookProtectionError)
-		print("TangerineTrees: could not restore terrain vtable page protection.");
+		warn("TangerineTrees: could not restore terrain vtable page protection.");
 	if (!isInteriorHookSupported() ||
 		installHook(INTERIOR_RENDER_SLOT, (void*)hookInteriorRender, gOrigInteriorRender) == HookFailed)
-		print("TangerineTrees: structure sky fog unavailable; structures keep the flat haze colour.");
+		warn("TangerineTrees: structure sky fog unavailable; structures keep the flat haze colour.");
 	// Elevators: the flush hook first, so the render hook never flags a draw nothing will handle.
 	static const BYTE shapeFn[12] = { 0x8b, 0x44, 0x24, 0x04, 0xd9, 0xe8, 0x83, 0xec, 0x28, 0x53, 0x55, 0x56 };
 	static const BYTE flushFn12[12] = { 0x83, 0xec, 0x28, 0x8b, 0x44, 0x24, 0x34, 0x8b, 0x00, 0x83, 0x05, 0x78 };
@@ -10363,7 +11089,18 @@ static void setup() {
 		memcmp(SURFACE_FLUSH_ORIG, flushFn12, 12) != 0 ||
 		installHook(SURFACE_FLUSH_SLOT, (void*)hookSurfaceFlush, gOrigSurfaceFlush) == HookFailed ||
 		installHook(SHAPE_RENDER_SLOT, (void*)hookShapeRender, gOrigShapeRender) == HookFailed)
-		print("TangerineTrees: elevator shading unavailable; elevators draw stock.");
+		warn("TangerineTrees: elevator shading unavailable; elevators draw stock.");
+	static const BYTE imageFn[8] = { 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0x83, 0x49 };
+	static const BYTE mountFn[8] = { 0x81, 0xec, 0x80, 0x00, 0x00, 0x00, 0x8b, 0x84 };
+	gOwnItemsOk = isReadableMemoryRange(IMAGE_RENDER, 8) && memcmp(IMAGE_RENDER, imageFn, 8) == 0 &&
+		isReadableMemoryRange(MOUNT_TRANSFORM, 8) && memcmp(MOUNT_TRANSFORM, mountFn, 8) == 0;
+	if (!gOrigSurfaceFlush || !hookFaceCulling()) {
+		gSunNoHook = true;
+		char msg[128];
+		snprintf(msg, sizeof(msg), "TangerineTrees: whole-model shape shadows unavailable on this Tribes.exe (%p).",
+			isReadableMemoryRange(PLAIN_CULL_SLOT, sizeof(void*)) ? *PLAIN_CULL_SLOT : NULL);
+		warn("%s", msg);
+	}
 	int fxHooked = 0;
 	for (int i = 0; gOrigSurfaceFlush && i < FX_HOOK_COUNT; ++i)
 		fxHooked += isReadableMemoryRange(FX_HOOKS[i].orig, 8) && isReadableMemoryRange(FX_HOOKS[i].slot, sizeof(void*)) &&
@@ -10372,18 +11109,18 @@ static void setup() {
 	if (fxHooked < FX_HOOK_COUNT) {
 		char msg[96];
 		snprintf(msg, sizeof(msg), "TangerineTrees: %d of %d effect types glow with bloom.", fxHooked, FX_HOOK_COUNT);
-		print("%s", msg);
+		warn("%s", msg);
 	}
 	gBldDetailPatched = patchDetailCall();
-	if (!gBldDetailPatched) print("TangerineTrees: building detail range unavailable on this Tribes.exe.");
-	if (!patchTsHudCall()) print("TangerineTrees: FXAA unavailable on this Tribes.exe.");
+	if (!gBldDetailPatched) warn("TangerineTrees: building detail range unavailable on this Tribes.exe.");
+	if (!patchTsHudCall()) warn("TangerineTrees: FXAA unavailable on this Tribes.exe.");
 	// Building remaster: the texture cache's flush (generation counter, name count) and bind (Surface+0x2e4).
 	static const BYTE flushFn[13] = { 0x83, 0x05, 0x54, 0x73, 0x6c, 0x00, 0x01, 0x56, 0x8b, 0xf1, 0x8b, 0x46, 0x08 };
 	static const BYTE bindFn[13] = { 0x53, 0x55, 0x8b, 0x6c, 0x24, 0x0c, 0x56, 0x8b, 0xb5, 0xe4, 0x02, 0x00, 0x00 };
 	gBldSupported = gOrigInteriorRender && isReadableMemoryRange((const void*)0x00427050, 13) &&
 		isReadableMemoryRange((const void*)0x00423c30, 13) && isReadableMemoryRange((const void*)gTexGeneration, 4) &&
 		memcmp((const void*)0x00427050, flushFn, 13) == 0 && memcmp((const void*)0x00423c30, bindFn, 13) == 0;
-	if (!gBldSupported) print("TangerineTrees: building remaster unavailable on this Tribes.exe.");
+	if (!gBldSupported) warn("TangerineTrees: building remaster unavailable on this Tribes.exe.");
 
 	setVariable("TangerineTrees::Loaded", "True");
 	if (*CONSOLE)
@@ -10400,7 +11137,7 @@ static void __stdcall onFrame() {
 		GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
 			(LPCSTR)&onFrame, &pinned);
 		if (gBootstrap == HookProtectionError)
-			print("TangerineTrees: could not restore endFrame page protection.");
+			warn("TangerineTrees: could not restore endFrame page protection.");
 		addCommands();
 		loadAllPrefs(false);
 		ensureUserBloom();

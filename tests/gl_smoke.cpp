@@ -4420,6 +4420,371 @@ static void testOpenGL() {
 		glDeleteTextures(1, &colTex); glDeleteTextures(1, &depTex);
 	}
 
+	// Contact building mask: a building (stencil bit 0x80, BldStencil) never occludes the contact march, as a wall's
+	// outline on terrain or as walls and ceilings in a sealed room. It still receives a shape's shadow, and a shape drawn
+	// over it clears the mark. The stencil-less H4 target above keeps every occluder.
+	{
+		check(ensureGLReady() && ensureAo(), "Contact mask GL ready");
+		const int S = 64;
+		GLuint fbo = 0, colTex = 0, dsTex = 0;
+		glfn.glGenFramebuffers(1, &fbo);
+		glGenTextures(1, &colTex); glGenTextures(1, &dsTex);
+		glBindTexture(GL_TEXTURE_2D, colTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, dsTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, S, S, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		GLint prevFbo = 0;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colTex, 0);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x821A /* GL_DEPTH_STENCIL_ATTACHMENT */, GL_TEXTURE_2D, dsTex, 0);
+		GLint stencilBits = 0;
+		glGetIntegerv(GL_STENCIL_BITS, &stencilBits);
+
+		const float oldAo = gAo, oldShadow = gSunShadow, oldTone = gToneCurve, oldGradeStr = gGradeStrength;
+		const float oldSharp = gSharpen, oldBloom = gBloom, oldShafts = gSunShafts;
+		const int oldGrade = gGrade, oldAoDbg = gAoDebug;
+		const bool oldFxaa = gFxaa;
+		gAo = 0.0f; gSunShadow = 0.4f; gSunShafts = 0.0f; gGrade = 0; gToneCurve = 0.0f; gGradeStrength = 0.0f;
+		gBloom = 0.0f; gSharpen = 0.0f; gFxaa = false; gAoDebug = 1;
+		const char enabled = 1;
+		const float dir[] = {-0.98f, 0, -0.2f};
+		const auto savedDir = gPlanetShadowDir;
+		const auto savedFlag = gPlanetShadows;
+		float savedRot[9];
+		memcpy(savedRot, gViewRot, sizeof(savedRot));
+		for (int i = 0; i < 9; ++i) gViewRot[i] = i % 4 == 0 ? 1.0f : 0.0f;
+		gPlanetShadowDir = dir; gPlanetShadows = &enabled;
+		if (glfn.glUseProgram) glfn.glUseProgram(0);
+		for (int u = 7; u >= 0; --u) { glfn.glActiveTexture(GL_TEXTURE0 + u); glDisable(GL_TEXTURE_2D); }
+		glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glDisable(GL_FOG); glDisable(GL_ALPHA_TEST); glDisable(GL_CULL_FACE);
+
+		check(gShapeShadow == 1, "Shape shadow: on by default");
+		gShapeShadow = 0; // the march first, which SetShapeShadow(0) and unsupported systems still use
+		bool stateKept = true;
+		int frameState = 0; // gBldMaskFrame before applyFxaa
+		bool looseRules = true; // looseBatchClearsMask: never inside another draw's scope or without depth writes
+		bool mapRules = true;   // noteCaster and drawSunMaps: what may cast, and all state put back
+		// Two buildings in ITRGeometry's layout: the floor of the scene, with a link (no wall) hanging above it, and a roof.
+		struct TestBuilding {
+			char geometry[0xd4] = {}, surfaces[2 * 0x14] = {};
+			uint16_t vertices[8][2] = {};
+			float points[8][3] = {};
+			TestBuilding(float x0, float y0, float x1, float y1, float z, float linkZ) {
+				for (int i = 0; i < 8; ++i) {
+					const int c = i % 4;
+					const float p[3] = { c == 1 || c == 2 ? x1 : x0, c >= 2 ? y1 : y0, i < 4 ? z : linkZ };
+					memcpy(points[i], p, sizeof(p));
+					vertices[i][0] = (uint16_t)i;
+				}
+				for (int i = 0; i < 2; ++i) {
+					surfaces[i * 0x14] = (char)i;
+					*(int*)(surfaces + i * 0x14 + 8) = i * 4;
+					surfaces[i * 0x14 + 0x10] = 4;
+				}
+				*(int*)(geometry + 0x08) = 2; *(char**)(geometry + 0x18) = surfaces;
+				*(int*)(geometry + 0x6c) = 8; *(void**)(geometry + 0x7c) = vertices;
+				*(int*)(geometry + 0x80) = 8; *(void**)(geometry + 0x90) = points;
+				memcpy(geometry + 0xbc, points, 24);
+			}
+		};
+		static const TestBuilding floorBuilding(-7, 1, 7, 6, -6, -5.5f), roofBuilding(3.5f, 0, 7, 5, -5, -4.5f);
+		// A shape as hookCullFaces and hookSurfaceFlush see it: two triangles, of which the engine keeps and draws only
+		// the second (the first faces away). It runs before the terrain pass, like shapes in front of a building.
+		// 6 a wide shape, 7 one outside the view whose shadow falls inside it, 8 the first-person weapon, 9 a flyer 12 m
+		// up the sun's ray, 10 the same over a roof. Under a steep sun: 11 the player's own body behind the eye, 12 the
+		// same shape without a body, 13 something 4 m above the weapon.
+		auto castShape = [&](int blocker) {
+			const float boxes[8][5] = { { -1, 1, 4, 4.5f, -5.6f }, { 6.3f, 1, 7.5f, 4, -5.6f },
+				{ 0.0f, 0.4f, 0.4f, 1.2f, -1.9f }, { 11, 1, 13, 4, -3.6f }, { 11, 1, 13, 4, -3.6f },
+				{ -0.6f, -0.6f, 1, 0.6f, 0.3f }, { -0.6f, -0.6f, 1, 0.6f, 0.3f }, { -0.6f, -0.6f, 2, 0.6f, 3.2f } };
+			const float* b = boxes[blocker - 6];
+			gOwnDraw = blocker == 11 || blocker == 13;
+			const float verts[4][4] = { { b[0], b[1], b[4] }, { b[2], b[1], b[4] }, { b[2], b[3], b[4] }, { b[0], b[3], b[4] } };
+			static const int corners[6] = { 0, 1, 2, 2, 3, 0 };
+			float kept[3][4];
+			for (int i = 0; i < 3; ++i) memcpy(kept[i], verts[corners[3 + i]], sizeof(kept[i]));
+			const int flushed[5] = { 3, 3, 0, 0, (int)(intptr_t)kept }, other[5] = { 3, 3, 0, 0, (int)(intptr_t)verts };
+			const SunMesh mesh = { 2, verts[0], corners, 3, corners[3] };
+			auto note = [&](const int* batch) { gSunMesh = mesh; noteCaster(batch); };
+			glDepthMask(GL_FALSE); note(flushed); glDepthMask(GL_TRUE); // an effect
+			{ BldStencil wall(true); note(flushed); }                   // a building
+			note(other);                                                // some other batch than the mesh's own
+			noteCaster(flushed);                                        // and one with no mesh pending
+			glMatrixMode(GL_PROJECTION); glPushMatrix(); glTranslatef(0, 0, -1);
+			note(flushed);                                              // the engine's own shadow bitmap
+			mapRules = mapRules && gCasters.empty() && gSunStats.unmatched == (gShapeShadow ? 2u : 0u);
+			glLoadIdentity(); glFrustum(-0.2, 0.2, -0.1, 0.1, 0.1, 200.0);
+			note(flushed);                                              // another 3D view: dropped when the maps are drawn
+			glPopMatrix(); glMatrixMode(GL_MODELVIEW);
+			note(flushed);
+			auto drawBuilding = [](const TestBuilding& b, const TestBuilding& own) {
+				const int batch[5] = { 4, 4, 0, 0, (int)(intptr_t)own.points[4] };
+				noteBlocker(b.geometry, batch);
+			};
+			if (gBldMeshes.empty()) drawBuilding(floorBuilding, roofBuilding); // a batch that is not made of its points
+			mapRules = mapRules && gBlockers.empty() && gSunStats.misplaced == (gShapeShadow && gBldMeshes.empty() ? 1u : 0u);
+			drawBuilding(floorBuilding, floorBuilding);
+			if (blocker == 10) drawBuilding(roofBuilding, roofBuilding);
+			SunMesh bad = mesh; // an engine pointer that is not readable must not be followed
+			bad.corners = (const int*)16;
+			gSunMesh = bad;
+			noteCaster(flushed);
+			mapRules = mapRules && gCasters.size() == (gShapeShadow ? 2u : 0u) && gSunStats.own == (gOwnDraw ? 2u : 0u);
+			gOwnDraw = false;
+		};
+		// floorBld: the receiver is a building. blocker: 1 a building, 2 a shape drawn after everything else, 3 a batch
+		// outside every render hook (a mounted weapon), as hookSurfaceFlush draws it, 6 to 10 castShape's.
+		auto drawScene = [&](bool floorBld, int blocker, std::vector<uint8_t>& out) {
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+			glViewport(0, 0, S, S);
+			glClearColor(0.5f, 0.6f, 0.8f, 1.0f);
+			glClearDepth(1.0);
+			glClearStencil(0xff); // stale marks everywhere: the frame's first building must clear them
+			glDepthMask(GL_TRUE);
+			glStencilMask(0xff);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+			glClearStencil(0);
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 200.0);
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			glEnable(GL_DEPTH_TEST);
+			glDepthFunc(GL_LEQUAL);
+			glColor4f(0.8f, 0.8f, 0.8f, 1.0f);
+			auto quad = [](float x0, float y0, float x1, float y1, float z) {
+				glBegin(GL_QUADS);
+				glVertex3f(x0, y0, z); glVertex3f(x1, y0, z); glVertex3f(x1, y1, z); glVertex3f(x0, y1, z);
+				glEnd();
+			};
+			if (blocker >= 6) castShape(blocker);
+			{ BldStencil terrain(false); quad(-40, -40, 40, 10, -20); }
+			captureAoView();
+			{ BldStencil floor(floorBld); quad(-7, 1, 7, 6, -6); }
+			if (blocker == 1) { BldStencil wall(true); quad(0, 1, 1, 4, -5.6f); }
+			if (blocker == 2) { BldStencil shape(false); quad(0, 1, 1, 4, -5.6f); }
+			if (blocker == 3) {
+				{ BldStencil wall(true); looseRules = looseRules && !looseBatchClearsMask(); }
+				glDepthMask(GL_FALSE);
+				looseRules = looseRules && !looseBatchClearsMask();
+				glDepthMask(GL_TRUE);
+				looseRules = looseRules && looseBatchClearsMask();
+				BldStencil weapon(false, looseBatchClearsMask());
+				quad(0, 1, 1, 4, -5.6f);
+			}
+			// The same batch closer than 2 m, as the first-person weapon (4), and just past it (5), over a floor 0.4 m behind.
+			if (blocker == 8) { BldStencil nearFloor(true); quad(-3.0f, 0.2f, 3.0f, 3.0f, -2.3f); }
+			if (blocker == 10) { BldStencil roof(true); quad(3.5f, 0, 7, 5, -5); }
+			if (blocker >= 11) { // the ground at the player's feet, and the weapon in front of the eye
+				{ BldStencil feet(true); quad(-3, -3, 3, 3, -1.5f); }
+				BldStencil weapon(false, looseBatchClearsMask());
+				quad(0, 0, 0.3f, 0.3f, -0.8f);
+			}
+			if (blocker >= 6 && gShapeShadow) {
+				glEnable(GL_CULL_FACE); glCullFace(GL_FRONT_AND_BACK);
+				GLint was[13], now[13];
+				float matWas[33], matNow[33];
+				auto state = [](GLint* s, float* p) {
+					glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, s); glGetIntegerv(GL_VIEWPORT, s + 1);
+					glGetIntegerv(GL_MATRIX_MODE, s + 5); glGetIntegerv(GL_DEPTH_FUNC, s + 6);
+					s[7] = glIsEnabled(GL_CULL_FACE) + 2 * glIsEnabled(GL_CLIP_PLANE0) + 4 * glIsEnabled(GL_DEPTH_TEST);
+					glGetIntegerv(GL_VERTEX_ARRAY_BINDING, s + 8); glGetIntegerv(GL_ARRAY_BUFFER_BINDING, s + 9);
+					glGetIntegerv(GL_CURRENT_PROGRAM, s + 10); glGetIntegerv(GL_ACTIVE_TEXTURE, s + 11);
+					glGetIntegerv(GL_TEXTURE_BINDING_2D, s + 12);
+					glGetFloatv(GL_PROJECTION_MATRIX, p); glGetFloatv(GL_MODELVIEW_MATRIX, p + 16);
+					glGetFloatv(GL_DEPTH_CLEAR_VALUE, p + 32);
+				};
+				state(was, matWas);
+				mapRules = mapRules && drawSunMaps() && gCasters.size() == 1 && gSunStats.otherProj == 1; // applyFxaa draws them again
+				state(now, matNow);
+				mapRules = mapRules && memcmp(was, now, sizeof(was)) == 0 && memcmp(matWas, matNow, sizeof(matWas)) == 0;
+				glDisable(GL_CULL_FACE); glCullFace(GL_BACK);
+			}
+			if (blocker == 4 || blocker == 5) {
+				const float z = blocker == 4 ? -1.9f : -2.2f;
+				{ BldStencil nearFloor(true); quad(-3.0f, 0.2f, 3.0f, 3.0f, z - 0.4f); }
+				BldStencil weapon(false, looseBatchClearsMask());
+				quad(0.0f, 0.4f, 0.4f, 1.2f, z);
+			}
+			GLint mask = 0;
+			glGetIntegerv(GL_STENCIL_WRITEMASK, &mask);
+			stateKept = stateKept && !glIsEnabled(GL_STENCIL_TEST) && (mask & 0xff) == 0xff;
+			frameState = gBldMaskFrame;
+			glDisable(GL_DEPTH_TEST);
+			glMatrixMode(GL_PROJECTION); glLoadIdentity();
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			applyFxaa(0, 0, S, S);
+			stateKept = stateKept && gBldMaskFrame == 0;
+			mapRules = mapRules && gCasters.empty() && gBlockers.empty() && gCasterVerts.empty();
+			discardPostView(); // the HUD hook and the end of the frame both do this: Info must keep the view's counts
+			mapRules = mapRules && gSunLast.casters == (blocker >= 6 && gShapeShadow ? 2u : 0u);
+			out.resize((size_t)S * S * 4);
+			glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+		};
+		std::vector<uint8_t> ref, wallOnTerrain, sealed, shapeOnBld, unmasked;
+		drawScene(false, 2, ref);            // a shape over terrain: the accepted contact shadow
+		drawScene(false, 1, wallOnTerrain);  // a building wall over terrain (Stonehenge outline)
+		drawScene(true, 1, sealed);          // building on building (Broadside sealed corridor)
+		drawScene(true, 2, shapeOnBld);      // a shape on a building floor, drawn after it
+		std::vector<uint8_t> weaponOnBld;
+		drawScene(true, 3, weaponOnBld);     // a mounted weapon over a marked receiver (Ridge A disc launcher)
+		check(weaponOnBld == ref && looseRules && !gBldStencilScope,
+			"Contact mask: a mounted weapon's batch still casts; marked draws and draws without depth writes do not clear");
+		std::vector<uint8_t> heldWeapon, pastHeld;
+		drawScene(true, 4, heldWeapon);
+		drawScene(true, 5, pastHeld);
+		auto shaded = [](const std::vector<uint8_t>& px) {
+			int n = 0;
+			for (size_t i = 0; i < px.size(); i += 4) n += px[i] < 230;
+			return n;
+		};
+		printf("  contact first person: shaded px held=%d past 2 m=%d\n", shaded(heldWeapon), shaded(pastHeld));
+		check(shaded(heldWeapon) == 0 && shaded(pastHeld) > 20,
+			"Contact: the first-person weapon (closer than 2 m) casts nothing; the same shape past 2 m does");
+		// The floor pixel a shadow lands on: the caster's x less 1.96 m (0.4 m off the floor, sun slope 0.98 to 0.2).
+		auto at = [&](const std::vector<uint8_t>& px, float x, float y) {
+			return (int)px[((int)((y / 6 * 0.5f + 0.5f) * S) * S + (int)((x / 6 * 0.5f + 0.5f) * S)) * 4];
+		};
+		std::vector<uint8_t> mapShape, mapOutside, mapHeld, mapFar, mapRoof, marchOutside;
+		gShapeShadow = 1;
+		{ // units 0 and 1 hold the maps during the pass: what the engine had there comes back
+			GLuint tex[2] = {}, now[2] = {};
+			glGenTextures(2, tex);
+			for (int i = 0; i < 2; ++i) { glfn.glActiveTexture(GL_TEXTURE0 + i); glBindTexture(GL_TEXTURE_2D, tex[i]); }
+			drawScene(true, 6, mapShape);
+			for (int i = 0; i < 2; ++i) {
+				glfn.glActiveTexture(GL_TEXTURE0 + i);
+				glGetIntegerv(GL_TEXTURE_BINDING_2D, (GLint*)&now[i]);
+				glBindTexture(GL_TEXTURE_2D, 0);
+			}
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glDeleteTextures(2, tex);
+			check(now[0] == tex[0] && now[1] == tex[1], "Shape shadow: the texture units it uses are put back");
+		}
+		drawScene(true, 7, mapOutside);
+		drawScene(true, 8, mapHeld);
+		drawScene(true, 9, mapFar);
+		drawScene(true, 10, mapRoof);
+		gShapeShadow = 0;
+		drawScene(true, 7, marchOutside);
+		const int onRoof = at(mapRoof, 4.5f * 6 / 5, 2.5f * 6 / 5); // the roof is 5 m away, the floor 6 m
+		printf("  shape shadow: kept half %d, dropped half %d (lit %d, %d) | outside the view %d, march %d | held px=%d | "
+			"flyer on floor %d, under a roof %d, on the roof %d\n",
+			at(mapShape, -2.0f, 3.8f), at(mapShape, 1.0f, 1.9f), at(mapShape, 4.0f, 2.5f), at(mapShape, -1.0f, 5.6f),
+			at(mapOutside, 4.94f, 2.5f), at(marchOutside, 4.94f, 2.5f), shaded(mapHeld), at(mapFar, 0.24f, 2.5f),
+			at(mapRoof, 0.24f, 2.5f), onRoof);
+		check(at(mapShape, -2.0f, 3.8f) < 210 && at(mapShape, 1.0f, 1.9f) < 210 && at(mapShape, 4.0f, 2.5f) >= 250 &&
+			at(mapShape, -1.0f, 5.6f) >= 250,
+			"Shape shadow: the whole shape shades the floor, with the faces the engine dropped, and only where the sun puts it");
+		check(at(mapOutside, 4.94f, 2.5f) < 210 && at(marchOutside, 4.94f, 2.5f) >= 250,
+			"Shape shadow: a caster the camera cannot see still shades the floor in view; the march misses it");
+		check(shaded(mapHeld) == 0, "Shape shadow: the first-person weapon casts nothing");
+		check(at(mapFar, 0.24f, 2.5f) < 210 && at(mapRoof, 0.24f, 2.5f) >= 250 && onRoof < 210,
+			"Shape shadow: a flyer shades the ground 12 m below; a roof between takes the shadow and the floor under it stays lit");
+		check(mapRules && gBldMeshes.size() == 2 && gBldMeshes[0].count == 6 && glGetError() == GL_NO_ERROR,
+			"Shape shadow: only the view's own opaque meshes cast, links are not walls, all state restored");
+		{ // first person: the player's own body
+			static const float steep[] = { -0.3f, 0, -0.95f };
+			std::vector<uint8_t> body, noBody, above;
+			gPlanetShadowDir = steep;
+			gShapeShadow = 1;
+			drawScene(true, 11, body);
+			drawScene(true, 12, noBody);
+			drawScene(true, 13, above);
+			gShapeShadow = 0;
+			gPlanetShadowDir = dir;
+			auto px = [&](const std::vector<uint8_t>& p, float x, float y, float away) { // a point that far from the eye
+				return (int)p[((int)((y / away * 0.5f + 0.5f) * S) * S + (int)((x / away * 0.5f + 0.5f) * S)) * 4];
+			};
+			printf("  own body: ground at the feet %d, beside %d, weapon %d | no body %d px | weapon under a flyer %d\n",
+				px(body, -0.5f, 0.3f, 1.5f), px(body, 1.0f, 0.3f, 1.5f), px(body, 0.15f, 0.15f, 0.8f), shaded(noBody),
+				px(above, 0.15f, 0.15f, 0.8f));
+			check(px(body, -0.5f, 0.3f, 1.5f) < 210 && px(body, 1.0f, 0.3f, 1.5f) >= 250,
+				"Own body: a body behind the eye shades the ground at its feet, closer than 2 m, and only where the sun puts it");
+			check(px(body, 0.15f, 0.15f, 0.8f) >= 250 && px(above, 0.15f, 0.15f, 0.8f) < 210,
+				"Own body: it does not darken the weapon it holds; a flyer above still does");
+			check(shaded(noBody) == 0 && mapRules && glGetError() == GL_NO_ERROR,
+				"Own body: without it, nothing closer than 2 m casts");
+			// The eye inside a box: the engine keeps a face when dot(normal, vertex - eye) <= 0, so none of an inside-out view.
+			const float verts[4][4] = { { 1, -1, -1 }, { 1, 1, -1 }, { 1, 1, 1 }, { 1, -1, 1 } }, plane[4] = { 1, 0, 0, 0 };
+			const int corners[6] = { 2, 1, 0, 0, 3, 2 };
+			float eye[3];
+			eyeBeforeFirstFace(verts[0], corners, plane, eye);
+			check(plane[0] * (verts[2][0] - 0.0f) > 0 && plane[0] * (verts[2][0] - eye[0]) < 0,
+				"Own body: a face turned away from the eye inside the model is kept");
+			// A pack 1 m behind a player who faces along +x and stands at (10, 20, 30).
+			float item[13] = { 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -1, 2 }, player[13] = { 0, 0, -1, 0, 1, 0, 0, 0, 0, 1, 10, 20, 30 }, out[13];
+			const uint32_t moved = 2, turned = 1;
+			memcpy(item, &moved, 4); memcpy(player, &turned, 4);
+			mountOnBody(item, player, out);
+			uint32_t flags = 0;
+			memcpy(&flags, out, 4);
+			check(flags == 3 && memcmp(out + 1, player + 1, 9 * sizeof(float)) == 0 && out[10] == 9 && out[11] == 20 && out[12] == 32,
+				"Own body: a mounted item follows the player's place and heading");
+		}
+		{ // the camera moves, a point of the world stays put: it may only move by whole texels of the map
+			const float posWas[3] = { gViewPos[0], gViewPos[1], gViewPos[2] }, world[3] = { 3, 5, -20 };
+			float t[2][2], off = 0;
+			for (int i = 0; i < 2; ++i) {
+				gViewPos[0] = i ? 0.37f : 0.0f; gViewPos[1] = i ? -1.13f : 0.0f; gViewPos[2] = i ? 0.71f : 0.0f;
+				aimSunMap();
+				for (int k = 0; k < 2; ++k) {
+					t[i][k] = gSunMap[k][3];
+					for (int c = 0; c < 3; ++c) t[i][k] += gSunMap[k][c] * (world[c] - gViewPos[c]);
+					t[i][k] *= 0.5f * SUN_MAP_SIZE;
+				}
+			}
+			for (int k = 0; k < 2; ++k) off = (std::max)(off, fabsf(t[1][k] - t[0][k] - roundf(t[1][k] - t[0][k])));
+			check(off < 0.02f && (t[1][0] != t[0][0] || t[1][1] != t[0][1]), "Shape shadow: the map follows the camera in whole texels");
+			memcpy(gViewPos, posWas, sizeof(posWas));
+		}
+		check(gContactMask == 2, "Contact mask: default 2, only shapes cast contact shadows");
+		gContactMask = 0;
+		drawScene(false, 1, unmasked);
+		gContactMask = 2;
+		const int sample = (46 * S + 27) * 4;
+		printf("  contact mask: stencil bits=%d texturing=%d | shape=%d wall=%d sealed=%d shapeOnBuilding=%d unmasked=%d\n",
+			stencilBits, gBldStencilOk ? 1 : 0, ref[sample], wallOnTerrain[sample], sealed[sample], shapeOnBld[sample],
+			unmasked[sample]);
+		check(stencilBits >= 8 && gBldStencilOk, "Contact mask: test target has 8 stencil bits and stencil texturing");
+		check(ref[sample] < 210 && wallOnTerrain[sample] >= 250 && sealed[sample] >= 250,
+			"Contact mask: a building casts no contact shadow on terrain or on itself; a shape still does");
+		check(shapeOnBld == ref && unmasked == ref,
+			"Contact mask: a shape drawn over a building floor shades it as over terrain; SetContactMask(0) restores it");
+		check(stateKept && glGetError() == GL_NO_ERROR, "Contact mask restores stencil state and resets per frame");
+		// No stencil bits: nothing is marked and a building occludes as before.
+		GLuint depTex = 0;
+		glGenTextures(1, &depTex);
+		glBindTexture(GL_TEXTURE_2D, depTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, S, S, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x821A /* GL_DEPTH_STENCIL_ATTACHMENT */, GL_TEXTURE_2D, 0, 0);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00 /* GL_DEPTH_ATTACHMENT */, GL_TEXTURE_2D, depTex, 0);
+		std::vector<uint8_t> noStencil;
+		drawScene(false, 1, noStencil);
+		printf("  contact mask without stencil: frame=%d wall=%d\n", frameState, noStencil[sample]);
+		check(frameState == -1 && noStencil == unmasked && stateKept && glGetError() == GL_NO_ERROR,
+			"Contact mask: a target without stencil marks nothing and keeps the unmasked result");
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00, GL_TEXTURE_2D, 0, 0);
+		glDeleteTextures(1, &depTex);
+
+		gShapeShadow = 1;
+		memcpy(gViewRot, savedRot, sizeof(savedRot));
+		gPlanetShadowDir = savedDir; gPlanetShadows = savedFlag;
+		gAo = oldAo; gSunShadow = oldShadow; gToneCurve = oldTone; gGradeStrength = oldGradeStr;
+		gSharpen = oldSharp; gBloom = oldBloom; gSunShafts = oldShafts; gGrade = oldGrade;
+		gAoDebug = oldAoDbg; gFxaa = oldFxaa;
+		gAoProjValid = false;
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+		glfn.glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &colTex); glDeleteTextures(1, &dsTex);
+	}
+
 	// Alt-Tab regression: AO, grade, and LUT handles must reset on context recreation (reused HGLRC),
 	// otherwise applyFxaa draws dead gAoProg/gAoFbo/gGradeProg and unallocated TEX_ID_LUT -> black screen.
 	{
