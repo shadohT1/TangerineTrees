@@ -4,7 +4,7 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 
 ## Install
 
-1. Download `TangerineTrees-v0.7.0.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases). Use the full ZIP when upgrading from v0.6.5 to get the new building textures, colour grades and menu.
+1. Download `TangerineTrees-v0.7.1.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases). Use the full ZIP when upgrading from v0.6.5 to get the new building textures, colour grades and menu. From v0.7.0, `TangerineTrees.dll` alone is enough.
 2. With Tribes closed, extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\`, `detail\`, `buildings\` and `luts\`) into your Tribes `plugins\` folder. For the optional menu, copy the ZIP's `config\` contents into the game's `config\` folder.
 3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
 
@@ -57,9 +57,11 @@ Tribes 1.40 can sometimes crash while starting, most likely because the stock pl
 2. **Keep classic-map geometry unchanged.** Reuses 100% of Tribes 1.40's live `TerrainRenderState` (`*0x00753d1c`) geomorphed vertices, edge subdivision tree, haze values, and terrain transform (`SimTerrain::RenderImage + 0xc4`).
 3. **Instant return to stock.** Starts enabled in `Mode 5` (`balanced` preset) automatically, and returns immediately to untouched stock rendering whenever disabled (`Mode 0` / `TangerineTrees::Disable()`).
 
-## Current status (`v0.7.0`)
+## Current status (`v0.7.1`)
 
-This release adds remastered buildings, hill shadows, lighting for players and vehicles, soft particles, sun shafts and colour grading. The seven-tab menu includes individual bloom controls. MarmaladeSkies can supply live sky lighting when available.
+v0.7.1 gives players, vehicles and objects whole sun shadows from any height that stop at the first roof or floor, and shows your own in first person. They need sun shadows on, as in the `quality` preset.
+
+v0.7.0 added remastered buildings, hill shadows, lighting for players and vehicles, soft particles, sun shafts and colour grading. The seven-tab menu includes individual bloom controls. MarmaladeSkies can supply live sky lighting when available.
 
 All core terrain remaster stages (Steps 1–5) are implemented and live-verified on **DangerousCrossing** (`lush.dml`, `1280×720`, `AMD Radeon RX 7800 XT`):
 
