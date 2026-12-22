@@ -115,7 +115,7 @@ TerrainPicker::Row(6, "Colour grade", "grade", 1, 0, 0, "", "cycle");
 TerrainPicker::Row(6, "Grade strength", "gradestrength", 0.05, 0, 1, "SetGradeStrength", "slider");
 TerrainPicker::Row(6, "Light bounce", "bounce", 0.1, 0, 2, "SetBounce", "slider");
 TerrainPicker::Row(6, "Bounce debug", "bouncedebug", 1, 0, 1, "SetBounceDebug", "toggle");
-TerrainPicker::Row(6, "Reflections", "reflect", 0.1, 0, 2, "SetReflect", "slider");
+TerrainPicker::Row(6, "Reflections", "reflect", 0.05, 0, 2, "SetReflect", "slider");
 TerrainPicker::Row(6, "Reflect debug", "reflectdebug", 1, 0, 1, "SetReflectDebug", "toggle");
 
 // The effect bloom screen, opened from the Screen tab (it has no tab of its own): one section of the plugin's list

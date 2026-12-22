@@ -11075,10 +11075,10 @@ static int gCurrentPreset = 0;
 // Only Quality takes over these controls. Cycling through it must not change the
 // settings shared by the original seven presets. Keep their values for this session.
 struct QualitySettings {
-	float ao, sun, hill, tone, relief, shine;
+	float ao, sun, hill, tone, relief, shine, bounce, reflect;
 	bool buildings, normals, lamps, antiTile, shapeLight, fxaa;
 };
-static const QualitySettings kQuality = { 0.60f, 0.40f, 0.40f, 0.20f, 1.10f, 0.30f, true, true, true, true, true, true };
+static const QualitySettings kQuality = { 0.60f, 0.40f, 0.40f, 0.20f, 1.10f, 0.30f, 1.0f, 0.75f, true, true, true, true, true, true };
 static QualitySettings gBeforeQuality;
 
 static void setQualitySettings(const QualitySettings& q) {
@@ -11088,6 +11088,8 @@ static void setQualitySettings(const QualitySettings& q) {
 	gToneCurve = q.tone;
 	gBldRelief = q.relief;
 	gBldShine = q.shine;
+	gBounce = q.bounce;
+	gReflect = q.reflect;
 	gBldEnabled = q.buildings;
 	gBldNormals = q.normals;
 	gBldLamps = q.lamps;
@@ -11134,7 +11136,7 @@ static void applyPresetInternal(int idx, bool announce, bool autoEnable) {
 	const VisualPreset& p = kPresets[idx];
 	if (p.quality) {
 		if (!kPresets[gCurrentPreset].quality)
-			gBeforeQuality = { gAo, gSunShadow, gHillShadow, gToneCurve, gBldRelief, gBldShine,
+			gBeforeQuality = { gAo, gSunShadow, gHillShadow, gToneCurve, gBldRelief, gBldShine, gBounce, gReflect,
 				gBldEnabled, gBldNormals, gBldLamps, gAntiTile, gShapeLight, gFxaa };
 		setQualitySettings(kQuality);
 	} else if (kPresets[gCurrentPreset].quality) {
@@ -11573,8 +11575,8 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gSharpen - 0.3f) > 1e-3f) fprintf(fp, "Sharpen=%.6g\n", gSharpen);
 	if (fabsf(gBloom - 1.0f) > 1e-3f) fprintf(fp, "Bloom=%.6g\n", gBloom);
 	if (gAo != (p.quality ? kQuality.ao : 0.0f)) fprintf(fp, "Ao=%.6g\n", gAo);
-	if (gBounce != 0.0f) fprintf(fp, "Bounce=%.6g\n", gBounce);
-	if (gReflect != 0.0f) fprintf(fp, "Reflect=%.6g\n", gReflect);
+	if (gBounce != (p.quality ? kQuality.bounce : 0.0f)) fprintf(fp, "Bounce=%.6g\n", gBounce);
+	if (gReflect != (p.quality ? kQuality.reflect : 0.0f)) fprintf(fp, "Reflect=%.6g\n", gReflect);
 	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.6g\n", gAoRadius);
 	if (gAoBias != 0.5f) fprintf(fp, "AoBias=%.6g\n", gAoBias);
 	if (gSunShadow != (p.quality ? kQuality.sun : 0.0f)) fprintf(fp, "SunShadow=%.6g\n", gSunShadow);

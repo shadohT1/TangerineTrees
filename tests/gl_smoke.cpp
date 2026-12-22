@@ -6,6 +6,8 @@
 
 #define TANGERINE_TEST
 #include "../TangerineTrees.cpp"
+#include <fstream>
+#include <iterator>
 
 static int gFailures = 0;
 
@@ -204,6 +206,7 @@ static void testLogic() {
 
 		resetToDefaults();
 		gAo = 0.15f;
+		gBounce = 0.25f;
 		gSoftParticles = 0.5f;
 		gBldEnabled = false;
 		applyPresetInternal(resolvePresetIndex("quality"), false, true);
@@ -211,12 +214,26 @@ static void testLogic() {
 			gAo == 0.60f && gSunShadow == 0.40f && gHillShadow == 0.40f && gBldEnabled &&
 			gBldRelief == 1.10f && gShapeLight && gFxaa && gSoftParticles == 0.5f,
 			"Quality by name or number enables full detail and shadows without changing smoke");
+		check(gBounce == 1.0f && gReflect == 0.75f, "Quality turns on the light bounce and reflections");
 		applyPresetInternal(7, false, true);
 		cmdNextPreset(NULL, 0, 0, NULL);
-		check(gCurrentPreset == 0 && gAo == 0.15f && !gBldEnabled && gSunShadow == 0,
+		check(gCurrentPreset == 0 && gAo == 0.15f && !gBldEnabled && gSunShadow == 0 && gBounce == 0.25f && gReflect == 0,
 			"cycling past Quality restores the session's shared settings");
+		{ // a file saved before Quality had them names neither: on. Saved again untouched, it still names neither.
+			resetToDefaults();
+			applyPrefEntries({ { "Preset", "quality" } });
+			const bool on = gBounce == 1.0f && gReflect == 0.75f;
+			const bool saved = savePrefsToFile(iniPath);
+			std::ifstream f(iniPath);
+			const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+			check(on && saved && text.find("Preset=quality") != std::string::npos &&
+				text.find("Bounce=") == std::string::npos && text.find("Reflect=") == std::string::npos,
+				"a saved Quality without them loads them on, and saves only what differs");
+			resetToDefaults();
+			gSoftParticles = 0.5f;
+		}
 		applyPresetInternal(7, false, true);
-		gAo = gSunShadow = gToneCurve = 0;
+		gAo = gSunShadow = gToneCurve = gBounce = gReflect = 0;
 		gHillShadow = 0.3f;
 		gBldRelief = 1.0f;
 		gFxaa = false;
@@ -224,7 +241,7 @@ static void testLogic() {
 		resetToDefaults();
 		check(gCurrentPreset == 0 && gAo == 0 && gBldEnabled && gFxaa &&
 			loadPrefsFromFile(iniPath) && gCurrentPreset == 7 && gAniso == 16 &&
-			gAo == 0 && gSunShadow == 0 && gToneCurve == 0 && gHillShadow == 0.3f &&
+			gAo == 0 && gSunShadow == 0 && gToneCurve == 0 && gBounce == 0 && gReflect == 0 && gHillShadow == 0.3f &&
 			gBldRelief == 1.0f && gBldShine == 0.3f && !gFxaa && gSoftParticles == 0.5f,
 			"Quality reset and reload preserve zero and default-valued overrides");
 
