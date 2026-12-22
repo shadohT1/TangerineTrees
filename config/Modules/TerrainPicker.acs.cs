@@ -115,6 +115,8 @@ TerrainPicker::Row(6, "Colour grade", "grade", 1, 0, 0, "", "cycle");
 TerrainPicker::Row(6, "Grade strength", "gradestrength", 0.05, 0, 1, "SetGradeStrength", "slider");
 TerrainPicker::Row(6, "Light bounce", "bounce", 0.1, 0, 2, "SetBounce", "slider");
 TerrainPicker::Row(6, "Bounce debug", "bouncedebug", 1, 0, 1, "SetBounceDebug", "toggle");
+TerrainPicker::Row(6, "Reflections", "reflect", 0.1, 0, 2, "SetReflect", "slider");
+TerrainPicker::Row(6, "Reflect debug", "reflectdebug", 1, 0, 1, "SetReflectDebug", "toggle");
 
 // The effect bloom screen, opened from the Screen tab (it has no tab of its own): one section of the plugin's list
 // (TangerineTrees::BloomSection, BloomEntry) at a time, eight sliders a page. The plugin saves each change to the
@@ -202,6 +204,8 @@ TerrainPicker::About("aoradius", 1, "How far, in metres, a surface shades what i
 TerrainPicker::About("aodebug", 1, "1 shows the occlusion alone (white is none), 2 the surface facing it uses.");
 TerrainPicker::About("bounce", 100, "Lit surfaces tint what is near them, such as a red wall the floor beside it.");
 TerrainPicker::About("bouncedebug", 1, "Shows the light bounce's tint alone, on plain grey.");
+TerrainPicker::About("reflect", 100, "Bare metal in buildings mirrors what is on screen, players too.");
+TerrainPicker::About("reflectdebug", 1, "Shows the reflections alone, on black.");
 TerrainPicker::About("bloomdebug", 1, "1 shows what blooms, 2 the bloom alone, to tune it.");
 TerrainPicker::About("buildingdebug", 1, "1 shows remastered textures green, 2 the relief's light, 3 the shine.");
 
