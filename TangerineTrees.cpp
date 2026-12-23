@@ -8370,14 +8370,15 @@ static bool glowShapeName(const char* path) {
 
 // Only the references of every master stay loaded. Tribes has a 2 GB address space and all 170 decoded masters took
 // 820 MB of it, which starved the terrain's own decode (it crashed AntHill). A master is decoded on a worker thread
-// when the map uses it, and decoded masters no swap uses are freed once they pass gBldBudget.
+// when the map uses it, its mip chain is dropped as soon as it is swapped in, and the rest of a master no swap uses is
+// freed once they pass gBldBudget.
 struct BldMaster {
 	std::string name;
 	int rw = 0, rh = 0, mw = 0, mh = 0;
 	std::vector<std::vector<float>> refs;   // in-game originals (rw x rh) as grey, zero mean, unit length
-	// Decoded only when the map uses it (mips not empty):
+	// Decoded only when the map uses it (avg not empty):
 	std::vector<uint8_t> avg;               // master box-averaged to rw x rh, for the colour fit
-	std::vector<std::vector<uint8_t>> mips; // master mip chain, RGBA
+	std::vector<std::vector<uint8_t>> mips; // master mip chain, RGBA; empty again once swapped in
 	std::vector<uint8_t> relief;            // BLD_RELIEF square, RGBA: RG = brightness slope, as height
 	int layer = -1;                         // its layer in TEX_ID_BLDRELIEF
 	bool glow = false;                      // relief BA hold a glow mask
@@ -8656,7 +8657,7 @@ static std::string bloomText(const std::string& key) {
 static BldDecode* gBldDecode = NULL;          // at most one decode in flight
 static std::vector<int> gBldQueue;            // masters waiting for the next decode
 static std::vector<BldPending> gBldPending;
-static size_t gBldBudget = 256u << 20;        // decoded bytes kept before unused masters are freed
+static size_t gBldBudget = 256u << 20;        // bytes kept before unused masters are freed
 static int gBldGeneration = INT_MIN; // INT_MIN: nothing swapped or scanned
 static int gBldScanned = 0;          // names of the engine's array already inspected
 
@@ -8666,7 +8667,10 @@ static std::vector<int> gBldFreeLayers; // layers of freed masters, reused befor
 static int gBldLayers = 0;              // layers handed out
 static void dropBuildingSwaps(bool contextLost) { // forget, without GL: the names are dead or about to be reused
 	gBldSwaps.clear();
+	for (const BldPending& p : gBldPending) std::vector<std::vector<uint8_t>>().swap(gBldMasters[p.master].mips);
 	gBldPending.clear();
+	for (int i : gBldQueue) gBldMasters[i].requested = false;
+	gBldQueue.clear();
 	gLightTex.clear();
 	gBldScanned = 0;
 	gBldGeneration = INT_MIN;
@@ -8824,7 +8828,7 @@ static void addBuildingGlow(const uint8_t* mask, int w, int h, BldMaster& m) {
 static bool syncBuildingRelief() {
 	std::vector<int> added;
 	for (int i = 0; i < (int)gBldMasters.size(); ++i)
-		if (!gBldMasters[i].mips.empty() && gBldMasters[i].layer < 0 && !gBldMasters[i].clear) added.push_back(i);
+		if (!gBldMasters[i].relief.empty() && gBldMasters[i].layer < 0) added.push_back(i); // clear masters have none
 	if (added.empty() && (gBldReliefTex || gBldLayers == 0)) return true;
 	if (!glfn.glTexImage3D || !glfn.glTexSubImage3D || !glfn.glGenerateMipmap) return false;
 	for (int i : added) {
@@ -8853,7 +8857,7 @@ static bool syncBuildingRelief() {
 	}
 	for (int i = 0; i < (int)gBldMasters.size(); ++i) {
 		const BldMaster& m = gBldMasters[i];
-		if (m.layer >= 0 && !m.mips.empty() && (rebuild || std::find(added.begin(), added.end(), i) != added.end()))
+		if (m.layer >= 0 && !m.relief.empty() && (rebuild || std::find(added.begin(), added.end(), i) != added.end()))
 			glfn.glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, m.layer, n, n, 1, GL_RGBA, GL_UNSIGNED_BYTE, m.relief.data());
 	}
 	glfn.glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
@@ -9007,14 +9011,21 @@ static size_t decodedBytes(const BldMaster& m) {
 	return b;
 }
 
-// Frees decoded masters no swap or pending swap uses, once the decoded total passes gBldBudget. The engine's swapped
-// texture holds its own copy, so a master is only needed again for a later copy of the same texture.
+// The engine's swapped texture holds its own copy, so a master's mip chain (22 MB at 2048x2048, in a 2 GB process) is
+// dropped after a swap unless another swap waits for it. A later copy of the texture decodes it again.
+static void dropBuildingMips(int master) {
+	for (const BldPending& p : gBldPending)
+		if (p.master == master) return;
+	std::vector<std::vector<uint8_t>>().swap(gBldMasters[master].mips);
+}
+
+// Frees what is left of decoded masters no swap or pending swap uses, once the total passes gBldBudget.
 static void evictBuildingMasters() {
 	size_t total = 0;
 	for (const BldMaster& m : gBldMasters) total += decodedBytes(m);
 	for (int i = 0; i < (int)gBldMasters.size() && total > gBldBudget; ++i) {
 		BldMaster& m = gBldMasters[i];
-		if (m.mips.empty() || m.requested) continue;
+		if (m.avg.empty() || m.requested) continue;
 		bool used = false;
 		for (const BldSwap& s : gBldSwaps) used |= s.master == i;
 		for (const BldPending& p : gBldPending) used |= p.master == i;
@@ -9043,6 +9054,7 @@ static void pumpBuildingDecode() {
 			m.relief.swap(d.relief);
 			m.glow = d.glow;
 			m.glowWhole = d.glowWhole;
+			dropBuildingMips(gBldDecode->idx[k]); // the map changed while it was decoded: nothing waits for it
 		}
 		delete gBldDecode;
 		gBldDecode = NULL;
@@ -9051,7 +9063,10 @@ static void pumpBuildingDecode() {
 	if (gBldDecode || gBldQueue.empty()) return;
 	BldDecode* job = new BldDecode();
 	job->dir = gBldDir;
-	job->idx.swap(gBldQueue);
+	// A few at a time: decoding a whole map's masters in one go held them all until the last was ready.
+	const size_t n = (std::min)(gBldQueue.size(), (size_t)4);
+	job->idx.assign(gBldQueue.begin(), gBldQueue.begin() + n);
+	gBldQueue.erase(gBldQueue.begin(), gBldQueue.begin() + n);
 	for (int i : job->idx) {
 		BldMaster m;
 		m.name = gBldMasters[i].name;
@@ -9252,6 +9267,7 @@ static void tickBuildings() {
 				gBldSwaps.push_back(std::move(s));
 			}
 		}
+		dropBuildingMips(p.master);
 	}
 	std::vector<uint8_t> live;
 	std::vector<float> grey;
@@ -9306,6 +9322,7 @@ static void tickBuildings() {
 			s.master = best;
 			gBldSwaps.push_back(std::move(s));
 		}
+		dropBuildingMips(best);
 		break; // one upload per frame
 	}
 	if (packBuf) glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)packBuf);
@@ -11787,7 +11804,7 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	int decoded = 0;
 	size_t decodedMb = 0;
 	for (const BldMaster& m : gBldMasters) {
-		decoded += !m.mips.empty();
+		decoded += !m.avg.empty();
 		decodedMb += decodedBytes(m);
 	}
 	snprintf(line, sizeof(line), "  Buildings: %s | masters=%d decoded=%d (%d MB, %d queued) swapped=%d | engine names "
