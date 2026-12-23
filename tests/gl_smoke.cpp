@@ -2456,6 +2456,101 @@ static void testOpenGL() {
 				"Bloom: a 127x127 view still spills glow marks in its last columns and rows (L4)");
 		}
 
+		{ // A force field's strength: 0.5 leaves alpha 0.7 * 0.5 whatever the field's own alpha; 0 does not mark
+			gBloom = 1.0f;
+			auto field = [&](float srcAlpha, float k) {
+				glClearColor(0.5f, 0.5f, 0.5f, 1.0f);
+				glClear(GL_COLOR_BUFFER_BIT);
+				glEnable(GL_BLEND);
+				glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+				FieldMarkState fm;
+				const bool marked = beginFieldMark(fm, false, k);
+				glColor4f(0.2f, 0.4f, 1.0f, srcAlpha);
+				glRectf(-1.0f, -1.0f, 1.0f, 1.0f);
+				if (marked) endFieldMark(fm);
+				glDisable(GL_BLEND);
+				glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+				uint8_t px[4] = {};
+				glReadPixels(60, 60, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+				return marked ? (int)px[3] : -1;
+			};
+			const int half = field(0.5f, 0.5f), halfOpaque = field(1.0f, 0.5f), full = field(0.5f, 1.0f), none = field(0.5f, 0.0f);
+			printf("  force field strength: 0.5 alpha %d (opaque %d), 1 alpha %d, 0 %d\n", half, halfOpaque, full, none);
+			check(abs(half - 89) <= 2 && abs(halfOpaque - 89) <= 2 && full == 0 && none == -1 && glGetError() == GL_NO_ERROR,
+				"Force field: its bloom strength sets the mark, whatever its own alpha; 0 leaves it unmarked");
+			check(wallBloomMost("miragelt") == 0.0f && wallBloomMost("Raindance") == 1.0f && wallBloomMost("") == 1.0f &&
+				wallBloomMost(NULL) == 1.0f, "Force field walls: off on MirageLT only");
+		}
+		{ // A partly lit lamp: the second draw marks only where the mask is white, and changes no colour, depth or state
+			char self[0x248] = {};
+			GLuint own = 0, was2d = 0;
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, (GLint*)&was2d);
+			glGenTextures(1, &own);
+			const uint8_t white[4] = { 200, 100, 50, 255 };
+			glBindTexture(GL_TEXTURE_2D, own);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+			gBldLights.assign(1, BldLight());
+			BldLight& l = gBldLights[0];
+			l.name = "lamp"; l.w = 4; l.h = 1;
+			for (int i = 0; i < 4; ++i) { // a dark half, a lit half
+				const uint8_t v = i < 2 ? 40 : 204;
+				l.rgba.insert(l.rgba.end(), { v, v, 0, 255 });
+				l.mask.push_back(i < 2 ? 0 : 255);
+			}
+			l.bright = lightBrightness(l);
+			uploadLampMask(0);
+			gLightTex.assign(1, { own, 0 });
+			*(GLuint*)(self + 0x244) = own;
+			const GLuint mask = TEX_ID_LAMP_MASKS;
+			const float k = lightBloom(own);
+			const bool found = lightOf(own) == &gBldLights[0] && !lightOf(own + 1);
+			void* const flushWas = gOrigSurfaceFlush;
+			struct Fake {
+				static void __fastcall flush(void* s, void*, int, int*, int*, int*, int*, int*, int*, int) {
+					glBindTexture(GL_TEXTURE_2D, *(const GLuint*)((const char*)s + 0x244));
+					glBegin(GL_QUADS);
+					glTexCoord2f(0, 0); glVertex3f(-1, -1, 0.5f); glTexCoord2f(1, 0); glVertex3f(1, -1, 0.5f);
+					glTexCoord2f(1, 1); glVertex3f(1, 1, 0.5f); glTexCoord2f(0, 1); glVertex3f(-1, 1, 0.5f);
+					glEnd();
+				}
+			};
+			gOrigSurfaceFlush = (void*)&Fake::flush;
+			glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glEnable(GL_TEXTURE_2D);
+			glEnable(GL_DEPTH_TEST);
+			glDepthFunc(GL_LESS);
+			glDepthMask(GL_TRUE);
+			glDisable(GL_BLEND);
+			glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+			Fake::flush(self, NULL, 0, 0, 0, 0, 0, 0, 0, 0);
+			const bool drew = drawLampMark(self, mask, 0.5f, 0, 0, 0, 0, 0, 0, 0, 0);
+			uint8_t darkPx[4], litPx[4];
+			glReadPixels(20, 60, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, darkPx);
+			glReadPixels(108, 60, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, litPx);
+			GLint func = 0;
+			glGetIntegerv(GL_DEPTH_FUNC, &func);
+			const bool state = func == GL_LESS && !glIsEnabled(GL_BLEND) && !glIsEnabled(GL_POLYGON_OFFSET_FILL) &&
+				*(GLuint*)(self + 0x244) == own;
+			printf("  lamp mask: strength %.2f, dark half alpha %d, lit half alpha %d, colours %d,%d,%d and %d,%d,%d\n", k,
+				darkPx[3], litPx[3], darkPx[0], darkPx[1], darkPx[2], litPx[0], litPx[1], litPx[2]);
+			check(drew && fabsf(k - 0.8f) < 0.01f && found && darkPx[3] == 255 && abs(litPx[3] - 89) <= 2 &&
+				memcmp(darkPx, white, 3) == 0 && memcmp(litPx, white, 3) == 0 && state && glGetError() == GL_NO_ERROR,
+				"Lamp mask: only the lit part is marked, at its strength; colours, depth test and the engine's texture stay");
+			gOrigSurfaceFlush = flushWas;
+			gLightTex.clear();
+			gBldLights.clear();
+			glDisable(GL_DEPTH_TEST);
+			glDisable(GL_TEXTURE_2D);
+			glDepthFunc(GL_LEQUAL);
+			glBindTexture(GL_TEXTURE_2D, was2d);
+			glDeleteTextures(1, &own);
+			const GLuint maskTex = TEX_ID_LAMP_MASKS;
+			glDeleteTextures(1, &maskTex);
+		}
+
 		// Effects mark by coverage: on grey (alpha 1) an additive beam at source alpha 0.5 leaves alpha 0.5 and its
 		// colour as stock; a darkening effect is not marked; an unblended one marks fully and is unblended again after.
 		auto fxQuad = [&](int x, bool cover, bool blend, GLenum s, GLenum d, float r, float g, float b, float a,

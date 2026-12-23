@@ -118,6 +118,7 @@ static const float* const DEFAULT_MAT_PROPS = (const float*)0x00756b08; // [fTyp
 
 typedef void(__cdecl* PrintFn)(void* console, int level, const char* format, ...);
 typedef void(__stdcall* SetVariableFn)(const char* name, const char* value);
+typedef const char*(__stdcall* GetVariableFn)(const char* name);
 typedef const char*(__cdecl* CommandFn)(void* console, int id, int argc, const char** argv);
 typedef void(__thiscall* AddCommandFn)(void* console, int id, const char* name, CommandFn fn, int priv);
 typedef void(__thiscall* TerrainRenderFn)(void* self, void* rc);
@@ -125,6 +126,7 @@ typedef void(__thiscall* SetHazeColorFn)(void* surface, const float* rgb);
 
 static const PrintFn consolePrintf = (PrintFn)0x00403a10;
 static const SetVariableFn setVariable = (SetVariableFn)0x00403310;
+static const GetVariableFn getVariable = (GetVariableFn)0x00403400;
 static const AddCommandFn addCommand = (AddCommandFn)0x00403600;
 static const SetHazeColorFn setSurfaceHazeColor = (SetHazeColorFn)SET_HAZE_COLOR;
 
@@ -2285,6 +2287,7 @@ static const GLuint TEX_ID_BOUNCE_FACING = 0x5454001Bu; // its surfaces' facing
 static const GLuint TEX_ID_BOUNCE_A = 0x5454001Cu;      // the light arriving at each pixel, then smoothed
 static const GLuint TEX_ID_BOUNCE_B = 0x5454001Du;      // the half-smoothed step
 static const GLuint TEX_ID_BOUNCE_DEPTH = 0x5454001Eu;  // the depth that goes with TEX_ID_BOUNCE_CLEAN
+static const GLuint TEX_ID_LAMP_MASKS = 0x54550000u;    // and on: the glow masks of partly lit lamps, by gBldLights index
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
 // per-vertex fog amount (0x0050dee0), and changes only the fog COLOUR: as fog nears 100% it moves from
@@ -8282,8 +8285,9 @@ static int gFxSeenCount = 0;
 // cover (effects: beams, trails, explosions, jets): a blended batch marks by its coverage instead, alpha times
 // (1 - source alpha), so a quad's clear texels leave the mark as it was; an unblended one is blended ONE, ZERO and marks
 // fully; one that darkens (source factor ZERO) is not marked.
-// k (bloom.csv strength, covered effects only): below 1 the source alpha factor is CONSTANT_ALPHA with the blend
-// colour's alpha at 0.7 * (1 - k), so a fully covering texel leaves that mark instead of 0; 0 marks nothing.
+// k (bloom.csv strength): below 1 the source alpha factor is CONSTANT_ALPHA with the blend colour's alpha at
+// 0.7 * (1 - k), so a fully covering texel leaves that mark instead of 0; 0 marks nothing. Without cover it is the
+// destination's factor instead, so the field's own alpha does not change the strength.
 struct FieldMarkState { GLint src, dst, srcA, dstA; GLboolean blend; bool constant; GLfloat color[4]; };
 static bool beginFieldMark(FieldMarkState& st, bool cover = false, float k = 1.0f) {
 	GLboolean mask[4] = {};
@@ -8296,8 +8300,8 @@ static bool beginFieldMark(FieldMarkState& st, bool cover = false, float k = 1.0
 	glGetIntegerv(GL_BLEND_SRC_ALPHA, &st.srcA);
 	glGetIntegerv(GL_BLEND_DST_ALPHA, &st.dstA);
 	if (st.blend && cover && st.src == GL_ZERO) return false;
-	st.constant = cover && k < 1.0f && glfn.glBlendColor;
-	const GLenum srcA = st.constant ? GL_CONSTANT_ALPHA : GL_ZERO;
+	st.constant = k < 1.0f && glfn.glBlendColor;
+	const GLenum markA = st.constant ? GL_CONSTANT_ALPHA : GL_ZERO, srcA = cover ? markA : GL_ZERO;
 	if (st.constant) {
 		glGetFloatv(GL_BLEND_COLOR, st.color);
 		glfn.glBlendColor(st.color[0], st.color[1], st.color[2], 0.7f * (1.0f - k));
@@ -8306,7 +8310,7 @@ static bool beginFieldMark(FieldMarkState& st, bool cover = false, float k = 1.0
 		glEnable(GL_BLEND);
 		glfn.glBlendFuncSeparate(GL_ONE, GL_ZERO, srcA, GL_ZERO);
 	} else {
-		glfn.glBlendFuncSeparate(st.src, st.dst, srcA, cover ? GL_ONE_MINUS_SRC_ALPHA : GL_ZERO);
+		glfn.glBlendFuncSeparate(st.src, st.dst, srcA, cover ? GL_ONE_MINUS_SRC_ALPHA : markA);
 	}
 	if (cover) {
 		++gFxDraws;
@@ -8331,6 +8335,13 @@ static float fxBloomStrength(const char* name, size_t n) {
 		if (row.first.size() == n && _strnicmp(row.first.c_str(), name, n) == 0) return row.second;
 	return 1.0f;
 }
+
+// The most force field walls bloom on a map. MirageLT stacks 572 of them: the marks add up, and the see-through walls
+// turn white at 1% as at 25%, so they stay off there.
+static float wallBloomMost(const char* map) {
+	return map && _stricmp(map, "MirageLT") == 0 ? 0.0f : 1.0f;
+}
+static float gWallBloomMost = 1.0f; // this map's, read each tick
 
 // The stock models drawn whole as glowing effects: explosions, projectiles and their trails, jet flames, shield hits.
 // Smoke, dust, steam, shells and grenades are left out. Matched on the model's file name, without folder or ".dts".
@@ -8393,7 +8404,10 @@ struct BldSwap {
 // Object lights (name.light.png, the stock frame): blinkers and dot lights whose whole texture is the light. The engine
 // binds each frame of a blink as its own texture, so a light found by the scan blooms by its bound frame: the "off"
 // frame (all clear) not at all, a dim one less. Its strength is the frame's brightness where it covers, times bloom.csv.
-struct BldLight { std::string name; int w = 0, h = 0; std::vector<uint8_t> rgba; float bright = 0.0f; };
+// A frame that is only partly a lamp has a mask beside it (name_glow.png, the frame's size, white where it emits): it
+// is drawn a second time for the mark alone, through the mask. The frames of one animation, name~0.light.png and on,
+// share one name, and so one strength.
+struct BldLight { std::string name; int w = 0, h = 0; std::vector<uint8_t> rgba, mask; float bright = 0.0f; }; // mask: w x h
 struct BldLoad { std::string dir; std::vector<BldMaster> out; std::vector<BldLight> lights; std::vector<std::pair<std::string, float>> fxBloom; volatile LONG done; volatile LONG decoded; DWORD started; bool outOfMemory; };
 // Masters to decode; out[k] carries name and reference size in, the decoded pixels out.
 struct BldDecode { std::string dir; std::vector<int> idx; std::vector<BldMaster> out; std::vector<uint8_t> ok; volatile LONG done; };
@@ -8403,15 +8417,40 @@ static std::vector<BldSwap> gBldSwaps;
 static std::vector<BldLight> gBldLights;
 static std::vector<std::pair<GLuint, int>> gLightTex; // engine textures found to be lights, with their gBldLights index
 static unsigned gLightDraws = 0;                         // light batches marked for bloom, since the last Info
-// The bloom strength of the light texture tex, 0 when it is not one (or Mode 5 is off: the list is emptied). Its
-// bloom.csv strength is read here, not at the scan, so SetBloomItem changes it live.
-static float lightBloom(GLuint tex) {
+// The light the texture tex is, NULL when it is none (or Mode 5 is off: the list is emptied).
+static const BldLight* lightOf(GLuint tex) {
 	for (const auto& l : gLightTex) // ponytail: linear scan (a few dozen at most); a map if it shows in a profile
-		if (l.first == tex && l.second < (int)gBldLights.size()) {
-			const BldLight& b = gBldLights[l.second];
-			return b.bright * fxBloomStrength(b.name.c_str(), b.name.size());
-		}
-	return 0.0f;
+		if (l.first == tex && l.second < (int)gBldLights.size()) return &gBldLights[l.second];
+	return NULL;
+}
+// The bloom strength of the light texture tex, 0 when it is not one. Its bloom.csv strength is read here, not at the
+// scan, so SetBloomItem changes it live.
+static float lightBloom(GLuint tex) {
+	const BldLight* b = lightOf(tex);
+	return b ? b->bright * fxBloomStrength(b->name.c_str(), b->name.size()) : 0.0f;
+}
+// How brightly a light's frame shines, 0..1, over the part that emits.
+static float lightBrightness(const BldLight& l) {
+	double lit = 0.0, cover = 0.0;
+	for (size_t i = 0; i < l.rgba.size(); i += 4) {
+		const double a = l.rgba[i + 3] * (l.mask.empty() ? 1.0 : l.mask[i / 4] / 255.0);
+		lit += a * (std::max)({ l.rgba[i], l.rgba[i + 1], l.rgba[i + 2] });
+		cover += a;
+	}
+	return cover > 0.0 ? (float)(lit / cover / 255.0) : 0.0f;
+}
+// The mask of light k as a texture with the mask in its alpha. The caller guards the upload state (unit 0 is active).
+static void uploadLampMask(int k) {
+	const BldLight& l = gBldLights[k];
+	std::vector<uint8_t> px((size_t)l.w * l.h * 4, 255);
+	for (size_t i = 0; i < l.mask.size(); ++i) px[i * 4 + 3] = l.mask[i];
+	GLint prev = 0;
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+	glBindTexture(GL_TEXTURE_2D, TEX_ID_LAMP_MASKS + k);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, l.w, l.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+	glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
 }
 // The light whose stock frame the w x h readback is (each channel within 8; colour ignored where both are clear).
 static int matchLight(const uint8_t* live, int w, int h) {
@@ -8466,6 +8505,8 @@ static const BloomPart BLOOM_PARTS[] = {
 	{ "trail", "", "Swoosh trails" }, { "plasmatrail", "", "Plasma trail" }, { "plastrail", "", "Plasma trail 2" },
 	{ "pulse", "", "Pulse" }, { "zap", "", "Electric zap" }, { "zap_5", "", "Electric zap 5" },
 	{ "lights", "", "Moving lights on the ground" }, // flags, shots, explosions: the light they add to the terrain
+	{ "forcefield", "", "Force field doors" },
+	{ "forcefield_wall", "", "Force field walls" },
 };
 struct BloomGroup { const char* key; const char* label; };
 static const BloomGroup BLOOM_GROUPS[] = {
@@ -8919,17 +8960,17 @@ static void loadBuildingMasters(BldLoad* job) {
 			CachedImage img;
 			if (!decodeImageRgbaWic(wic, job->dir + "\\" + file, img) || img.w <= 0 || img.h <= 0) continue;
 			BldLight l;
-			l.name = file.substr(0, file.size() - 10);
+			const std::string frame = file.substr(0, file.size() - 10);
+			l.name = frame.substr(0, frame.find('~'));
 			l.w = img.w;
 			l.h = img.h;
 			l.rgba = std::move(img.rgba);
-			double lit = 0.0, cover = 0.0;
-			for (size_t i = 0; i < l.rgba.size(); i += 4) {
-				const double a = l.rgba[i + 3];
-				lit += a * (std::max)({ l.rgba[i], l.rgba[i + 1], l.rgba[i + 2] });
-				cover += a;
+			CachedImage glow;
+			if (decodeImageRgbaWic(wic, job->dir + "\\" + frame + "_glow.png", glow) && glow.w == l.w && glow.h == l.h) {
+				l.mask.resize((size_t)l.w * l.h);
+				for (size_t i = 0; i < l.mask.size(); ++i) l.mask[i] = glow.rgba[i * 4];
 			}
-			l.bright = cover > 0.0 ? (float)(lit / cover / 255.0) : 0.0f;
+			l.bright = lightBrightness(l);
 			job->lights.push_back(std::move(l));
 		} while (FindNextFileA(f, &fd));
 		FindClose(f);
@@ -9233,7 +9274,10 @@ static void tickBuildings() {
 		if (glGetError() != GL_NO_ERROR) continue;
 		const int light = matchLight(live.data(), w, h);
 		// it blooms by the stock frame's brightness, and is still swapped if it has a master
-		if (light >= 0 && gBldLights[light].bright > 0.0f) gLightTex.emplace_back(name, light);
+		if (light >= 0 && gBldLights[light].bright > 0.0f) {
+			gLightTex.emplace_back(name, light);
+			if (!gBldLights[light].mask.empty()) uploadLampMask(light);
+		}
 		bool opaque = true;
 		for (size_t i = 3; i < live.size() && opaque; i += 4) opaque = live[i] == 255;
 		// a see-through texture is an effect frame: only clear masters are compared with it, and the other way round
@@ -9311,6 +9355,33 @@ static int beginScreenMark(ScreenMarkState& st, GLuint tex) {
 static void endScreenMark(const ScreenMarkState& st) {
 	endFieldMark(st.fm);
 	glfn.glBlendColor(st.color[0], st.color[1], st.color[2], st.color[3]);
+}
+
+static void* gOrigSurfaceFlush = NULL;
+typedef void(__thiscall* SurfaceFlushFn)(void* self, int prim, int* idx, int* verts, int* normals, int* uvs,
+	int* colors, int* haze, int arrays);
+// A partly lit lamp's mark: the batch drawn again with the mask as its texture, changing alpha only, by coverage as in
+// beginFieldMark. The flush binds the texture from self + 0x244 at every call. The first draw may have used the shape
+// shader; its depth is the fixed one's (ftransform), and a small offset keeps rounding from hiding the mark.
+static bool drawLampMark(char* self, GLuint mask, float k, int prim, int* idx, int* verts, int* normals, int* uvs,
+	int* colors, int* haze, int arrays) {
+	FieldMarkState fm;
+	if (!beginFieldMark(fm, true, k)) return false;
+	glfn.glBlendFuncSeparate(GL_ZERO, GL_ONE, fm.constant ? GL_CONSTANT_ALPHA : GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+	glPushAttrib(GL_DEPTH_BUFFER_BIT | GL_POLYGON_BIT | GL_ENABLE_BIT);
+	glDepthMask(GL_FALSE);
+	glDepthFunc(GL_LEQUAL);
+	glDisable(GL_ALPHA_TEST);
+	glEnable(GL_POLYGON_OFFSET_FILL);
+	glPolygonOffset(-1.0f, -1.0f);
+	GLuint* const tex = (GLuint*)(self + 0x244);
+	const GLuint own = *tex;
+	*tex = mask;
+	((SurfaceFlushFn)gOrigSurfaceFlush)(self, prim, idx, verts, normals, uvs, colors, haze, arrays);
+	*tex = own;
+	glPopAttrib();
+	endFieldMark(fm);
+	return true;
 }
 
 struct SoftFxState { GLint program, active, tex6, sampler6; bool alphaTest; };
@@ -9524,10 +9595,7 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 // Moveables also take building fog sync, relief and force-field bloom marks. Every non-MODULATE, translucent or
 // normal-less batch stays stock.
 static void* gOrigShapeRender = NULL;
-static void* gOrigSurfaceFlush = NULL;
 static bool gShapeFogSync = false, gShapeRelief = false, gInMoveable = false, gInShapeBase = false, gInForceField = false;
-typedef void(__thiscall* SurfaceFlushFn)(void* self, int prim, int* idx, int* verts, int* normals, int* uvs,
-	int* colors, int* haze, int arrays);
 
 // The player whose eyes the camera is at: Player::onSimRenderQueryImage (0x004ac4a0) still poses and queues its main
 // image, but clears the byte that has BaseShadowRenderImage::render draw the model (image +0x8d; +0x8c is the engine's
@@ -9770,10 +9838,20 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	FieldMarkState fm;
 	// Object lights: one texture layer, no haze pass, outside buildings; marked by coverage like an effect, at the
 	// bound frame's strength, so the bloom blinks with the light.
-	const float lightK = gInForceField || gInGlowFx || gInStructure || layers != 1 || hazed ? 0.0f :
-		lightBloom(*(const GLuint*)(s + 0x244));
-	const bool marked = gInForceField ? beginFieldMark(fm) : gInGlowFx ? beginFieldMark(fm, true, gFxBloomK) :
-		lightK > 0.0f && beginFieldMark(fm, true, lightK);
+	// Force fields that are no doors (StaticShapes) are known by their pictures, forcefield_wall~*.
+	const BldLight* const lamp = gBloom <= 0.0f || gInForceField || gInGlowFx || gInStructure || layers != 1 || hazed ? NULL :
+		lightOf(*(const GLuint*)(s + 0x244));
+	const bool wall = lamp && lamp->name == "forcefield_wall", field = gInForceField || wall;
+	const float fieldK = gInForceField ? fxBloomStrength("forcefield", 10) : wall ? (std::min)(gWallBloomMost, fxBloomStrength("forcefield_wall", 15)) : 0.0f;
+	const float lightK = lamp && !field ? lightBloom(*(const GLuint*)(s + 0x244)) : 0.0f;
+	const GLuint lampMask = lightK > 0.0f && !lamp->mask.empty() ? TEX_ID_LAMP_MASKS + (GLuint)(lamp - gBldLights.data()) : 0;
+	if (field && gBloom > 0.0f) noteSeenEffect(wall ? "forcefield_wall" : "forcefield", wall ? 15 : 10);
+	const bool marked = field ? fieldK > 0.0f && beginFieldMark(fm, false, fieldK) :
+		gInGlowFx ? beginFieldMark(fm, true, gFxBloomK) : lightK > 0.0f && !lampMask && beginFieldMark(fm, true, lightK);
+	auto lampMark = [&]() {
+		if (lampMask && drawLampMark((char*)self, lampMask, lightK, prim, idx, verts, normals, uvs, colors,
+			haze, arrays)) { --gFxDraws; ++gLightDraws; }
+	};
 	if (marked && lightK > 0.0f) { --gFxDraws; ++gLightDraws; }
 	// Model screens: one texture layer, at +0x244 (drawSurfaceToBitmap binds it from there), and no haze pass, so
 	// the flush changes no blend state of its own while the mark is set.
@@ -9795,6 +9873,7 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 		if (soft) endSoftFx(sfx);
 		if (marked) endFieldMark(fm);
 		if (screen) endScreenMark(sm);
+		lampMark();
 		return;
 	}
 	const int shadeSource = *(const int*)(s + 0x218);
@@ -9821,6 +9900,7 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 	if (active) endStructureFog(st);
 	if (marked) endFieldMark(fm);
 	if (screen) endScreenMark(sm);
+	lampMark();
 }
 
 // ITRInstance::setDetailByPixels (0x004f3890, "Box3F::contains" in the export) picks an interior's detail level from
@@ -12013,6 +12093,7 @@ static void __stdcall onFrame() {
 	tickBench();
 	tickDumpTextures();
 	tickBuildings();
+	gWallBloomMost = wallBloomMost(getVariable("ServerMission"));
 	gBackdrop = BackdropPending;
 	resetSoftFxView();
 	discardPostView(); // some frames never render a HUD
