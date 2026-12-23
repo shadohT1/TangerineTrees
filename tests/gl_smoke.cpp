@@ -1785,6 +1785,8 @@ static void testOpenGL() {
 		levelOf(tex, 0, w);
 		check(gBldSwaps.size() == 1 && w == 32 && wo == 8 && maxDiff <= 1 && unitsKept() && glGetError() == GL_NO_ERROR,
 			"Buildings: only the matching texture swapped, colour-scaled to the engine's, units restored");
+		check(gBldMasters[0].mips.empty() && !gBldMasters[0].avg.empty() && !gBldMasters[0].relief.empty(),
+			"Buildings: a swapped master's pixels are dropped, its colour average and relief kept");
 
 		GLint minFilter = 0;
 		gMode = 0;
@@ -1802,6 +1804,7 @@ static void testOpenGL() {
 			glGetError() == GL_NO_ERROR, "Buildings: Mode 0 restores every level byte for byte, the filter and the units");
 
 		gMode = 5;
+		gBldMasters.assign(1, m); // with its pixels again
 		tickBuildings();
 		const size_t swapped = gBldSwaps.size();
 		generation = 8; // the engine flushed its cache: these names are no longer ours
@@ -2071,7 +2074,9 @@ static void testOpenGL() {
 		}
 
 		// Only the reference is loaded: the first match queues the master's decode, the swap follows when the worker
-		// has it, and the decoded master is freed once no swap uses it and the budget is passed.
+		// has it. Two copies of the texture wait here: the pixels stay for the second and go after it. Switched off and
+		// on, the master is decoded again and keeps its relief layer. The rest is freed once no swap uses it and the
+		// budget is passed.
 		{
 			char dir[MAX_PATH];
 			GetTempPathA(MAX_PATH, dir);
@@ -2095,43 +2100,70 @@ static void testOpenGL() {
 					fclose(f);
 				}
 			}
-			GLuint lazy = 0;
-			glGenTextures(1, &lazy);
+			GLuint lazy[2] = {};
+			glGenTextures(2, lazy);
 			glfn.glActiveTexture(GL_TEXTURE0);
-			glBindTexture(GL_TEXTURE_2D, lazy);
-			for (int level = 0, s = 8; s >= 1; ++level, s /= 2)
-				glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, orig[level].data());
+			for (GLuint t : lazy) {
+				glBindTexture(GL_TEXTURE_2D, t);
+				for (int level = 0, s = 8; s >= 1; ++level, s /= 2)
+					glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, orig[level].data());
+			}
 			glBindTexture(GL_TEXTURE_2D, keep);
 			glfn.glActiveTexture(GL_TEXTURE2);
 			BldMaster r;
 			const bool refOnly = makeBuildingRef("ext_lazy", orig[0].data(), 8, 8, r) && r.mips.empty();
 			gBldMasters.assign(1, r);
 			gBldDir = bldDir;
-			names[0] = lazy;
-			*(int*)(cache + 0x08) = 1;
+			names[0] = lazy[0];
+			names[1] = lazy[1];
+			*(int*)(cache + 0x08) = 2;
 			generation = 11;
 			gMode = 5;
 			tickBuildings();
-			const bool queued = gBldSwaps.empty() && gBldPending.size() == 1 && gBldMasters[0].requested;
-			for (int i = 0; i < 400 && gBldSwaps.empty(); ++i) {
-				Sleep(5);
-				tickBuildings();
-			}
-			levelOf(lazy, 0, w);
-			check(refOnly && queued && gBldSwaps.size() == 1 && w == 32 && gBldPending.empty() && gBldMasters[0].layer >= 0 &&
-				unitsKept() && glGetError() == GL_NO_ERROR, "Buildings: an undecoded master is decoded on demand, then swapped");
+			const bool queued = gBldSwaps.empty() && gBldPending.size() == 2 && gBldMasters[0].requested;
+			auto tickUntil = [&](size_t swaps) {
+				for (int i = 0; i < 400 && gBldSwaps.size() < swaps; ++i) {
+					Sleep(5);
+					tickBuildings();
+				}
+			};
+			tickUntil(1);
+			const bool waits = gBldSwaps.size() == 1 && gBldPending.size() == 1 && !gBldMasters[0].mips.empty();
+			tickBuildings();
+			levelOf(lazy[0], 0, w);
+			levelOf(lazy[1], 0, wo);
+			check(refOnly && queued && waits && gBldSwaps.size() == 2 && w == 32 && wo == 32 && gBldPending.empty() &&
+				gBldMasters[0].layer >= 0 && gBldMasters[0].mips.empty() && unitsKept() && glGetError() == GL_NO_ERROR,
+				"Buildings: an undecoded master is decoded on demand, swapped into both copies, then its pixels are dropped");
+
+			const int layer = gBldMasters[0].layer;
+			const std::vector<unsigned char> first = levelOf(lazy[0], 0, w);
+			gMode = 0;
+			tickBuildings();
+			levelOf(lazy[0], 0, wo);
+			gMode = 5;
+			tickUntil(1); // the second copy still waits
+			const bool held = gBldPending.size() == 1 && !gBldMasters[0].mips.empty();
+			gMode = 0;
+			tickBuildings();
+			check(held && gBldPending.empty() && gBldMasters[0].mips.empty(), "Buildings: switched off, waiting pixels are dropped");
+			gMode = 5;
+			tickUntil(2);
+			check(wo == 8 && gBldSwaps.size() == 2 && levelOf(lazy[0], 0, w) == first && gBldMasters[0].layer == layer &&
+				gBldMasters[0].mips.empty() && glGetError() == GL_NO_ERROR,
+				"Buildings: off and on again decodes the master again and gives the same picture");
 
 			const size_t budget = gBldBudget;
 			gBldBudget = 0;
 			evictBuildingMasters();
-			const bool keptInUse = !gBldMasters[0].mips.empty();
+			const bool keptInUse = !gBldMasters[0].relief.empty() && gBldMasters[0].layer == layer;
 			gMode = 0;
 			tickBuildings(); // restores: no swap uses it any more
 			evictBuildingMasters();
-			check(keptInUse && gBldMasters[0].mips.empty() && gBldMasters[0].layer < 0 && !gBldFreeLayers.empty(),
+			check(keptInUse && gBldMasters[0].relief.empty() && gBldMasters[0].layer < 0 && !gBldFreeLayers.empty(),
 				"Buildings: a decoded master is freed over budget only when no swap uses it");
 			gBldBudget = budget;
-			glDeleteTextures(1, &lazy);
+			glDeleteTextures(2, lazy);
 			DeleteFileA((bldDir + "\\ext_lazy.png").c_str());
 			RemoveDirectoryA(bldDir.c_str());
 		}
