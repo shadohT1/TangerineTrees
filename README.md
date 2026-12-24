@@ -4,8 +4,8 @@ OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterH
 
 ## Install
 
-1. Download `TangerineTrees-v0.8.2.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases). Use the full ZIP when upgrading from v0.6.5 to get the new building textures, colour grades and menu. From v0.7.0 or later the small `TangerineTrees-v0.8.2-update.zip` is enough: it holds the DLL, the changed files of `buildings\` and the menu script, and goes in the same places. From before v0.7.3, also save [`hud.cs`](https://github.com/shadohT1/TangerineTrees/raw/v0.8.2/config/libs/std.hud/hud.cs) over the one in `config\libs\std.hud\`.
-2. With Tribes closed, extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\`, `detail\`, `buildings\` and `luts\`) into your Tribes `plugins\` folder. For the optional menu, copy the ZIP's `config\` contents into the game's `config\` folder.
+1. Download `TangerineTrees-v0.9.0.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases). Use the full ZIP when upgrading from v0.6.5 to get the new building textures, colour grades and menu. From v0.7.0 or later the small `TangerineTrees-v0.9.0-update.zip` is enough: it holds the DLL, the changed files of `buildings\`, the menu script and the weather sounds, and goes in the same places. From before v0.7.3, also save [`hud.cs`](https://github.com/shadohT1/TangerineTrees/raw/v0.9.0/config/libs/std.hud/hud.cs) over the one in `config\libs\std.hud\`.
+2. With Tribes closed, extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\`, `detail\`, `buildings\` and `luts\`) into your Tribes `plugins\` folder. For the optional menu, copy the ZIP's `config\` contents into the game's `config\` folder. For the new rain and snow sounds, copy the ZIP's `base\sound\` folder into the game's `base\` folder; delete those three files to get the game's own sounds back.
 3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
 
 ### In-game menu
@@ -27,7 +27,7 @@ With the zip's `config\libs\` folder copied to your Tribes `config\libs\`, the m
 | Terrain | remaster on/off, preset, picmip, saturation, shadow lift, anisotropy |
 | Ground | ground detail, normal maps, lighting, valley shading, sky fill, hill shadows, ground drop |
 | Lines | slope facets, fold lines, square grid |
-| Fog | sky colour fog, near mist, haze bank, fog follows sky, old horizon clamp |
+| Fog | sky colour fog, near mist, haze bank, fog follows sky, old horizon clamp, rain and snow |
 | Buildings | building remaster, relief, shine, lamp highlights, sunlit relief, anti-tiling, detail range, shape lighting, shape sky fill, shape sheen, shape rim light |
 | Screen | bloom, bloom per effect, building glow, smoothing (FXAA), sharpen, ambient occlusion and its radius, sun shadows, sun shafts, soft particles, AO, bloom and building debug views |
 | Colour | tone curve, colour grade (a look from `plugins\TangerineTrees\luts`), grade strength, light bounce, reflections, and a debug view of each |
@@ -57,7 +57,9 @@ Tribes 1.40 can sometimes crash while starting, most likely because the stock pl
 2. **Keep classic-map geometry unchanged.** Reuses 100% of Tribes 1.40's live `TerrainRenderState` (`*0x00753d1c`) geomorphed vertices, edge subdivision tree, haze values, and terrain transform (`SimTerrain::RenderImage + 0xc4`).
 3. **Instant return to stock.** Starts enabled in `Mode 5` (`balanced` preset) automatically, and returns immediately to untouched stock rendering whenever disabled (`Mode 0` / `TangerineTrees::Disable()`).
 
-## Current status (`v0.8.2`)
+## Current status (`v0.9.0`)
+
+v0.9.0 redraws rain and snow. Nothing falls inside buildings any more, rain wets the ground, floors and roofs and leaves puddles that mirror what is around them, and snow settles. The sound follows what is around you, with new recordings. Window glass now reflects, walls no longer change their look at the point in a base where the game stops drawing terrain, 53 building textures and the `cold_ft` floor are redrawn, and the last 10 team armours are remastered.
 
 v0.8.2 adds remasters for 19 of the armours a server can give its teams (blue, green, orange, purple, Blood Eagle, Children of Phoenix, Diamond Sword and Starwolf); the other team armours stay stock for now. The plugin also uses much less of the 2 GB of memory Tribes can address, and the `metal_ft` floor and `warm_wt` wall are redrawn.
 
@@ -244,5 +246,7 @@ Only custom overrides that differ from the chosen preset are written to the file
 ## License
 
 MIT, see [`LICENSE`](LICENSE). Copyright (c) 2026 shadohT1. This covers the source, the tools and everything under `assets/`, including the textures, except the files below.
+
+The weather sounds in `base/sound/` are cut from recordings on [freesound.org](https://freesound.org), all CC0 (public domain): `rain.ogg` from Victormaa (671409), `rain_indoor.ogg` from richwise (584945) and `snow.ogg` from cobratronik (117136).
 
 `assets/buildings/*.ref.png` and `*.ref2.png` are original Starsiege: Tribes textures, kept for recognition and not covered by the MIT licence.
