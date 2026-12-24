@@ -84,6 +84,7 @@ TerrainPicker::Row(3, "Near mist", "atmofog", 0.05, 0, 2, "SetAtmoFog", "slider"
 TerrainPicker::Row(3, "Haze bank", "mist", 1, 0, 1, "SetMist", "toggle");
 TerrainPicker::Row(3, "Fog follows sky", "worldhaze", 1, 0, 1, "SetWorldHaze", "toggle");
 TerrainPicker::Row(3, "Old horizon clamp", "skyclamp", 1, 0, 1, "SetSkyClamp", "toggle");
+TerrainPicker::Row(3, "Rain and snow", "weather", 0.1, 0, 2, "SetWeather", "slider");
 TerrainPicker::Row(4, "Building remaster", "buildings", 1, 0, 1, "SetBuildings", "toggle");
 TerrainPicker::Row(4, "Relief", "buildingrelief", 0.05, 0, 4, "SetBuildingRelief", "slider");
 TerrainPicker::Row(4, "Shine", "buildingshine", 0.05, 0, 4, "SetBuildingShine", "slider");
@@ -185,6 +186,7 @@ TerrainPicker::About("shapeskyfill", 100, "Sky and ground hemisphere fill on sha
 TerrainPicker::About("shapespec", 100, "Sun specular sheen and sky reflection on metal and painted armour.");
 TerrainPicker::About("shaperim", 100, "Optional subtle silhouette rim light on shapes; 0 is off.");
 TerrainPicker::About("sunshafts", 100, "Subtle crepuscular light rays from the map's sun behind terrain and bases; 0 is off.");
+TerrainPicker::About("weather", 100, "How much rain or snow falls on maps that have it; 0 is the game's own.");
 TerrainPicker::About("softparticles", 1, "Depth fade distance in metres for explosions, trails and jet flames; 0 is off.");
 TerrainPicker::About("bloom", 100, "Glow of lights, screens, fields and weapons, all together.");
 TerrainPicker::About("fxopen", 1, "How strongly each weapon, jet, light and screen glows, one by one.");
@@ -338,6 +340,8 @@ function TerrainPicker::Text(%i) {
 			return "off";
 		return %v @ " m";
 	}
+	if (%key == "weather" && %v == 0)
+		return "stock";
 	if (%key == "sunshafts" && %v == 0)
 		return "off";
 	if (%key == "bloomdebug") {
