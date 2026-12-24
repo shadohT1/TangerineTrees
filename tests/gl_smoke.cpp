@@ -261,6 +261,7 @@ static void testLogic() {
 			{"shaperim", cmdSetShapeRim, "1", "0", "0.0005", true},
 			{"softparticles", cmdSetSoftParticles, "3", "0.75", "0.7505", true},
 			{"sunshafts", cmdSetSunShafts, "1", "0.25", "0.2505", true},
+			{"weather", cmdSetWeather, "2", "0.5", "0.5005", true},
 			{"aobias", cmdSetAoBias, "0.9", "0.5", "0.5005", false},
 			{"bounce", cmdSetBounce, "2", "0", "0.5005", false},
 			{"reflect", cmdSetReflect, "2", "0", "0.5005", false},
@@ -5558,6 +5559,111 @@ static void testOpenGL() {
 			for (int k = 0; k < 2; ++k) off = (std::max)(off, fabsf(t[1][k] - t[0][k] - roundf(t[1][k] - t[0][k])));
 			check(off < 0.02f && (t[1][0] != t[0][0] || t[1][1] != t[0][1]), "Shape shadow: the map follows the camera in whole texels");
 			memcpy(gViewPos, posWas, sizeof(posWas));
+		}
+		{ // rain and snow: looking along y, 2 m over a floor or 5 m under a roof. The roofs are not in the picture, so above
+		  // the horizon the rain that lands on them shows: counted below it
+			static TestBuilding all(-70, -70, 70, 70, 5, 5.5f), left(-70, -70, 0, 70, 5, 5.5f), under(-70, -70, 70, 70, -2, -1.5f);
+			const int aoDebug = gAoDebug;
+			float rotWas[9], posWas[3];
+			memcpy(rotWas, gViewRot, sizeof(rotWas)); memcpy(posWas, gViewPos, sizeof(posWas));
+			gAoDebug = 0;
+			Weather& w = gWx;
+			w = Weather();
+			static const float rot[9] = { 1, 0, 0, 0, 0, -1, 0, 1, 0 };
+			memcpy(w.rot, rot, sizeof(rot));
+			w.amount = 1.0f;
+			for (int i = 0; i < 3; ++i) w.haze[i] = 0.6f;
+			w.object = simTerrain; // leads to the building list like any object of the map
+			w.vp[2] = w.vp[3] = S;
+			w.range[1] = 1.0f;
+			glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 200.0);
+			glGetFloatv(GL_PROJECTION_MATRIX, w.proj);
+			glLoadIdentity();
+			glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+			bool state = true;
+			auto lit = [&](std::initializer_list<TestBuilding*> list, bool rain, int from, int to, int bottom, int top) {
+				listBuildings(list);
+				w.rain = rain;
+				w.cover = false;
+				w.pending = true;
+				glDepthMask(GL_TRUE);
+				glClearColor(0, 0, 0, 1);
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				GLint was[10], now[10];
+				auto read = [](GLint* s) {
+					glGetIntegerv(GL_VERTEX_ARRAY_BINDING, s); glGetIntegerv(GL_ARRAY_BUFFER_BINDING, s + 1);
+					glGetIntegerv(GL_CURRENT_PROGRAM, s + 2); glGetIntegerv(GL_ACTIVE_TEXTURE, s + 3);
+					glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, s + 4); glGetIntegerv(GL_MATRIX_MODE, s + 5);
+					s[6] = glIsEnabled(GL_BLEND) + 2 * glIsEnabled(GL_DEPTH_TEST) + 4 * glIsEnabled(GL_DEPTH_CLAMP);
+					glGetIntegerv(GL_BLEND_SRC, s + 7); glGetIntegerv(GL_MODELVIEW_STACK_DEPTH, s + 8);
+					glGetIntegerv(GL_TEXTURE_BINDING_2D, s + 9);
+				};
+				read(was);
+				moveWeather(0.05f);
+				applyFxaa(0, 0, S, S);
+				read(now);
+				state = state && memcmp(was, now, sizeof(was)) == 0 && !w.pending && w.cover;
+				std::vector<uint8_t> px((size_t)S * S * 4);
+				glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+				int n = 0;
+				for (int y = bottom; y < top; ++y)
+					for (int x = from; x < to; ++x) n += px[(y * S + x) * 4] > 4;
+				return n;
+			};
+			const int open = lit({}, true, 0, S, 0, S), roofed = lit({ &all }, true, 0, S, 0, S / 2);
+			const int half = lit({ &left }, true, 0, S / 2 - 6, 0, S / 2), halfOpen = lit({ &left }, true, S / 2 + 6, S, 0, S / 2);
+			const int floored = lit({ &under }, true, 0, S, S / 2, S), snow = lit({}, false, 0, S, 0, S),
+				snowRoofed = lit({ &all }, false, 0, S, 0, S / 2);
+			gWeatherDebug = 1;
+			const int shown = lit({ &all }, true, 0, S, 0, S);
+			gWeatherDebug = 0;
+			printf("  weather, lit pixels of %d: rain %d, under a roof %d, half a roof %d and %d, over a floor %d | snow %d, under a roof %d | debug %d\n",
+				S * S, open, roofed, half, halfOpen, floored, snow, snowRoofed, shown);
+			check(open > 200 && snow > 100 && floored > 60, "Weather: rain and snow are drawn in the open and over a floor");
+			check(roofed == 0 && snowRoofed == 0 && half == 0 && halfOpen > 60, "Weather: nothing falls under a roof, and it starts at the roof's edge");
+			check(shown > 200, "Weather: the debug view shows what the roof stops");
+			check(state && glGetError() == GL_NO_ERROR, "Weather: all state restored");
+			auto over = [&](std::initializer_list<TestBuilding*> list) { // asked for in one view, known in the next
+				for (int i = 0; i < 4; ++i) { w.time += 0.2; lit(list, true, 0, S, 0, S); }
+				return w.muffled;
+			};
+			const float in = over({ &all }), inRoof = w.roofed, out = over({}), outRoof = w.roofed, above = over({ &under });
+			float walk[6]; // half a roof: 2 m before its edge, then 0, 1, 4, 10 and 30 m under it
+			static const float ways[6] = { 2, 0, -1, -4, -10, -30 };
+			for (int i = 0; i < 6; ++i) { w.pos[0] = ways[i]; walk[i] = over({ &left }); }
+			// 4 m in, behind a wall at the roof's edge: with a doorway 3 m wide ahead, and closed
+			static TestBuilding wall1(-2, -70, 5, -1.5f, 0.5f, 1), wall2(-2, 1.5f, 5, 70, 0.5f, 1), wall(-2, -70, 5, 70, 0.5f, 1);
+			static const float upright[12] = { 0, 0, 1, 0, 1, 0, -1, 0, 0, 0, 0, 0 }; // a plate has no sides: stood on its edge
+			for (TestBuilding* b : { &wall1, &wall2, &wall }) memcpy(b->object + 0xa4, upright, sizeof(upright));
+			w.pos[0] = -4;
+			const float door = over({ &left, &wall1, &wall2 }), shut = over({ &left, &wall });
+			w.pos[0] = 0;
+			check(door > walk[3] + 0.05f && shut > door + 0.05f && shut < 1.0f, "Weather: a wall muffles it, a doorway lets it in");
+			printf("  weather, muffled 4 m in: no wall %.2f, a doorway %.2f, a wall %.2f\n", walk[3], door, shut);
+			printf("  weather, muffled: under a roof %.2f, in the open %.2f, over a floor %.2f | walking in %.2f %.2f %.2f %.2f %.2f %.2f\n",
+				in, out, above, walk[0], walk[1], walk[2], walk[3], walk[4], walk[5]);
+			check(in == 1.0f && inRoof == 1.0f && out == 0.0f && outRoof == 0.0f && above == 0.0f && state && glGetError() == GL_NO_ERROR,
+				"Weather: heard in full in the open and not deep under a roof");
+			check(walk[0] < 0.05f && walk[1] < 0.2f && walk[2] < 0.5f && walk[3] > walk[2] && walk[3] < 0.8f && walk[4] > walk[3] && walk[5] == 1.0f,
+				"Weather: it gets quieter with the way in from the open, not at the roof's edge");
+			const double before = w.drift[0][2];
+			moveWeather(30.0f);
+			check(before - w.drift[0][2] < 4.0, "Weather: a long pause moves the drops by one step, not by all of it");
+			moveWeather(0.0f);
+			const double carried = w.drift[0][0];
+			for (int i = 0; i < 120; ++i) { // 30 m/s, in steps 32 ms apart, like the engine's
+				if (i % 2 == 0) w.pos[0] += 1.0f;
+				moveWeather(1.0f / 60.0f);
+			}
+			const float along = w.velocity[0];
+			const double lag = 60.0 - (w.drift[0][0] - carried); // metres of 60, give or take the wind's 8
+			check(lag > 0.0 && lag < 20.0, "Weather: the drops go along with most of the camera's way");
+			w.pos[0] += 500.0f;
+			for (int i = 0; i < 7; ++i) moveWeather(1.0f / 60.0f);
+			check(fabsf(along - 30.0f) < 8.0f && fabsf(w.velocity[0]) < 1.0f, "Weather: it follows the camera's speed; a jump is not speed");
+			w = Weather();
+			memcpy(gViewRot, rotWas, sizeof(rotWas)); memcpy(gViewPos, posWas, sizeof(posWas));
+			gAoDebug = aoDebug;
 		}
 		check(gContactMask == 2, "Contact mask: default 2, only shapes cast contact shadows");
 		gContactMask = 0;

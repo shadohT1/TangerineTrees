@@ -50,6 +50,7 @@
 //  TangerineTrees::SetShapeRim(0..1)
 //  TangerineTrees::SetSoftParticles(0..3)
 //  TangerineTrees::SetSunShafts(0..1)
+//  TangerineTrees::SetWeather(0..2)
 //  TangerineTrees::SetBounce(0..2)
 //  TangerineTrees::SetReflect(0..2)
 //  TangerineTrees::Preset(nameOrIndex) / NextPreset() / ListPresets()
@@ -2287,6 +2288,8 @@ static const GLuint TEX_ID_BOUNCE_FACING = 0x5454001Bu; // its surfaces' facing
 static const GLuint TEX_ID_BOUNCE_A = 0x5454001Cu;      // the light arriving at each pixel, then smoothed
 static const GLuint TEX_ID_BOUNCE_B = 0x5454001Du;      // the half-smoothed step
 static const GLuint TEX_ID_BOUNCE_DEPTH = 0x5454001Eu;  // the depth that goes with TEX_ID_BOUNCE_CLEAN
+static const GLuint TEX_ID_COVER = 0x54540020u;         // depth of the first roof or ground that rain and snow meet
+static const GLuint TEX_ID_HEAR = 0x54540021u;          // small copies of its middle: buildings only, all, and walls
 static const GLuint TEX_ID_LAMP_MASKS = 0x54550000u;    // and on: the glow masks of partly lit lamps, by gBldLights index
 
 // Interior (building/bridge) pass. Reproduces the engine's base * lightmap + haze layers, including its
@@ -3176,6 +3179,45 @@ struct SunStats {
 		terrainBlocks, listed;
 };
 static SunStats gSunStats = {}, gSunLast = {};
+// Rain and snow (drawWeather). The engine's Snowfall object says whether, which and how much; the drops are ours.
+static float gWeather = 0.5f;          // TangerineTrees::SetWeather(0..2): how much of it, 0 the engine's own drawing
+static int gWeatherDebug = 0;          // TangerineTrees::SetWeatherDebug: 1 drops that a roof stops are drawn, in red
+struct Weather {
+	bool pending;                      // this view has weather: applyFxaa draws it once the solid things are complete
+	bool rain;
+	float amount, wind[2], haze[3];    // the map's: 0..1 of the most drops, m/s, the fog's colour
+	float rot[9], pos[3], proj[16];    // the view's camera, laid out like gViewRot and gViewPos, and its projection
+	GLint vp[4];
+	GLfloat range[2];
+	const char* object;                // the Snowfall object: leads to the map's buildings like gSunWorld
+	double time, drift[4][3];          // seconds, and how far each layer of drops has moved
+	float fall[3], velocity[3];        // of the drops and of the camera, m/s
+	bool moved;                        // last holds the camera of `since` seconds ago
+	float last[3], since, before[3];   // before: the camera of the view before
+	float share;                       // how much of the camera's own motion the drops show
+	// The cover map: how far the drops fall before they meet a roof or the ground, seen along their fall.
+	bool cover, ground;                // it is drawn; with the terrain
+	double coverTime;
+	const char* coverObject;
+	float coverPos[3], axis[3][3], origin[3];
+	unsigned buildings;
+	// Its sound (hearWeather), from a small copy of the cover map.
+	bool hearAsked, hearKnown;         // gWxPbo will soon hold a copy; one has been read
+	double hearTime, heardTime;
+	struct { float axis[3][3], origin[3]; } hearing[2]; // of the copy asked for and of the one read
+	float roofed, muffled;             // 0..1: how much of the 3 m around the camera is under a roof; 0 all of it is heard .. 1 nothing
+};
+static Weather gWx = {};
+static int gWxSeen = 0;                // frames for which weather counts as present after its last view
+static bool gWxSwallow = false;        // the engine's own weather draw is running: nothing of it reaches the screen
+static bool gWxFailed = false;         // in this GL context
+static bool gHudHooked = false;        // applyFxaa runs in every view
+static int gRoofRain = 0;              // the handle of the rain sound for under a roof (hookWeatherQuery)
+static float gRoofIn = 0.0f;           // Weather::muffled, a little later
+static GLuint gWxProg = 0, gWxFbo = 0, gWxVao = 0, gWxPbo = 0, gWxHearFbo = 0;
+static const GLsizei WX_MAP_SIZE = 2048, WX_HEAR_SIZE = 128;
+static const float WX_MAP_R = 64.0f, WX_MAP_SPAN = 600.0f; // metres: half its width, and its whole depth
+static bool weatherWanted() { return gWeather > 0.0f && gMode > 0 && !gWxFailed && gWxSeen > 0; }
 static float gAoProj[16] = {};          // the 3D view's projection, taken at the terrain pass
 static GLint gAoVp[4] = {};             // and its viewport (window pixels)
 static bool gAoProjValid = false;       // set by this frame's terrain pass when it is a perspective view
@@ -3387,6 +3429,9 @@ static void resetGLHandlesForNewContext() {
 	gSunFbo[0] = gSunFbo[1] = gSunVao = gCasterVbo = 0;
 	gSunTerrain = {};
 	gSunFailed = false;
+	gWxProg = gWxFbo = gWxVao = gWxPbo = gWxHearFbo = 0;
+	gWxFailed = false;
+	gWx.cover = gWx.hearAsked = false;
 	gBldMeshes.clear(); // their buffers are gone with the context
 	gCasters.clear();
 	gBlockers.clear();
@@ -3471,6 +3516,17 @@ static void releaseGLResources() {
 		if (gGroundW) glDeleteTextures(1, &TEX_ID_GROUND_DEPTH);
 		if (gGroundColorW) glDeleteTextures(1, &TEX_ID_GROUND_COLOR);
 		if (gBldMaskW) glDeleteTextures(1, &TEX_ID_BLD_MASK);
+		if (gWxProg) glfn.glDeleteProgram(gWxProg);
+		if (gWxVao) glfn.glDeleteVertexArrays(1, &gWxVao);
+		if (gWxPbo) {
+			glfn.glDeleteBuffers(1, &gWxPbo);
+			glfn.glDeleteFramebuffers(1, &gWxHearFbo);
+			glDeleteTextures(1, &TEX_ID_HEAR);
+		}
+		if (gWxFbo) {
+			glfn.glDeleteFramebuffers(1, &gWxFbo);
+			glDeleteTextures(1, &TEX_ID_COVER);
+		}
 		if (gSunFbo[0]) {
 			glfn.glDeleteFramebuffers(2, gSunFbo);
 			const GLuint ids[2] = { TEX_ID_SUN_MAP, TEX_ID_SUN_BLOCK };
@@ -5803,7 +5859,7 @@ static void noteBuildings() {
 // rows. squares: 2 bytes each, flags first, where any of 0x38 is a hole (GridBlock::getPolys, 0x0056d7f0, skips those).
 static void noteTerrain(const void* block, const float* h, const uint8_t* squares, int squareSize, uint64_t epoch) {
 	SunTerrain& t = gSunTerrain;
-	if (!sunMapWanted()) return;
+	if (!sunMapWanted() && !weatherWanted()) return;
 	glGetFloatv(GL_MODELVIEW_MATRIX, t.modelview);
 	glGetFloatv(GL_PROJECTION_MATRIX, t.proj);
 	t.seen = true;
@@ -5880,11 +5936,11 @@ static bool aimSunMap() {
 	return true;
 }
 
-// The blocks of terrain that can stand between the sun and the map's square, out to 900 m from its middle. 0.3 m lower,
-// so that floors level with the ground, or just under it, keep their shadows.
+// The blocks of terrain that can stand between the sun and the map's square, out to 900 m from its middle. For the sun
+// 0.3 m lower, so that floors level with the ground, or just under it, keep their shadows.
 // ponytail: always full detail. The engine coarsens ground only past 500 m at 1920x1080, far outside the map; if that
 // ground came closer it could lie under this one and lose its shadows. Then draw the view's own terrain instead.
-static void drawSunTerrain() {
+static void drawSunTerrain(float lift = -0.3f) {
 	const SunTerrain& t = gSunTerrain;
 	if (!t.seen || !t.vbo || memcmp(t.proj, gAoProj, sizeof(t.proj)) != 0) return;
 	// The map's box in terrain coordinates: the rows of map * modelview are at right angles, so each inverts by itself.
@@ -5911,7 +5967,7 @@ static void drawSunTerrain() {
 	for (int y = from[1]; y <= to[1]; ++y)
 		for (int x = from[0]; x <= to[0]; ++x) { // the terrain repeats every 16 blocks
 			glLoadMatrixf(t.modelview);
-			glTranslatef((x - (x & 15)) * size, (y - (y & 15)) * size, -0.3f);
+			glTranslatef((x - (x & 15)) * size, (y - (y & 15)) * size, lift);
 			glDrawElements(GL_TRIANGLES, 256 * 6, GL_UNSIGNED_INT, (const void*)(((y & 15) * 16 + (x & 15)) * 256 * 6 * sizeof(uint32_t)));
 			++gSunStats.terrainBlocks;
 		}
@@ -5951,6 +6007,17 @@ static bool ensureSunMaps() {
 	glfn.glGenBuffers(1, &gCasterVbo);
 	if (gSunFailed) warn("TangerineTrees: shape sun shadows unavailable on this driver.");
 	return !gSunFailed;
+}
+
+static void drawSunBatches(const std::vector<SunBatch>& batches) {
+	for (const SunBatch& b : batches) {
+		if (b.vbo) {
+			glfn.glBindBuffer(GL_ARRAY_BUFFER, b.vbo);
+			glVertexPointer(3, GL_FLOAT, 0, NULL);
+		}
+		glLoadMatrixf(b.modelview);
+		glDrawArrays(GL_TRIANGLES, b.first, b.count);
+	}
 }
 
 // Draws the view's shapes, then its buildings and the terrain, from the sun. Runs once, when the view is complete: shapes in
@@ -6012,28 +6079,18 @@ static bool drawSunMaps() {
 	glViewport(0, 0, SUN_MAP_SIZE, SUN_MAP_SIZE);
 	glfn.glBindVertexArray(gSunVao);
 	glEnableClientState(GL_VERTEX_ARRAY);
-	auto draw = [](const std::vector<SunBatch>& batches) {
-		for (const SunBatch& b : batches) {
-			if (b.vbo) {
-				glfn.glBindBuffer(GL_ARRAY_BUFFER, b.vbo);
-				glVertexPointer(3, GL_FLOAT, 0, NULL);
-			}
-			glLoadMatrixf(b.modelview);
-			glDrawArrays(GL_TRIANGLES, b.first, b.count);
-		}
-	};
 	glfn.glUseProgram(0);
 	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gSunFbo[0]);
 	glClear(GL_DEPTH_BUFFER_BIT);
 	glfn.glBindBuffer(GL_ARRAY_BUFFER, gCasterVbo);
 	glfn.glBufferData(GL_ARRAY_BUFFER, gCasterVerts.size() * sizeof(float), gCasterVerts.data(), GL_STREAM_DRAW);
 	glVertexPointer(3, GL_FLOAT, 0, NULL);
-	draw(gCasters);
+	drawSunBatches(gCasters);
 	glDisable(GL_CLIP_PLANE0);
 	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gSunFbo[1]);
 	glClear(GL_DEPTH_BUFFER_BIT);
 	glEnable(GL_DEPTH_CLAMP); // what stands farther up the sun's rays than the map reaches still blocks them
-	draw(gBlockers);
+	drawSunBatches(gBlockers);
 	drawSunTerrain();
 	glDisable(GL_DEPTH_CLAMP);
 	glClearDepth(clear);
@@ -6050,6 +6107,535 @@ static bool drawSunMaps() {
 	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)readFbo);
 	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)drawFbo);
 	return true;
+}
+
+// ---- Rain and snow ----
+// Every drop's place is worked out from its number and the time alone, in a cube that moves with the camera: four cubes,
+// dense near the camera and sparse far off. A drop is drawn from where it is to where it was a moment ago as the camera
+// saw it, so rain leans into the view when the player moves fast. The cover map ends each one at the first roof or ground
+// under the sky; splashes stand where the map says the rain lands. No buffers: six vertices a drop, from gl_VertexID.
+struct WxLayer { float box; int rain, snow; float speed; };
+static const WxLayer WX_LAYERS[4] = { { 14.0f, 1500, 1500, 1.0f }, { 34.0f, 6000, 6000, 0.92f }, { 70.0f, 12000, 12000, 1.07f },
+	{ 116.0f, 16000, 16000, 1.0f } };
+static const float WX_SPLASH_BOX = 36.0f, WX_SPLASH_LIFE = 0.24f; // metres, seconds
+static const int WX_SPLASHES = 4000;
+
+static const char* kWeatherVS =
+"#version 330 compatibility\n"
+"uniform int uKind;\n"         // 0 snow, 1 rain, 2 splashes
+"uniform int uSeed;\n"
+"uniform float uBox;\n"        // the cube's side, metres
+"uniform vec4 uShift;\n"       // how far the cube's contents have moved in it, in cubes: the fraction, and z's whole part
+"uniform vec3 uStretch;\n"     // the way a drop moves past the camera while a frame is taken, metres
+"uniform vec3 uFall;\n"        // the way they fall, length 1
+"uniform vec4 uView[3];\n"     // world to eye space, around the camera, by rows
+"uniform vec4 uProj;\n"        // projection [0], [5], [10], [14]
+"uniform vec2 uProjOff;\n"     // projection [8], [9]
+"uniform vec4 uMap[3];\n"      // around the camera to the cover map's clip space, by rows
+"uniform vec2 uMapSize;\n"     // metres: half its depth, one texel
+"uniform float uPixel;\n"      // half a pixel, at a distance of 1 m
+"uniform float uTime;\n"
+"uniform vec3 uGust;\n"        // sheets of rain: a wave over the ground, and its phase at the camera
+"uniform vec2 uHaze;\n"        // where the fog begins and where it hides everything
+"uniform sampler2D uCover;\n"
+"out vec3 vMap;\n"
+"out vec3 vAt;\n"              // across, along from the head, and the length, all in half widths; splashes: the picture's x, y
+"flat out vec3 vDrop;\n"       // opacity, a random number, a splash's age or a flake's brightness
+"vec3 rnd(uvec3 v) {\n"        // pcg3d
+"    v = v * 1664525u + 1013904223u;\n"
+"    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;\n"
+"    v ^= v >> 16u;\n"
+"    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;\n"
+"    return vec3(v >> 8u) / 16777216.0;\n"
+"}\n"
+"vec3 map(vec3 p) { return vec3(dot(uMap[0], vec4(p, 1.0)), dot(uMap[1], vec4(p, 1.0)), dot(uMap[2], vec4(p, 1.0))); }\n"
+"vec3 eye(vec3 p) { return vec3(dot(uView[0].xyz, p), dot(uView[1].xyz, p), dot(uView[2].xyz, p)); }\n"
+"float land(vec2 at) { return textureLod(uCover, at * 0.5 + 0.5, 0.0).r * 2.0 - 1.0; }\n"
+"void main() {\n"
+"    uint id = uint(gl_VertexID / 6);\n"
+"    int c = gl_VertexID % 6;\n"
+"    vec2 corner = vec2(c == 1 || c == 2 || c == 4 ? 1.0 : -1.0, c == 2 || c == 4 || c == 5 ? 1.0 : 0.0);\n"
+"    vMap = vAt = vDrop = vec3(0.0);\n"
+"    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n" // outside the view, for the returns below
+"    vec3 h = rnd(uvec3(id, uint(uSeed), 1u));\n"
+"    float turn = h.z + uShift.z;\n"            // a drop that comes back at the top falls somewhere else
+"    vec3 g = rnd(uvec3(id, uint(uSeed), uint(int(floor(turn) + uShift.w) + 65536)));\n"
+"    vec3 p = (fract(vec3(g.xy + uShift.xy, turn)) - 0.5) * uBox;\n"
+"    float edge = 0.5 * uBox;\n"
+"    vec3 at;\n"
+"    if (uKind == 2) {\n"
+"        float age = fract(turn);\n"
+"        p.z = 0.0;\n"
+"        vec3 m = map(p);\n"
+"        float s = land(m.xy), texel = uMapSize.y;\n"
+"        vec2 step = vec2(2.0 / float(textureSize(uCover, 0).x), 0.0);\n"
+"        float slope = max(abs(land(m.xy + step.xy) - s), abs(land(m.xy + step.yx) - s)) * uMapSize.x;\n"
+"        if (s >= 1.0 || slope > texel) return;\n" // nothing there, or a wall or an edge
+"        p += uFall * (s - m.z) * uMapSize.x;\n"
+"        float d = length(p), size = mix(0.05, 0.11, g.z);\n"
+"        at = eye(p);\n"
+"        if (at.z > -0.4) return;\n"
+"        vec2 to = vec2(corner.x, corner.y * 2.4 - 1.0);\n"
+"        at.xy += to * size;\n"
+"        at *= 1.0 - (0.03 + size) / d;\n"       // clear of the ground it stands on
+"        vAt = vec3(to, abs(p.z) / d);\n"
+"        vDrop = vec3((1.0 - smoothstep(0.5, 1.0, d / edge)) * min(1.0, size / (uPixel * d * 3.0)), h.x, age);\n"
+"    } else {\n"
+"        if (uKind == 0) p += 0.22 * sin(uTime * (0.7 + 1.3 * g.xyz) + 6.283 * h) * vec3(1.0, 1.0, 0.4);\n"
+"        float d = length(p);\n"
+"        vec3 head = eye(p), tail = eye(p - uStretch), along = head - tail;\n"
+"        if (max(head.z, tail.z) > -0.12) return;\n"
+"        float radius = uKind == 1 ? mix(0.0035, 0.006, h.x) : mix(0.02, 0.055, h.x * h.x);\n"
+"        float w = max(radius, uPixel * -head.z * 1.3);\n"
+"        float len = length(along);\n"
+"        along = len > 1e-4 ? along / len : vec3(0.0, 1.0, 0.0);\n"
+"        vec3 side = cross(along, head / d);\n"
+"        float sl = length(side);\n"
+"        side = sl > 0.02 ? side / sl : normalize(cross(vec3(0.0, 1.0, 0.0), head));\n"
+"        vec3 over = sl > 0.02 ? along : cross(side, head / d);\n" // seen end on: a round dot
+"        at = mix(head, tail, corner.y) + side * corner.x * w + over * (0.5 - corner.y) * 2.0 * w;\n"
+"        vMap = map(mix(p, p - uStretch, corner.y));\n"
+"        vAt = vec3(corner.x, corner.y * (len / w + 2.0) - 1.0, len / w);\n"
+"        float near = uKind == 1 ? smoothstep(0.5, 1.8, d) : smoothstep(0.25, 0.8, d);\n"
+"        float a = near * (1.0 - smoothstep(0.7, 1.0, d / edge)) * pow(radius / w, uKind == 1 ? 0.55 : 0.4);\n"
+"        a *= 0.72 + 0.28 * sin(dot(p.xy, uGust.xy) + uGust.z);\n"
+"        a *= 1.0 - smoothstep(uHaze.x, uHaze.y, d);\n"
+"        vDrop = vec3(a, h.y, mix(0.7, 1.06, h.z) - 0.12 * smoothstep(0.0, 0.6, p.z / d));\n" // darker against the sky
+"    }\n"
+"    if (vDrop.x < 0.004) return;\n"
+"    gl_Position = vec4(uProj.x * at.x + uProjOff.x * at.z, uProj.y * at.y + uProjOff.y * at.z, uProj.z * at.z + uProj.w, -at.z);\n"
+"}\n";
+
+static const char* kWeatherFS =
+"#version 330 compatibility\n"
+"uniform int uKind;\n"
+"uniform int uDebug;\n"
+"uniform vec4 uColor;\n"
+"uniform vec3 uRange;\n"       // snow and rain: how far past the cover still counts as above it, in the map's depth
+"uniform sampler2D uCover;\n"
+"in vec3 vMap;\n"
+"in vec3 vAt;\n"
+"flat in vec3 vDrop;\n"
+"out vec4 fragColor;\n"
+"void main() {\n"
+"    float a;\n"
+"    vec3 color = uColor.rgb;\n"
+"    if (uKind == 2) {\n"
+"        float age = vDrop.z, k = 0.0;\n"
+"        float slant = max(vAt.z, 0.12), up = sqrt(1.0 - vAt.z * vAt.z);\n"
+"        float ring = length(vec2(vAt.x, vAt.y / slant)) - 0.15 - 0.7 * age;\n" // on the ground, seen at its slant
+"        k = 0.35 * (1.0 - smoothstep(0.0, 0.2, abs(ring)));\n"
+"        for (int i = 0; i < 6; ++i) {\n"        // drops thrown up and out
+"            float n = fract(vDrop.y * float(7 + 5 * i) + 0.37 * float(i)), turn = 1.047 * float(i) + 6.283 * vDrop.y;\n"
+"            float out_ = age * (0.4 + 0.5 * n), high = 4.0 * age * (1.0 - age) * (0.4 + 0.8 * n);\n"
+"            vec2 to = vec2(cos(turn) * out_, sin(turn) * out_ * vAt.z + high * up);\n"
+"            k += 0.9 * (1.0 - smoothstep(0.03, 0.15, length(vAt.xy - to)));\n"
+"        }\n"
+"        a = min(k, 1.0) * (1.0 - age);\n"
+"    } else {\n"
+"        float along = clamp(vAt.y, 0.0, vAt.z), d = length(vec2(vAt.x, vAt.y - along));\n"
+"        if (uKind == 1) a = (1.0 - smoothstep(0.25, 1.0, d)) * mix(1.0, 0.25, vAt.z > 0.0 ? along / vAt.z : 0.0);\n"
+"        else {\n"                               // a soft flake, not quite round
+"            color = min(color * vDrop.z, vec3(1.0));\n"
+"            float turn = atan(vAt.x, vAt.y - along) * 3.0 + vDrop.y * 6.283;\n"
+"            a = 1.0 - smoothstep(0.3, 0.88 + 0.12 * cos(turn), d);\n"
+"            a /= 1.0 + 0.35 * vAt.z;\n"          // the same light, spread along its way
+"        }\n"
+"        float cover = texture(uCover, vMap.xy * 0.5 + 0.5).r * 2.0 - 1.0;\n"
+"        if (vMap.z > cover + uRange.x) {\n"
+"            if (uDebug == 0) discard;\n"
+"            color = vec3(1.0, 0.0, 0.0);\n"
+"            a = min(1.0, a * 4.0);\n"
+"        }\n"
+"    }\n"
+"    fragColor = vec4(color, a * vDrop.x * uColor.a);\n"
+"}\n";
+
+enum { WX_KIND, WX_SEED, WX_BOX, WX_SHIFT, WX_STRETCH, WX_FALL, WX_VIEW, WX_PROJ, WX_PROJ_OFF, WX_MAP, WX_MAP_METRES, WX_PIXEL,
+	WX_TIME, WX_GUST, WX_HAZE, WX_COVER, WX_DEBUG, WX_COLOR, WX_RANGE, WX_UNIFORMS };
+static GLint gLocWx[WX_UNIFORMS] = {};
+
+static bool ensureWeather() {
+	if (gWxFailed) return false;
+	if (gWxProg) return true;
+	while (glGetError() != GL_NO_ERROR) {}
+	gWxProg = glfn.glUniform4fv ? buildProgram(kWeatherVS, kWeatherFS) : 0;
+	GLenum made = 0;
+	if (gWxProg) {
+		static const char* const names[WX_UNIFORMS] = { "uKind", "uSeed", "uBox", "uShift", "uStretch", "uFall", "uView", "uProj",
+			"uProjOff", "uMap", "uMapSize", "uPixel", "uTime", "uGust", "uHaze", "uCover", "uDebug", "uColor", "uRange" };
+		for (int i = 0; i < WX_UNIFORMS; ++i) gLocWx[i] = glfn.glGetUniformLocation(gWxProg, names[i]);
+		{
+			ScopedGlUploadState glGuard;
+			glfn.glActiveTexture(GL_TEXTURE0); // the guard puts its binding back
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_COVER);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, WX_MAP_SIZE, WX_MAP_SIZE, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+		}
+		GLint prevFbo[2] = {};
+		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, prevFbo);
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, prevFbo + 1);
+		glfn.glGenFramebuffers(1, &gWxFbo);
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, gWxFbo);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00 /* GL_DEPTH_ATTACHMENT */, GL_TEXTURE_2D, TEX_ID_COVER, 0);
+		glDrawBuffer(GL_NONE);
+		glReadBuffer(GL_NONE);
+		made = glfn.glCheckFramebufferStatus(GL_FRAMEBUFFER);
+		glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevFbo[0]);
+		glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevFbo[1]);
+		glfn.glGenVertexArrays(1, &gWxVao);
+	}
+	if (made != GL_FRAMEBUFFER_COMPLETE || glGetError() != GL_NO_ERROR) {
+		gWxFailed = true;
+		warn("TangerineTrees: rain and snow draw stock on this driver.");
+	}
+	return !gWxFailed;
+}
+
+// The time since the last view with weather: the wind, how far the drops have moved, and how fast the camera is.
+static void moveWeather(float seconds) {
+	Weather& w = gWx;
+	const float dt = (std::max)(0.0f, (std::min)(seconds, 0.1f)); // after a pause it goes on where it was
+	w.time += dt;
+	// The engine's own speeds are 150 (rain) and 35 (snow). ponytail: fixed; a setting if a map ever needs another.
+	const float gust = w.rain ? 2.5f : 1.2f, most = w.rain ? 14.0f : 8.0f;
+	w.fall[0] = w.wind[0] + gust * (float)(sin(0.31 * w.time) + 0.6 * sin(0.83 * w.time + 1.0));
+	w.fall[1] = w.wind[1] + gust * (float)(sin(0.27 * w.time + 2.0) + 0.6 * sin(0.71 * w.time));
+	const float blow = sqrtf(w.fall[0] * w.fall[0] + w.fall[1] * w.fall[1]);
+	if (blow > most) for (int i = 0; i < 2; ++i) w.fall[i] *= most / blow;
+	w.fall[2] = w.rain ? -28.0f : -3.5f;
+	// Players ski at 40 to 60 m/s, where true rain would fly level at them: the drops go along with most of the camera's
+	// way, so rain leans 20 degrees at 60 m/s and 4 at a run. The streaks (drawWeather) take the same share.
+	w.share = w.rain ? 0.17f : 0.08f;
+	for (int i = 0; i < 3; ++i) {
+		const double along = w.moved ? (1.0 - w.share) * (w.pos[i] - w.before[i]) : 0.0;
+		for (int l = 0; l < 4; ++l) w.drift[l][i] += (double)w.fall[i] * WX_LAYERS[l].speed * dt + along;
+		w.before[i] = w.pos[i];
+	}
+	w.since += seconds;
+	if (w.moved && w.since < 0.1f) return; // over several frames: the engine may move the camera in steps
+	float speed[3] = {}, fast = 0;
+	for (int i = 0; i < 3 && w.moved; ++i) {
+		speed[i] = (w.pos[i] - w.last[i]) / w.since;
+		fast += speed[i] * speed[i];
+	}
+	const bool jumped = !(fast < 150.0f * 150.0f); // a respawn or another camera
+	for (int i = 0; i < 3; ++i) w.velocity[i] = jumped ? 0.0f : 0.5f * (w.velocity[i] + speed[i]);
+	memcpy(w.last, w.pos, sizeof(w.last));
+	w.since = 0;
+	w.moved = true;
+}
+
+// Copies the middle half of the cover map as it is so far: 0 the buildings, 1 all. 2 draws the walls at the camera's
+// height beside them, seen the same way, and asks for all three.
+static void copyCover(int part) {
+	Weather& w = gWx;
+	const int N = WX_HEAR_SIZE, M = WX_MAP_SIZE;
+	if (!gWxPbo) {
+		ScopedGlUploadState glGuard;
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_HEAR);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, N, 3 * N, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+		glfn.glGenFramebuffers(1, &gWxHearFbo);
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, gWxHearFbo);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00 /* GL_DEPTH_ATTACHMENT */, GL_TEXTURE_2D, TEX_ID_HEAR, 0);
+		glDrawBuffer(GL_NONE);
+		glReadBuffer(GL_NONE);
+		GLint pack = 0;
+		glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+		glfn.glGenBuffers(1, &gWxPbo);
+		glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, gWxPbo);
+		glfn.glBufferData(GL_PIXEL_PACK_BUFFER, 3 * N * N * sizeof(float), NULL, GL_STREAM_READ);
+		glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack);
+	}
+	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, gWxFbo);
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gWxHearFbo);
+	if (part < 2) glfn.glBlitFramebuffer(M / 4, M / 4, 3 * M / 4, 3 * M / 4, 0, part * N, N, (part + 1) * N, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+	if (part == 2) {
+		glPushAttrib(GL_ENABLE_BIT | GL_VIEWPORT_BIT | GL_SCISSOR_BIT | GL_TRANSFORM_BIT);
+		glViewport(0, 2 * N, N, N);
+		glScissor(0, 2 * N, N, N);
+		glEnable(GL_SCISSOR_TEST);
+		glClear(GL_DEPTH_BUFFER_BIT);
+		glMatrixMode(GL_PROJECTION); // the caller's, twice as close
+		float whole[16], m[16];
+		glGetFloatv(GL_PROJECTION_MATRIX, whole);
+		for (int i = 0; i < 16; ++i) m[i] = whole[i] * (i % 4 < 2 ? 2.0f : 1.0f);
+		glMatrixMode(GL_MODELVIEW);
+		glLoadIdentity();
+		for (int i = 0; i < 2; ++i) { // 0.3 m up and down
+			const double way = i ? -1.0 : 1.0, plane[4] = { way * w.rot[6], way * w.rot[7], way * w.rot[8], 0.3 };
+			glClipPlane(GL_CLIP_PLANE0 + i, plane);
+			glEnable(GL_CLIP_PLANE0 + i);
+		}
+		glDisable(GL_CULL_FACE);
+		for (int c = 0; c < 2; ++c) { // from above an upright wall has no width: leaning, 2 m along x or y for each up, it has a metre
+			float lean[16];
+			memcpy(lean, m, sizeof(lean));
+			for (int i = 0; i < 3; ++i)
+				for (int j = 0; j < 3; ++j)
+					for (int k = 0; k < 4; ++k) lean[i * 4 + k] += 2.0f * m[j * 4 + k] * w.rot[c * 3 + j] * w.rot[6 + i];
+			glMatrixMode(GL_PROJECTION);
+			glLoadMatrixf(lean);
+			glMatrixMode(GL_MODELVIEW);
+			drawSunBatches(gBlockers);
+		}
+		glMatrixMode(GL_PROJECTION);
+		glLoadMatrixf(whole);
+		glPopAttrib();
+		GLint pack = 0;
+		glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+		glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, gWxPbo);
+		glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+		glPixelStorei(GL_PACK_ALIGNMENT, 4);
+		glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+		glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+		glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+		glPixelStorei(GL_PACK_SWAP_BYTES, GL_FALSE);
+		glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, gWxHearFbo);
+		glReadPixels(0, 0, N, 3 * N, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+		glPopClientAttrib();
+		glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack);
+		memcpy(w.hearing[0].axis, w.axis, sizeof(w.axis));
+		memcpy(w.hearing[0].origin, w.origin, sizeof(w.origin));
+		w.hearAsked = true;
+		w.hearTime = w.time;
+	}
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gWxFbo);
+}
+
+// Draws the cover map again when the camera has moved on, and four times a second as the wind turns and buildings change
+// their detail. It looks along the drops' fall, so a drop and all that is above it share one texel. Uses the sun map's
+// matrix and building list, which this view no longer needs. False: nothing is known about roofs yet.
+static bool drawCover() {
+	Weather& w = gWx;
+	float moved = 0;
+	for (int i = 0; i < 3; ++i) moved += (w.pos[i] - w.coverPos[i]) * (w.pos[i] - w.coverPos[i]);
+	const bool ground = gSunTerrain.seen && gSunTerrain.vbo;
+	if (w.cover && w.coverObject == w.object) {
+		if (moved < 4.0f * 4.0f && fabs(w.time - w.coverTime) < 0.25) return true;
+		if (w.ground && !ground && moved < 20.0f * 20.0f) return true; // no terrain in view: keep the one that has it
+	}
+	const float len = sqrtf(w.fall[0] * w.fall[0] + w.fall[1] * w.fall[1] + w.fall[2] * w.fall[2]);
+	float* const a = w.axis[0], * const b = w.axis[1], * const d = w.axis[2];
+	for (int i = 0; i < 3; ++i) d[i] = w.fall[i] / len;
+	const float al = sqrtf(1.0f - d[0] * d[0]);
+	for (int i = 0; i < 3; ++i) a[i] = ((i == 0 ? 1.0f : 0.0f) - d[0] * d[i]) / al;
+	b[0] = d[1] * a[2] - d[2] * a[1]; b[1] = d[2] * a[0] - d[0] * a[2]; b[2] = d[0] * a[1] - d[1] * a[0];
+	memcpy(gViewRot, w.rot, sizeof(gViewRot)); // the terrain pass's, unless it did not run
+	memcpy(gViewPos, w.pos, sizeof(gViewPos));
+	const float* r = gViewRot;
+	for (int k = 0; k < 3; ++k) {
+		const float s = k == 2 ? 2.0f / WX_MAP_SPAN : 1.0f / WX_MAP_R, texel = 2.0f * WX_MAP_R / WX_MAP_SIZE;
+		const float at = w.axis[k][0] * w.pos[0] + w.axis[k][1] * w.pos[1] + w.axis[k][2] * w.pos[2];
+		w.origin[k] = k == 2 ? at : floorf(at / texel) * texel;
+		for (int i = 0; i < 3; ++i) gSunMap[k][i] = s * (r[i] * w.axis[k][0] + r[3 + i] * w.axis[k][1] + r[6 + i] * w.axis[k][2]);
+		gSunMap[k][3] = s * (at - w.origin[k]);
+	}
+	const SunStats stats = gSunStats;
+	gBlockers.clear();
+	gSunStats.buildings = 0;
+	if (w.object) gSunWorld = w.object;
+	noteBuildings();
+	w.buildings = gSunStats.buildings;
+
+	GLint readFbo = 0, drawFbo = 0, buffer = 0;
+	float projection[16];
+	GLfloat clear = 1.0f;
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
+	glGetFloatv(GL_DEPTH_CLEAR_VALUE, &clear);
+	glPushAttrib(GL_ENABLE_BIT | GL_VIEWPORT_BIT | GL_DEPTH_BUFFER_BIT | GL_TRANSFORM_BIT);
+	glMatrixMode(GL_PROJECTION);
+	glGetFloatv(GL_PROJECTION_MATRIX, projection);
+	float m[16] = {};
+	for (int k = 0; k < 3; ++k)
+		for (int i = 0; i < 4; ++i) m[i * 4 + k] = gSunMap[k][i];
+	m[15] = 1.0f;
+	glLoadMatrixf(m);
+	glMatrixMode(GL_MODELVIEW);
+	glPushMatrix();
+	glDisable(GL_LIGHTING);
+	glEnable(GL_DEPTH_TEST);
+	glEnable(GL_DEPTH_CLAMP); // what stands higher than the map reaches still stops the drops
+	glDepthFunc(GL_LEQUAL);
+	glDepthMask(GL_TRUE);
+	glDepthRange(0.0, 1.0);
+	glClearDepth(1.0);
+	glViewport(0, 0, WX_MAP_SIZE, WX_MAP_SIZE);
+	glfn.glUseProgram(0);
+	glfn.glBindVertexArray(gWxVao);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gWxFbo);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	const bool hear = glfn.hasPbo && !w.hearAsked;
+	drawSunBatches(gBlockers);
+	if (hear) copyCover(0);
+	drawSunTerrain(0.0f);
+	if (hear) { copyCover(1); copyCover(2); }
+	glDisableClientState(GL_VERTEX_ARRAY); // the drops have no vertex data
+	glClearDepth(clear);
+	glPopMatrix();
+	glMatrixMode(GL_PROJECTION);
+	glLoadMatrixf(projection);
+	glPopAttrib();
+	glfn.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)buffer);
+	glfn.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)readFbo);
+	glfn.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)drawFbo);
+	gSunStats = stats;
+	w.cover = true;
+	w.ground = ground;
+	w.coverTime = w.time;
+	w.coverObject = w.object;
+	memcpy(w.coverPos, w.pos, sizeof(w.coverPos));
+	return true;
+}
+
+// How much of the weather is heard at the camera: every spot where it falls past the ear's height counts, less with the
+// square of its distance and through each wall on the straight way there. So a step inside a doorway is nearly as loud as
+// outside, and a closed room or a hall further in is quiet.
+static void hearWeather() {
+	Weather& w = gWx;
+	const int N = WX_HEAR_SIZE;
+	static float map[3][WX_HEAR_SIZE * WX_HEAR_SIZE]; // buildings only, all, walls at the ear's height
+	if (w.hearAsked && w.time - w.hearTime > 0.05) { // by now it is done, so nothing waits for the graphics card
+		GLint pack = 0;
+		glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+		glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, gWxPbo);
+		if (const void* data = glfn.glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY)) {
+			memcpy(map, data, sizeof(map));
+			glfn.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+			w.hearing[1] = w.hearing[0];
+			w.hearKnown = true;
+		}
+		glfn.glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack);
+		w.hearAsked = false;
+	}
+	if (!w.hearKnown || w.time - w.heardTime < 0.05) return;
+	w.heardTime = w.time;
+	const float (&axis)[3][3] = w.hearing[1].axis;
+	float ear[3], all = 0, open = 0, hill = 0, near2 = 0, under = 0;
+	for (int k = 0; k < 3; ++k)
+		ear[k] = axis[k][0] * w.pos[0] + axis[k][1] * w.pos[1] + axis[k][2] * w.pos[2] - w.hearing[1].origin[k];
+	const int ways = 128;
+	const float cell = WX_MAP_R / N, step = 0.5f * cell, reach = 24.0f; // the map holds 32 m each way
+	for (int i = 0; i < ways; ++i) {
+		const float x = cosf(6.2831853f * i / ways), y = sinf(6.2831853f * i / ways);
+		float through = 1.0f;
+		bool inWall = false;
+		for (float r = step; r < reach; r += step) {
+			const int u = (int)floorf((ear[0] + r * (x * axis[0][0] + y * axis[0][1])) / cell) + N / 2;
+			const int v = (int)floorf((ear[1] + r * (x * axis[1][0] + y * axis[1][1])) / cell) + N / 2;
+			if (u < 0 || v < 0 || u >= N || v >= N) break;
+			const float height = 0.5f + (ear[2] + r * (x * axis[2][0] + y * axis[2][1]) - 0.3f) / WX_MAP_SPAN;
+			const int at = v * N + u;
+			const bool roof = map[0][at] < height, covered = map[1][at] < height, wall = map[2][at] < 1.0f;
+			if (wall && !inWall) through *= 0.5f;
+			inWall = wall;
+			const float weight = r / (r * r + 3.0f);
+			all += weight;
+			if (!covered) open += weight * through;
+			else if (!roof) hill += weight * through; // higher ground: open to someone in a valley, closed to one in a cellar
+			if (r < 1.5f) { near2 += r; if (covered) under += r; }
+		}
+	}
+	w.roofed = near2 > 0.0f ? under / near2 : 0.0f;
+	if (all > 0.0f) w.muffled = 1.0f - clampUnit(2.0f * (open + (1.0f - w.roofed) * hill) / all); // half of it all is full: beside a wall
+}
+
+// Over the finished view, with its depth. Called by applyFxaa: unit 7 active with no sampler, tests and blending off, no
+// depth writes, colour only; it leaves unit 7 with the cover map, the program and the vertex array changed.
+static void drawWeather() {
+	Weather& w = gWx;
+	if (!drawCover()) return;
+	hearWeather();
+	glBindTexture(GL_TEXTURE_2D, TEX_ID_COVER);
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_LEQUAL);
+	glDepthRange(w.range[0], w.range[1]);
+	glEnable(GL_BLEND);
+	if (glfn.hasSeparateBlendEq) glfn.glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glViewport(w.vp[0], w.vp[1], w.vp[2], w.vp[3]);
+	glfn.glBindVertexArray(gWxVao);
+	glfn.glUseProgram(gWxProg);
+	const GLint* u = gLocWx;
+	const float* r = w.rot;
+	float view[12] = {}, map[12] = {};
+	for (int k = 0; k < 3; ++k) {
+		const float s = k == 2 ? 2.0f / WX_MAP_SPAN : 1.0f / WX_MAP_R;
+		for (int c = 0; c < 3; ++c) {
+			view[k * 4 + c] = r[c * 3 + k];
+			map[k * 4 + c] = s * w.axis[k][c];
+			map[k * 4 + 3] += s * w.axis[k][c] * w.pos[c];
+		}
+		map[k * 4 + 3] -= s * w.origin[k];
+	}
+	const float proj[4] = { w.proj[0], w.proj[5], w.proj[10], w.proj[14] };
+	glfn.glUniform4fv(u[WX_VIEW], 3, view);
+	glfn.glUniform4fv(u[WX_MAP], 3, map);
+	glfn.glUniform4fv(u[WX_PROJ], 1, proj);
+	glfn.glUniform2f(u[WX_PROJ_OFF], w.proj[8], w.proj[9]);
+	glfn.glUniform2f(u[WX_MAP_METRES], 0.5f * WX_MAP_SPAN, 2.0f * WX_MAP_R / WX_MAP_SIZE);
+	glfn.glUniform3f(u[WX_FALL], w.axis[2][0], w.axis[2][1], w.axis[2][2]);
+	glfn.glUniform1f(u[WX_PIXEL], 1.0f / (w.proj[5] * (float)w.vp[3]));
+	glfn.glUniform1f(u[WX_TIME], (float)fmod(w.time, 3600.0));
+	glfn.glUniform1i(u[WX_COVER], 7);
+	glfn.glUniform1i(u[WX_DEBUG], gWeatherDebug);
+	glfn.glUniform3f(u[WX_RANGE], 0.05f * 2.0f / WX_MAP_SPAN, 0.0f, 0.0f);
+	const float vis = gLastTrsVisDist > 1.0f ? gLastTrsVisDist : 1e6f;
+	glfn.glUniform2f(u[WX_HAZE], gLastTrsVisDist > 1.0f ? gLastTrsHazeDist : 0.5e6f, vis);
+	const double wave = 6.2832 / 45.0;
+	glfn.glUniform3f(u[WX_GUST], (float)wave, (float)(0.6 * wave),
+		(float)fmod(wave * w.pos[0] + 0.6 * wave * w.pos[1] - 1.7 * w.time, 6.283185307));
+	// The drops pass on the light of the sky around them; the fog's colour is that, map by map.
+	const float grey = 0.299f * w.haze[0] + 0.587f * w.haze[1] + 0.114f * w.haze[2];
+	const float tint = w.rain ? 0.5f : 0.9f;
+	float color[4] = { 0, 0, 0, w.rain ? 0.42f : 0.95f };
+	for (int i = 0; i < 3; ++i)
+		color[i] = clampUnit((w.rain ? 1.12f : 1.25f) * (tint * w.haze[i] + (1.0f - tint) * grey) + (w.rain ? 0.07f : 0.1f));
+	glfn.glUniform4fv(u[WX_COLOR], 1, color);
+	// Past the camera while a frame is taken: longer than a real camera's for rain, or it would be a row of dots.
+	const float shutter = w.rain ? 1.0f / 40.0f : 1.0f / 250.0f, longest = w.rain ? 2.5f : 0.7f;
+	float stretch[3], len = 0;
+	for (int i = 0; i < 3; ++i) {
+		stretch[i] = (w.fall[i] - w.share * w.velocity[i]) * shutter;
+		len += stretch[i] * stretch[i];
+	}
+	len = sqrtf(len);
+	const float k = len > longest ? longest / len : 1.0f;
+	glfn.glUniform3f(u[WX_STRETCH], stretch[0] * k, stretch[1] * k, stretch[2] * k);
+	glfn.glUniform1i(u[WX_KIND], w.rain ? 1 : 0);
+	auto shift = [&](double x, double y, double z) {
+		const float at[4] = { (float)(x - floor(x)), (float)(y - floor(y)), (float)(z - floor(z)), (float)fmod(floor(z), 60000.0) };
+		glfn.glUniform4fv(u[WX_SHIFT], 1, at);
+	};
+	const float amount = clampUnit(w.amount) * gWeather;
+	for (int l = 0; l < 4; ++l) {
+		const WxLayer& layer = WX_LAYERS[l];
+		const double* at = w.drift[l];
+		glfn.glUniform1i(u[WX_SEED], l);
+		glfn.glUniform1f(u[WX_BOX], layer.box);
+		shift((at[0] - w.pos[0]) / layer.box, (at[1] - w.pos[1]) / layer.box, (at[2] - w.pos[2]) / layer.box);
+		glDrawArrays(GL_TRIANGLES, 0, 6 * (GLsizei)((float)(w.rain ? layer.rain : layer.snow) * amount));
+	}
+	if (w.rain) {
+		glfn.glUniform1i(u[WX_KIND], 2);
+		glfn.glUniform1i(u[WX_SEED], 9);
+		glfn.glUniform1f(u[WX_BOX], WX_SPLASH_BOX);
+		shift(-w.pos[0] / WX_SPLASH_BOX, -w.pos[1] / WX_SPLASH_BOX, w.time / WX_SPLASH_LIFE);
+		glDrawArrays(GL_TRIANGLES, 0, 6 * (GLsizei)((float)WX_SPLASHES * amount));
+	}
+	glDisable(GL_BLEND);
+	glDisable(GL_DEPTH_TEST);
 }
 
 #ifdef TT_GROUND_BENCH
@@ -6407,7 +6993,7 @@ static const char* kBounceFS =
 #ifdef TT_GPU_TIME
 // Test builds only (build.cmd gputime): the graphics card's own time for one pass, read eight frames late so that
 // nothing waits. Bench collects and prints it.
-static std::vector<double> gGpuMs[3]; // the light bounce with what reflections share, the clean copy, the reflections' own
+static std::vector<double> gGpuMs[4]; // the light bounce with what reflections share, the clean copy, the reflections' own, weather
 template <int K> struct GpuTimer {
 	static const int RING = 8;
 	typedef void(APIENTRY* GenFn)(GLsizei, GLuint*);
@@ -6699,7 +7285,9 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	}
 	const bool bloom = !alone && gBloom > 0.0f && ensureBloom();
 	const bool grade = !alone && gradeActive() && ensureGrade();
-	if (w < 16 || h < 16 || !(bounce || reflect || ao || fxaa || sharpen || shafts || bloom || grade)) return;
+	const bool weather = gWx.pending && !alone && ensureWeather();
+	gWx.pending = false;
+	if (w < 16 || h < 16 || !(bounce || reflect || ao || fxaa || sharpen || shafts || bloom || grade || weather)) return;
 	GLint prevProgram = 0, prevVao = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevSampler = 0;
 	GLint prevReadFbo = 0, prevDrawFbo = 0, prevReadBuf = GL_BACK, prevDrawBuf = GL_BACK;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
@@ -7113,6 +7701,16 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 				if (groundSamplers[i]) glfn.glBindSampler(3 + i, (GLuint)groundSamplers[i]);
 			glDisable(GL_BLEND);
 		}
+	}
+	if (weather) { // after ambient occlusion, which would darken the drops like the wall behind them
+#ifdef TT_GPU_TIME
+		GpuTimer<3> timer;
+#endif
+		glfn.glActiveTexture(GL_TEXTURE7);
+		drawWeather();
+		glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+		glfn.glBindVertexArray(0);
+		glViewport(x, y, w, h);
 	}
 	if (needDepth5) { // the view's depth on unit 5 for the sky test and sun shafts
 		bindSharedDepth(GL_TEXTURE5);
@@ -9798,6 +10396,132 @@ static void* const FX_HOOK_FNS[FX_HOOK_COUNT] = { (void*)hookFxRender<0>, (void*
 	(void*)hookFxRender<2>, (void*)hookFxRender<3>, (void*)hookFxRender<4>, (void*)hookFxRender<5>,
 	(void*)hookFxRender<6> };
 
+// Rain and snow: Snowfall::Image::render, its one draw function. It still runs, for its drops, its sound and its option,
+// but while ours are on its flush is dropped and applyFxaa draws ours (drawWeather). The view is noted here.
+static void** const WEATHER_RENDER_SLOT = (void**)0x0065fa70;
+static void* const WEATHER_RENDER_ORIG = (void*)0x004dac50;
+static const char* const WEATHER_POOL = (const char*)0x007269a0;  // the most drops at +0, those the map wants at +8
+static const bool* const WEATHER_OPTION = (const bool*)0x006d4438; // $pref::weatherPrecipitation
+static void* gOrigWeatherRender = NULL;
+
+static void __fastcall hookWeatherRender(void* self, void* /*edx*/, void* rc) {
+	const char* const surface = rc ? *(const char* const*)rc : NULL;
+	const char* const camera = rc ? *((const char* const*)rc + 1) : NULL;
+	const bool view3D = surface && camera && *(const int*)(camera + 0x04) == 0 &&
+		(*(void* const* const*)surface)[0x144 / 4] == SET_DEPTH_MODE;
+	Weather& w = gWx;
+	bool ours = view3D && gHudHooked && gMode > 0 && gWeather > 0.0f && *WEATHER_OPTION && !gBounceDebug && !gReflectDebug &&
+		ensureGLReady() && ensureWeather();
+	if (ours) {
+		glGetFloatv(GL_PROJECTION_MATRIX, w.proj);
+		glGetIntegerv(GL_VIEWPORT, w.vp);
+		glGetFloatv(GL_DEPTH_RANGE, w.range);
+		ours = w.proj[11] == -1.0f && w.proj[15] == 0.0f && w.proj[5] > 0.0f && w.vp[2] > 0 && w.vp[3] > 0;
+	}
+	gWxSwallow = ours;
+	((TerrainRenderFn)gOrigWeatherRender)(self, rc);
+	gWxSwallow = false;
+	if (!ours) return;
+	// The camera's own matrix at +0x70: flags, then its right, forward and up in the world, then its place.
+	const float* const at = (const float*)(camera + 0x74);
+	for (int c = 0; c < 3; ++c) {
+		w.rot[c * 3] = at[c];
+		w.rot[c * 3 + 1] = at[6 + c];
+		w.rot[c * 3 + 2] = -at[3 + c];
+		w.pos[c] = at[9 + c];
+	}
+	const bool rain = WEATHER_POOL[0x20064] != 0;
+	const int most = *(const int*)WEATHER_POOL, wanted = *(const int*)(WEATHER_POOL + 8);
+	w.rain = rain;
+	w.amount = most > 0 ? (float)wanted / (float)most : 1.0f;
+	memcpy(w.wind, WEATHER_POOL + 0x20058, sizeof(w.wind));
+	for (float& v : w.wind) if (!isfinite(v)) v = 0.0f;
+	memcpy(w.haze, surface + 0x30, sizeof(w.haze));
+	for (float& v : w.haze) v = isfinite(v) ? clampUnit(v) : 0.5f;
+	w.object = (const char*)self - 0x7c;
+	static LARGE_INTEGER last = {}, freq = {};
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+	moveWeather(last.QuadPart ? (float)((double)(now.QuadPart - last.QuadPart) / (double)freq.QuadPart) : 0.0f);
+	last = now;
+	w.pending = true;
+	gWxSeen = 60;
+}
+
+// Weather under a roof. The game asks the Snowfall object about itself in every view (Snowfall::processQuery): there it
+// hides the weather in rooms that cannot see out, but also on some open ledges of buildings, and fades its sound by a step
+// a frame, so in a tenth of a second at 500 frames. We know the roofs, so ours is never hidden and its sound
+// follows what falls around the camera (hearWeather). Rain under a roof has its own sound: rain_indoor.ogg, a loop beside the game's, for which that one
+// fades down. The volumes count downwards: 0 full, 0.069 for each halving, 1 silent.
+typedef bool (__thiscall* WeatherQueryFn)(void* self, int* query);
+typedef const void* const* (__thiscall* SfxFindFn)(void* sfx, int id);
+typedef const void* (__thiscall* StringInsertFn)(void* table, const char* text, int caseSensitive);
+typedef int (__thiscall* SfxPlayFn)(void* sfx, const void* file, float priority, const void* profile);
+typedef int (__thiscall* SfxSelectFn)(void* sfx, int handle);
+typedef void (__thiscall* SfxVolumeFn)(void* sfx, float quieter);
+typedef void (__thiscall* SfxDoFn)(void* sfx);
+static void** const WEATHER_QUERY_SLOT = (void**)0x0065faf8;
+static void* const WEATHER_QUERY_ORIG = (void*)0x004da2d0;
+static const int SFX_RAIN = 0x6ddfe;   // the game's SoundRain
+static void* gOrigWeatherQuery = NULL;
+static const void* gRoofRainFor = NULL; // the Snowfall object that was given its loop, if there is a file for it
+static int gRoofRainSeen = 0;          // frames until it counts as gone
+
+static void* soundManager() {
+	void* const manager = *(void* const*)0x006d4fbc;
+	return manager ? ((void* (__thiscall*)(void*, int))(*(void***)manager)[0x6c / 4])(manager, 0x15) : NULL;
+}
+
+static float quieterBy(float share) { return share > 0.0f ? (std::min)(1.0f, -0.069f * log2f(share)) : 1.0f; }
+
+static void stopRoofRain() {
+	void* const sfx = gRoofRain ? soundManager() : NULL;
+	if (sfx && ((SfxSelectFn)0x00562ba0)(sfx, gRoofRain)) {
+		((SfxDoFn)0x00561d30)(sfx); // stop
+		((SfxDoFn)0x00561df0)(sfx); // release
+	}
+	gRoofRain = 0;
+	gRoofRainFor = NULL;
+	gRoofIn = 0.0f;
+}
+
+static bool __fastcall hookWeatherQuery(void* self, void* /*edx*/, int* query) {
+	const bool view = *query == 0x402;
+	const bool answer = ((WeatherQueryFn)gOrigWeatherQuery)(self, query);
+	const bool ours = *WEATHER_OPTION && gMode > 0 && gWeather > 0.0f && gHudHooked && !gWxFailed;
+	if (view && ours) query[2] = 1; // draw it
+	void* const sfx = view ? soundManager() : NULL;
+	if (!sfx) return answer;
+	const bool rain = ((const char*)self)[0x101] != 0;
+	if (gRoofRainFor != self) {
+		stopRoofRain();
+		gRoofRainFor = self;
+		const void* const* sound = rain ? ((SfxFindFn)0x00562510)(sfx, SFX_RAIN) : NULL;
+		const void* const* like = sound ? ((SfxFindFn)0x00562af0)(sfx, *(const int*)(sound + 1)) : NULL;
+		if (like) {
+			float profile[11]; // the rain's own, but silent: the volumes below count from there
+			memcpy(profile, like, sizeof(profile));
+			profile[2] = 1.0f;
+			gRoofRain = ((SfxPlayFn)0x005633f0)(sfx, ((StringInsertFn)0x00416da0)((void*)0x006ffc9c, "rain_indoor.wav", 0),
+				*(const float*)(sound + 2), profile);
+		}
+	}
+	gRoofRainSeen = 30;
+	if (gRoofRain && !((SfxSelectFn)0x00562ba0)(sfx, gRoofRain)) { // the sound was started anew
+		stopRoofRain();
+		return answer;
+	}
+	static DWORD last = 0;
+	const DWORD now = GetTickCount();
+	gRoofIn += ((ours ? gWx.muffled : 0.0f) - gRoofIn) * (1.0f - expf(-(float)(std::min)(now - last, (DWORD)100) / 400.0f)); // evens out jumps
+	last = now;
+	if (gRoofRain) ((SfxVolumeFn)0x00561e70)(sfx, (ours ? quieterBy(sqrtf(gRoofIn)) : 1.0f) - 1.0f);
+	// The game's own goes on from what stands here, 0.01 at most in its next frame; 0.35 is what it uses in a closed room.
+	if (ours) ((float*)self)[0x74 / 4] = (std::min)(0.35f, quieterBy(sqrtf(1.0f - gRoofIn)));
+	return answer;
+}
+
 // The engine's math object (0x006d5bf8 points to it; one class per CPU type) has at vtable +4 the step that keeps a
 // mesh's faces turned towards the camera: TS::CelAnimMesh::render (0x00586500) calls it before each flush with the whole
 // mesh in object space. It returns the number of corners kept and lists their vertex numbers. The engine's own result
@@ -9831,8 +10555,8 @@ static int __fastcall hookCullFaces(void* self, void* edx, int faces, const floa
 // per-vertex haze amounts (1 = none). Its layer count and haze test are repeated here exactly.
 static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int* idx, int* verts, int* normals,
 	int* uvs, int* colors, int* haze, int arrays) {
-	if (gOwnDraw) { // not drawn; the flush would also have dropped a used-up environment map
-		noteCaster(verts);
+	if (gOwnDraw || gWxSwallow) { // not drawn; the flush would also have dropped a used-up environment map
+		if (gOwnDraw) noteCaster(verts);
 		int* const tex = (int*)((char*)self + 0x244);
 		if (*tex == *(const int*)((const char*)self + 0x180)) *tex = -1;
 		return;
@@ -9958,12 +10682,13 @@ static void discardPostView() {
 	gBounceView = gBounceClean = false;
 	gGroundDrop = 0;
 	gBldMaskFrame = 0;
+	gWx.pending = false;
 	endSunView();
 }
 
 static void postBeforeHud(const void* ctl) {
 	resetSoftFxView();
-	const bool wantPost = (gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f || gBloom > 0.0f ||
+	const bool wantPost = (gWx.pending || gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f || gBloom > 0.0f ||
 		gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive() || bounceWanted() || reflectWanted()) && gMode > 0;
 	// ensureGLReady also detects a reused context handle and lost objects, so a HUD-first frame (indoors,
 	// or right after Alt-Tab) rebuilds here instead of waiting for the terrain pass to restore post (M8).
@@ -10036,7 +10761,7 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	resetSoftFxView(); // identical viewport and projection can still be a different camera
 	// renderTerrainPass may return before reading this view's visibility and haze.
 	gLastTrsVisDist = gLastTrsHazeDist = 0.0f;
-	if (gMode > 0 && (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f))
+	if (gMode > 0 && (gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f || weatherWanted()))
 		captureAoView(); // sky test & sun shafts
 	captureBounceView("terrain");
 	if (rc && self) {
@@ -10984,6 +11709,25 @@ static const char* __cdecl cmdSetSoftParticles(void*, int, int argc, const char*
 	return "True";
 }
 
+static const char* __cdecl cmdSetWeather(void*, int, int argc, const char** argv) {
+	float v = 0.0f;
+	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
+	gWeather = (std::max)(0.0f, (std::min)(v, 2.0f));
+	char text[48];
+	if (gWeather > 0.0f) snprintf(text, sizeof(text), "%ld%%", lroundf(gWeather * 100.0f));
+	else snprintf(text, sizeof(text), "the game's own");
+	print("TangerineTrees: rain and snow = %s", text);
+	return "True";
+}
+
+static const char* __cdecl cmdSetWeatherDebug(void*, int, int argc, const char** argv) {
+	int v = 0;
+	if (argc < 2 || !parseStrictInt(argv[1], v)) return "False";
+	gWeatherDebug = v == 1 ? 1 : 0;
+	print("TangerineTrees: weather debug %s", gWeatherDebug ? "on: what roofs stop is red" : "off");
+	return "True";
+}
+
 static const char* __cdecl cmdSetSunShafts(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
@@ -11120,7 +11864,7 @@ static void tickBench() {
 			for (double ms : all) sum += ms;
 			std::sort(all.begin(), all.end());
 			snprintf(line, sizeof(line), "TangerineTrees GPU [%s | N=%d]: %s avg=%.3fms P50=%.3fms P95=%.3fms max=%.3fms",
-				gBench.label.c_str(), (int)all.size(), &all == gGpuMs ? "light bounce" : &all == gGpuMs + 1 ? "clean copy" : "reflections", sum / (double)all.size(),
+				gBench.label.c_str(), (int)all.size(), &all == gGpuMs ? "light bounce" : &all == gGpuMs + 1 ? "clean copy" : &all == gGpuMs + 2 ? "reflections" : "weather", sum / (double)all.size(),
 				percentileOf(all, 0.50), percentileOf(all, 0.95), all.back());
 			print("%s", line);
 		}
@@ -11384,12 +12128,13 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "shaperim") v = gShapeRim;
 	else if (key == "softparticles") v = gSoftParticles;
 	else if (key == "sunshafts") v = gSunShafts;
+	else if (key == "weather") v = gWeather;
 	else {
 		print("TangerineTrees::Get(enabled | preset | presetname | presetcount | aniso | detail | normals | lighting | "
 			"occlusion | skyblend | atmofog | mist | fxaa | sharpen | bloom | bloomdebug | antitile | terraindrop | facets | "
 			"edges | polygrid | picmip | saturation | shadowlift | skyambient | worldhaze | skyclamp | buildings | "
 			"buildingrelief | buildingglow | buildingshine | buildinglamps | buildingnormals | buildingdetail | buildingdebug | "
-			"shapelight | shapeskyfill | shapespec | shaperim | softparticles | sunshafts | bounce | bouncedebug | reflect | reflectdebug)");
+			"shapelight | shapeskyfill | shapespec | shaperim | softparticles | sunshafts | weather | bounce | bouncedebug | reflect | reflectdebug)");
 		return "";
 	}
 	snprintf(result, sizeof(result), "%g", v);
@@ -11466,6 +12211,7 @@ static void resetToDefaults() {
 	gShapeRim = 0.0f;
 	gSoftParticles = 0.75f;
 	gSunShafts = 0.25f;
+	gWeather = 0.5f;
 	gCustomSunDirSet = false;
 	gHillShadowSunDirty = true;
 	applyPresetInternal(0, false, false);
@@ -11596,6 +12342,7 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("shaperim", gShapeRim, 0.0f, 1.0f);
 	tryFloat("softparticles", gSoftParticles, 0.0f, 3.0f);
 	tryFloat("sunshafts", gSunShafts, 0.0f, 1.0f);
+	tryFloat("weather", gWeather, 0.0f, 2.0f);
 
 	auto itSun = kv.find("sundir");
 	if (itSun != kv.end()) {
@@ -11713,6 +12460,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (gShapeRim > 0.0f) fprintf(fp, "ShapeRim=%.6g\n", gShapeRim);
 	if (gSoftParticles != 0.75f) fprintf(fp, "SoftParticles=%.6g\n", gSoftParticles);
 	if (gSunShafts != 0.25f) fprintf(fp, "SunShafts=%.6g\n", gSunShafts);
+	if (gWeather != 0.5f) fprintf(fp, "Weather=%.6g\n", gWeather);
 	if (gCustomSunDirSet)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
 	fclose(fp);
@@ -11872,6 +12620,13 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	else
 		snprintf(line, sizeof(line), "  Sun shafts: %.2f | skipped (%s)", gSunShafts, gShaftsLastSkip);
 	print("%s", line);
+	snprintf(line, sizeof(line), "  Weather: %.2f | %s | %.0f%% of the most drops, wind %.1f %.1f, falling %.1f %.1f %.1f, camera %.0f m/s | roofs %s, %u buildings, %s | roof overhead %.2f, muffled %.2f, indoor sound %s",
+		gWeather, gWxFailed ? "failed" : gWeather <= 0.0f ? "the game's own" : !gWxSeen ? "none in view" : gWx.rain ? "rain" : "snow",
+		100.0f * gWx.amount, gWx.wind[0], gWx.wind[1], gWx.fall[0], gWx.fall[1], gWx.fall[2],
+		sqrtf(gWx.velocity[0] * gWx.velocity[0] + gWx.velocity[1] * gWx.velocity[1] + gWx.velocity[2] * gWx.velocity[2]),
+		gWx.cover ? "known" : "unknown",
+		gWx.buildings, gWx.ground ? "ground" : "no ground", gWx.roofed, gWx.muffled, gRoofRain ? "playing" : "none");
+	print("%s", line);
 	snprintf(line, sizeof(line), "  Light bounce: %.2f | %s | view from %s | %u solid before the first see-through; %u see-through, %u solid after",
 		gBounce, gBounceLast.ran ? "active" : !bounceWanted() ? "off" : "no view", gBounceLast.from, gBounceLast.solid[0],
 		gBounceLast.clear[0] + gBounceLast.clear[1], gBounceLast.solid[1]);
@@ -11971,6 +12726,8 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetShapeRim", cmdSetShapeRim, 0);
 	addCommand(console, 0, "TangerineTrees::SetSoftParticles", cmdSetSoftParticles, 0);
 	addCommand(console, 0, "TangerineTrees::SetSunShafts", cmdSetSunShafts, 0);
+	addCommand(console, 0, "TangerineTrees::SetWeather", cmdSetWeather, 0);
+	addCommand(console, 0, "TangerineTrees::SetWeatherDebug", cmdSetWeatherDebug, 0);
 	addCommand(console, 0, "TangerineTrees::Reload", cmdReload, 0);
 	addCommand(console, 0, "TangerineTrees::DumpMaterials", cmdDumpMaterials, 0);
 	addCommand(console, 0, "TangerineTrees::Info", cmdInfo, 0);
@@ -12075,7 +12832,17 @@ static void setup() {
 	}
 	gBldDetailPatched = patchDetailCall();
 	if (!gBldDetailPatched) warn("TangerineTrees: building detail range unavailable on this Tribes.exe.");
-	if (!patchTsHudCall()) warn("TangerineTrees: FXAA unavailable on this Tribes.exe.");
+	gHudHooked = patchTsHudCall();
+	if (!gHudHooked) warn("TangerineTrees: FXAA unavailable on this Tribes.exe.");
+	static const BYTE weatherFn[8] = { 0x83, 0xec, 0x38, 0x53, 0x8b, 0x5c, 0x24, 0x40 };
+	if (!gHudHooked || !gOrigSurfaceFlush || !isReadableMemoryRange(WEATHER_RENDER_SLOT, sizeof(void*)) ||
+		*WEATHER_RENDER_SLOT != WEATHER_RENDER_ORIG || memcmp(WEATHER_RENDER_ORIG, weatherFn, 8) != 0 ||
+		installHook(WEATHER_RENDER_SLOT, (void*)hookWeatherRender, gOrigWeatherRender) == HookFailed)
+		warn("TangerineTrees: rain and snow unavailable on this Tribes.exe; weather draws stock.");
+	static const BYTE queryFn[8] = { 0x8b, 0x44, 0x24, 0x04, 0x83, 0xec, 0x08, 0x81 };
+	if (gOrigWeatherRender && isReadableMemoryRange(WEATHER_QUERY_SLOT, sizeof(void*)) && *WEATHER_QUERY_SLOT == WEATHER_QUERY_ORIG &&
+		memcmp(WEATHER_QUERY_ORIG, queryFn, 8) == 0)
+		installHook(WEATHER_QUERY_SLOT, (void*)hookWeatherQuery, gOrigWeatherQuery);
 	// Building remaster: the texture cache's flush (generation counter, name count) and bind (Surface+0x2e4).
 	static const BYTE flushFn[13] = { 0x83, 0x05, 0x54, 0x73, 0x6c, 0x00, 0x01, 0x56, 0x8b, 0xf1, 0x8b, 0x46, 0x08 };
 	static const BYTE bindFn[13] = { 0x53, 0x55, 0x8b, 0x6c, 0x24, 0x0c, 0x56, 0x8b, 0xb5, 0xe4, 0x02, 0x00, 0x00 };
@@ -12113,6 +12880,8 @@ static void __stdcall onFrame() {
 	gWallBloomMost = wallBloomMost(getVariable("ServerMission"));
 	gBackdrop = BackdropPending;
 	resetSoftFxView();
+	if (gWxSeen > 0) --gWxSeen;
+	if (gRoofRainFor && --gRoofRainSeen <= 0) stopRoofRain(); // the map is over
 	discardPostView(); // some frames never render a HUD
 }
 
