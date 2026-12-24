@@ -2672,7 +2672,7 @@ static const char* BLD_LIGHT_SRC =
 "    vec3 R = reflect(-V, nb);\n"
 "    vec3 Fv = F0 + (1.0 - F0) * pow(1.0 - max(dot(nb, V), 0.0), 5.0);\n"
 "    vec3 sky = textureLod(uSkyTex, vec2(0.5, 0.84), 6.0).rgb;\n"
-"    s += step(0.001, uSkyWeight) * metal * (1.0 - rough) * smoothstep(-0.2, 0.4, dot(R, uUpEye)) * Fv * sky * light;\n"
+"    s += metal * (1.0 - rough) * smoothstep(-0.2, 0.4, dot(R, uUpEye)) * Fv * sky * light;\n" // no fresh sky: black
 "    return min(uShine * s, vec3(1.0));\n"
 "}\n";
 
@@ -5122,7 +5122,7 @@ static void drawBackdrop(const char* camera) {
 	float camFwdZ = *(const float*)(camera + 0x74 + 5 * sizeof(float));
 	if (!isfinite(camFwdZ)) camFwdZ = 0.0f;
 	captureSkySnapshot((std::max)(-1.0f, (std::min)(1.0f, camFwdZ)), camera);
-	if (gSkyBlend > 0.001f && gHasSkyTex) drawMist();
+	if (gSkyBlend > 0.001f && gHasSkyTex && gHasTileArray) drawMist(); // before the ground's tiles: the last map's bank
 }
 
 // ---------------------------------------------------------------------------------------
@@ -5793,6 +5793,19 @@ static void captureAoIndoor() {
 	captureAoView();
 	gAoIndoor = gAoProjValid;
 	gAoProjValid = false;
+}
+
+// Where the camera is and looks, from the world view matrix that is current when terrain or a building is about to be
+// drawn. Deep inside a base only buildings are, and without this the walls' sun relief and the sky's light on players
+// would go stale and switch off there.
+static void captureCamera() {
+	float m[16];
+	glGetFloatv(GL_MODELVIEW_MATRIX, m);
+	for (int c = 0; c < 3; ++c)
+		for (int i = 0; i < 3; ++i) gViewRot[c * 3 + i] = m[c * 4 + i];
+	for (int c = 0; c < 3; ++c) gViewPos[c] = -(m[c * 4] * m[12] + m[c * 4 + 1] * m[13] + m[c * 4 + 2] * m[14]);
+	if (gSkySnapFreq.QuadPart == 0) QueryPerformanceFrequency(&gSkySnapFreq); // a map can start where no terrain is drawn
+	QueryPerformanceCounter(&gViewTick);
 }
 
 // While contact shadows or reflections are on, a building (and terrain, with SetContactMask(2)) sets stencil bit 0x80 where it passes
@@ -9024,7 +9037,7 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
 	glfn.glActiveTexture(GL_TEXTURE6);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &st.tex6);
-	glBindTexture(GL_TEXTURE_2D, !(sky || bindSkyRefl) ? 0 : gSceneValid ? TEX_ID_SCENE : gSkyTex);
+	glBindTexture(GL_TEXTURE_2D, !(sky || bindSkyRefl || (relief && !shape && skyFresh)) ? 0 : gSceneValid ? TEX_ID_SCENE : gSkyTex);
 	if (glfn.hasSamplers) {
 		glGetIntegerv(GL_SAMPLER_BINDING, &st.sampler6);
 		if (st.sampler6) glfn.glBindSampler(6, 0);
@@ -10485,7 +10498,7 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	gAtSeed = (float)(((uintptr_t)self >> 4) % 1021); // each building keeps its render image while it exists
 	// With the camera inside a building the engine draws that building before the terrain, so the sky has to be
 	// sampled and the haze bank drawn here: at the terrain it would be painted over the walls.
-	if (self && rc && gBackdrop == BackdropPending && gMode == 5 && gHasTileArray && gSkyBlend > 0.001f) {
+	if (self && rc && gBackdrop == BackdropPending && gMode == 5 && gSkyBlend > 0.001f) {
 		const char* surface = *(const char* const*)rc;
 		const char* camera = *((const char* const*)rc + 1);
 		if (surface && camera && *(const int*)(camera + 0x04) == 0 &&
@@ -10495,6 +10508,11 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 			gBackdrop = BackdropDone;
 		}
 	}
+	const char* maskSurface = rc ? *(const char* const*)rc : NULL;
+	const char* maskCamera = rc ? *((const char* const*)rc + 1) : NULL;
+	const bool view3D = maskSurface && maskCamera && *(const int*)(maskCamera + 0x04) == 0 &&
+		(*(void* const* const*)maskSurface)[0x144 / 4] == SET_DEPTH_MODE;
+	if (view3D && gMode > 0) captureCamera(); // before beginStructureFog lights the relief with it
 	// gHasLastWrittenWorldHaze: the Mode 5 world haze sync (SetWorldHaze) is live right now.
 	const bool fogSync = gWorldHazeSync && gHasLastWrittenWorldHaze && !gSkyClamp;
 	const bool relief = gBldReliefTex && !gBldSwaps.empty();
@@ -10510,10 +10528,6 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 			beginStructureFog(surface, st, fogSync, relief);
 	}
 	++gStructDraws[active ? 1 : 0];
-	const char* maskSurface = rc ? *(const char* const*)rc : NULL;
-	const char* maskCamera = rc ? *((const char* const*)rc + 1) : NULL;
-	const bool view3D = maskSurface && maskCamera && *(const int*)(maskCamera + 0x04) == 0 &&
-		(*(void* const* const*)maskSurface)[0x144 / 4] == SET_DEPTH_MODE;
 	if (view3D) {
 		captureBounceView("building");
 		if (gMode > 0) captureAoIndoor();
@@ -11142,15 +11156,10 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	}
 
 	if (gMode > 0 && rc && self) { // the camera's own matrix: building relief, contact shadows, sun shafts
-		float m[16];
-		glGetFloatv(GL_MODELVIEW_MATRIX, m);
+		captureCamera();
 #ifdef TT_GROUND_BENCH
-		memcpy(groundMatrix, m, sizeof(m));
+		glGetFloatv(GL_MODELVIEW_MATRIX, groundMatrix);
 #endif
-		for (int c = 0; c < 3; ++c)
-			for (int i = 0; i < 3; ++i) gViewRot[c * 3 + i] = m[c * 4 + i];
-		for (int c = 0; c < 3; ++c) gViewPos[c] = -(m[c * 4] * m[12] + m[c * 4 + 1] * m[13] + m[c * 4 + 2] * m[14]);
-		QueryPerformanceCounter(&gViewTick);
 		// SimTerrain::RenderImage +0x18 is its SimTerrain (constructor, 0x005352f0).
 		const char* const owner = (const char*)self + 0x18;
 		gSunWorld = isReadableMemoryRange(owner, sizeof(void*)) ? *(const char* const*)owner : NULL;
