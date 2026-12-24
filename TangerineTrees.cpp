@@ -2499,7 +2499,7 @@ static const char* STRUCT_FRAG_SRC =
 "uniform float uShine;\n"          // 0 = no shine
 "uniform float uBloomOut;\n"       // marks written in alpha: 1 glow cores for the bloom pass, 2 metal for reflections, 3 both
 "uniform float uLamps;\n"          // 1: highlights from the lamp the lightmap brightens towards, where the sun does not reach
-"uniform vec4 uMat[64];\n"         // per relief layer (4 a vec4): metal * 16 + roughness, 0..15 each; 0 = none
+"uniform vec4 uMat[64];\n"         // per relief layer (4 a vec4): metal * 16 + roughness, 0..15 each; 0 = none (more above it, see `item`)
 "uniform vec3 uHazeColor;\n"
 "uniform float uSkyWeight;\n"
 "uniform vec3 uSkySunMul;\n"
@@ -2701,7 +2701,13 @@ static const char* STRUCT_MAIN_SRC =
 "    if (swapped && uReliefStrength + uGlowStrength > 0.0) r = texture(uRelief, vec3(vBaseUv, layer));\n"
 "    for (int i = 0; i < uAtCount && swapped; i++)\n"
 "        if (uAtKey[i].x == layer) { antiTile(i, layer, base, r, dx, dy, wx, wy); break; }\n"
-"    vec4 col = vec4(base.rgb * litDiff, base.a * light.a);\n"
+     // What materials.csv and bloom.csv say of this texture. 65536 on top: it has a glass mask, kept where the glow's halo
+     // would be. Its glass takes no highlight (a guessed lamp was a pale blob on a black pane), only the reflections.
+"    float item = swapped && layer < 253.5 ? uMat[int(layer) >> 2][int(layer) & 3] : 0.0;\n"
+"    bool glass = item > 65535.5 && r.b > 0.5;\n"
+"    if (item > 65535.5) { item -= 65536.0; r.b = 0.0; }\n"
+     // The relief layer in alpha must not stay in the picture: the reflections would read it as metal or glass.
+"    vec4 col = vec4(base.rgb * litDiff, swapped ? light.a : base.a * light.a);\n"
 "    if (uReliefStrength + uGlowStrength > 0.0 && swapped) {\n"
 "        vec2 g = r.rg * 2.0 - 1.0;\n"
 "        // Glow core: the painted light at full brightness, keeping the lightmap's colour (white diffusers are\n"
@@ -2716,8 +2722,7 @@ static const char* STRUCT_MAIN_SRC =
 "        shade = clamp(faced ? sunShade(N, nb, lmax) : uSunOn > 0.5 ? 1.0 : 1.0 + uReliefStrength * 0.7071 * (g.x + g.y),\n"
 "            0.5, 1.5);\n"
 "        lit *= shade;\n"
-"        int li = int(layer);\n"
-"        float code = li < 254 ? mod(uMat[li >> 2][li & 3], 256.0) : 0.0;\n"
+"        float code = glass ? 0.0 : mod(item, 256.0);\n"
 "        if (faced && code > 0.5 && uShine > 0.0) glint = shine(code, base.rgb, litDiff, lmax, N, nb);\n"
 // Lamps: the lightmap holds no light direction, but it brightens towards its lamp. Its brightness one texel either
 // side, along the lightmap's u and v, gives the relative change per texel, turned into a direction along the wall;
@@ -2786,11 +2791,11 @@ static const char* STRUCT_MAIN_SRC =
      // Bloom mark: a glow core leaves alpha below 0.7 (0 at full glow) for the post pass. Nothing else in the frame
      // writes alpha that low: blending over an opaque frame leaves at least 0.75.
      // bloom.csv scales a texture's mark: uMat carries (1 - strength) * 100 above its material code (x256).
-"    int bli = int(layer);\n"
-"    float bloomK = swapped && bli < 254 ? 1.0 - floor(uMat[bli >> 2][bli & 3] / 256.0) / 100.0 : 1.0;\n"
-     // Metal for the reflections: alpha 235 + roughness (0..15), read only on pixels the stencil says are building.
-"    float metalCode = swapped && bli < 254 ? mod(uMat[bli >> 2][bli & 3], 256.0) : 0.0;\n"
-"    if (uBloomOut > 1.5 && metalCode > 127.5 && white < 0.3) fragColor.a = (235.0 + mod(metalCode, 16.0)) / 255.0;\n"
+"    float bloomK = 1.0 - floor(item / 256.0) / 100.0;\n"
+     // For the reflections: alpha 235 + roughness (0..15) for metal, 251 for glass, read only on pixels the stencil says
+     // are building.
+"    float metalCode = mod(item, 256.0);\n"
+"    if (uBloomOut > 1.5 && (glass || metalCode > 127.5) && white < 0.3) fragColor.a = (glass ? 251.0 : 235.0 + mod(metalCode, 16.0)) / 255.0;\n"
 "    if (mod(uBloomOut, 2.0) > 0.5 && r.a * vis * bloomK > 0.004) fragColor.a = 0.7 * (1.0 - r.a * vis * bloomK);\n"
 "    if (uBldDebug > 2.5)\n"
 "        fragColor.rgb = glint;\n"
@@ -6972,6 +6977,8 @@ static bool ensureAo() {
 // smooth that (it is what makes the metal look brushed) while the texture's own detail stays sharp. A ray that leaves the
 // screen, goes behind something or turns back to the camera fades to no change. Mode 7 adds it to the view, never above
 // 1.4 times the pixel's own brightness, so dark places stay dark; mode 8 shows it alone.
+// Glass (alpha 251, from name_glass.png) reflects as glass does: untinted, 4% head on and more at a glancing angle, on top
+// of its own colour. It is near black, so neither metal's tint nor its 1.4 fits; a dark room still gives it nothing to add.
 static const char* kBounceFS =
 "#version 330 compatibility\n"
 "uniform sampler2D uTex;\n"   // 0, 4, 5: the view; 1: mode 0's result, as 2 and 3 through uSrc
@@ -7009,8 +7016,9 @@ static const char* kBounceFS =
 "    vec3 over = abs(texelFetch(uTex, p, 0).rgb - solidAt(p).rgb);\n"
 "    return 1.0 - smoothstep(0.02, 0.2, max(over.r, max(over.g, over.b)));\n"
 "}\n"
-"float smoothness(ivec2 p) {\n" // of metal, 0 elsewhere
+"float smoothness(ivec2 p) {\n" // of metal, 2 for glass, 0 elsewhere
 "    float code = floor(solidAt(p).a * 255.0 + 0.5) - 235.0;\n"
+"    if (code == 16.0) return (texelFetch(uMask, p, 0).r & 128u) == 0u ? 0.0 : 2.0;\n"
 "    return code < 0.0 || code > 15.0 || (texelFetch(uMask, p, 0).r & 128u) == 0u ? 0.0 : 1.0 - code / 15.0;\n"
 "}\n"
          // What a colour is multiplied by to take on the hue `by`: up to that hue, not past it. Gold lit by gold stays gold.
@@ -7061,7 +7069,8 @@ static const char* kBounceFS =
 "        vec3 c = cross(slope(q, P, ivec2(1, 0)), slope(q, P, ivec2(0, 1)));\n"
 "        float cc = dot(c, c);\n"
 "        vec3 N = cc > 1e-24 ? c * inversesqrt(cc) : vec3(0.0, 0.0, 1.0);\n"
-"        fragColor = vec4((dot(N, P) > 0.0 ? -N : N) * 0.5 + 0.5, uMetal != 0 ? smoothness(q) * bare(q) : 0.0);\n"
+"        float s = uMetal != 0 ? smoothness(q) : 0.0;\n"
+"        fragColor = vec4((dot(N, P) > 0.0 ? -N : N) * 0.5 + 0.5, s > 1.0 ? 1.0 + bare(q) : s * bare(q));\n" // above 1: glass
 "    } else if (uMode == 6) {\n"
 "        ivec2 size = textureSize(uSrc, 0);\n"
 "        vec4 c = texelFetch(uSrc, p, 0), n = texelFetch(uAux, p, 0);\n"
@@ -7110,7 +7119,13 @@ static const char* kBounceFS =
 "                    float w = away * smoothstep(0.05, 0.25, faces) * (1.0 - smoothstep(0.5 * thick, thick, gap));\n"
 "                    w *= smoothstep(0.0, 0.15 * float(size.y), min(edge.x, edge.y));\n" // leaving the screen fades out, not off
 "                    w *= 1.0 - smoothstep(0.5, 1.0, length(posAt(vec2(q) * 2.0 + 1.0, hit.a) - P) / reach);\n"
-"                    w *= n.a * mix(0.6, 1.0, pow(1.0 - clamp(-dot(N, V), 0.0, 1.0), 3.0));\n"
+"                    float graze = 1.0 - clamp(-dot(N, V), 0.0, 1.0);\n"
+"                    if (n.a >= 1.0) {\n" // glass (exactly 1 behind smoke, metal stays below): light adds up as light, so in the squares of the picture's values
+"                        float f = (0.04 + 0.96 * pow(graze, 5.0)) * min(w * (n.a - 1.0) * uStrength, 1.0);\n"
+"                        fragColor.rgb = sqrt(c.rgb * c.rgb * (1.0 - f) + hit.rgb * hit.rgb * f) - c.rgb;\n"
+"                        return;\n"
+"                    }\n"
+"                    w *= n.a * mix(0.6, 1.0, pow(graze, 3.0));\n"
 "                    float own = max(dot(c.rgb, LUMA), 1e-4);\n"
 "                    vec3 hue = tint(c.rgb / own, hit.rgb) * own / max(max(c.r, max(c.g, c.b)), 0.02);\n" // metal colours what it reflects
 "                    fragColor.rgb = (hit.rgb * hue - c.rgb) * min(w * uStrength, 0.9);\n"
@@ -7125,10 +7140,11 @@ static const char* kBounceFS =
 "        vec3 view = texelFetch(uTex, p, 0).rgb;\n"
 "        fragColor = vec4(uMode == 8 ? vec3(0.0) : view, 1.0);\n"
 "        float d = depthAt(p), dist = distOf(d);\n"
-"        if (d >= 1.0 || dist >= uFade.y || smoothness(p) <= 0.0) return;\n"
+"        float s = smoothness(p);\n"
+"        if (d >= 1.0 || dist >= uFade.y || s <= 0.0) return;\n"
 "        vec3 more = smoothed(p, dist).rgb * (1.0 - smoothstep(uFade.x, uFade.y, dist));\n"
 "        vec3 o = max(view + more, vec3(0.0));\n"
-"        o *= min(1.0, 1.4 * dot(view, LUMA) / max(dot(o, LUMA), 1e-5));\n"
+"        if (s < 1.5) o *= min(1.0, 1.4 * dot(view, LUMA) / max(dot(o, LUMA), 1e-5));\n"
 "        fragColor.rgb = uMode == 8 ? abs(o - view) * 2.0 : o;\n"
 "    } else if (uMode == 2) {\n"
 "        ivec2 size = textureSize(uSrc, 0);\n"
@@ -9315,6 +9331,7 @@ struct BldMaster {
 	int layer = -1;                         // its layer in TEX_ID_BLDRELIEF
 	bool glow = false;                      // relief BA hold a glow mask
 	bool glowWhole = false;                 // the mask covers the whole texture (a screen): models bloom it too
+	bool glass = false;                     // relief B holds a glass mask (name_glass.png)
 	bool antiTile = false;                  // listed in antitile.csv: frame x, y, lock x, y, turns in at
 	float at[5] = {};
 	uint8_t mat = 0;                        // materials.csv: metal * 16 + roughness, each 0..15 (0 = not listed)
@@ -9754,6 +9771,15 @@ static void addBuildingGlow(const uint8_t* mask, int w, int h, BldMaster& m) {
 	m.glowWhole = sum >= 0.9 * 255.0 * core.size();
 }
 
+// name_glass.png (white where the texture is glass): B = the mask, in the halo's place, so a texture with a glow mask has
+// none. Only these pixels reflect as glass; the frame around them keeps its materials.csv row, if any.
+static void addBuildingGlass(const uint8_t* mask, int w, int h, BldMaster& m) {
+	std::vector<float> glass;
+	resampleLuma(mask, w, h, glass);
+	for (size_t i = 0; i < glass.size(); ++i) m.relief[i * 4 + 2] = (uint8_t)lroundf((std::min)(255.0f, glass[i]));
+	m.glass = true;
+}
+
 // One BLD_RELIEF layer per decoded master in TEX_ID_BLDRELIEF. Gives each newly decoded master a layer and uploads
 // it; the array is reallocated (doubling, at most 254 layers) when it is full, after a context loss and at first use.
 // A master keeps its layer while decoded: the swapped texture's alpha names it.
@@ -9928,6 +9954,8 @@ static DWORD WINAPI buildingDecodeWorker(LPVOID param) {
 			CachedImage glow;
 			if (!m.clear && decodeImageRgbaWic(wic, job->dir + "\\" + m.name + "_glow.png", glow) && glow.w > 0 && glow.h > 0)
 				addBuildingGlow(glow.rgba.data(), glow.w, glow.h, m);
+			else if (!m.clear && decodeImageRgbaWic(wic, job->dir + "\\" + m.name + "_glass.png", glow) && glow.w > 0 && glow.h > 0)
+				addBuildingGlass(glow.rgba.data(), glow.w, glow.h, m);
 			job->ok[k] = 1;
 		} catch (...) {
 			m = BldMaster();
@@ -9968,7 +9996,7 @@ static void evictBuildingMasters() {
 		std::vector<uint8_t>().swap(m.relief);
 		if (m.layer >= 0) gBldFreeLayers.push_back(m.layer);
 		m.layer = -1;
-		m.glow = m.glowWhole = false;
+		m.glow = m.glowWhole = m.glass = false;
 	}
 }
 
@@ -9986,6 +10014,7 @@ static void pumpBuildingDecode() {
 			m.relief.swap(d.relief);
 			m.glow = d.glow;
 			m.glowWhole = d.glowWhole;
+			m.glass = d.glass;
 			dropBuildingMips(gBldDecode->idx[k]); // the map changed while it was decoded: nothing waits for it
 		}
 		delete gBldDecode;
@@ -10155,7 +10184,7 @@ static void tickBuildings() {
 	{ // each relief layer's material, uploaded to the shader only when it changes
 		float codes[256] = {};
 		for (const BldMaster& m : gBldMasters)
-			if (m.layer >= 0 && m.layer < 256) codes[m.layer] = (float)m.mat + 256.0f * m.bloomDim;
+			if (m.layer >= 0 && m.layer < 256) codes[m.layer] = (float)m.mat + 256.0f * m.bloomDim + (m.glass ? 65536.0f : 0.0f);
 		if (memcmp(codes, gMatCode, sizeof(codes))) { memcpy(gMatCode, codes, sizeof(codes)); ++gMatVersion; }
 	}
 	const GLuint* names = NULL;
