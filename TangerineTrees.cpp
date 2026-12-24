@@ -2507,7 +2507,7 @@ static const char* BLD_LIGHT_SRC =
 "    vec3 R = reflect(-V, nb);\n"
 "    vec3 Fv = F0 + (1.0 - F0) * pow(1.0 - max(dot(nb, V), 0.0), 5.0);\n"
 "    vec3 sky = textureLod(uSkyTex, vec2(0.5, 0.84), 6.0).rgb;\n"
-"    s += step(0.001, uSkyWeight) * metal * (1.0 - rough) * smoothstep(-0.2, 0.4, dot(R, uUpEye)) * Fv * sky * light;\n"
+"    s += metal * (1.0 - rough) * smoothstep(-0.2, 0.4, dot(R, uUpEye)) * Fv * sky * light;\n" // no fresh sky: black
 "    return min(uShine * s, vec3(1.0));\n"
 "}\n";
 
@@ -4869,7 +4869,7 @@ static void drawBackdrop(const char* camera) {
 	float camFwdZ = *(const float*)(camera + 0x74 + 5 * sizeof(float));
 	if (!isfinite(camFwdZ)) camFwdZ = 0.0f;
 	captureSkySnapshot((std::max)(-1.0f, (std::min)(1.0f, camFwdZ)), camera);
-	if (gSkyBlend > 0.001f && gHasSkyTex) drawMist();
+	if (gSkyBlend > 0.001f && gHasSkyTex && gHasTileArray) drawMist(); // before the ground's tiles: the last map's bank
 }
 
 // ---------------------------------------------------------------------------------------
@@ -5551,6 +5551,7 @@ static void captureCamera() {
 	for (int c = 0; c < 3; ++c)
 		for (int i = 0; i < 3; ++i) gViewRot[c * 3 + i] = m[c * 4 + i];
 	for (int c = 0; c < 3; ++c) gViewPos[c] = -(m[c * 4] * m[12] + m[c * 4 + 1] * m[13] + m[c * 4 + 2] * m[14]);
+	if (gSkySnapFreq.QuadPart == 0) QueryPerformanceFrequency(&gSkySnapFreq); // a map can start where no terrain is drawn
 	QueryPerformanceCounter(&gViewTick);
 }
 
@@ -8120,7 +8121,7 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
 	glfn.glActiveTexture(GL_TEXTURE6);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &st.tex6);
-	glBindTexture(GL_TEXTURE_2D, !(sky || bindSkyRefl) ? 0 : gSceneValid ? TEX_ID_SCENE : gSkyTex);
+	glBindTexture(GL_TEXTURE_2D, !(sky || bindSkyRefl || (relief && !shape && skyFresh)) ? 0 : gSceneValid ? TEX_ID_SCENE : gSkyTex);
 	if (glfn.hasSamplers) {
 		glGetIntegerv(GL_SAMPLER_BINDING, &st.sampler6);
 		if (st.sampler6) glfn.glBindSampler(6, 0);
@@ -9578,7 +9579,7 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	gAtSeed = (float)(((uintptr_t)self >> 4) % 1021); // each building keeps its render image while it exists
 	// With the camera inside a building the engine draws that building before the terrain, so the sky has to be
 	// sampled and the haze bank drawn here: at the terrain it would be painted over the walls.
-	if (self && rc && gBackdrop == BackdropPending && gMode == 5 && gHasTileArray && gSkyBlend > 0.001f) {
+	if (self && rc && gBackdrop == BackdropPending && gMode == 5 && gSkyBlend > 0.001f) {
 		const char* surface = *(const char* const*)rc;
 		const char* camera = *((const char* const*)rc + 1);
 		if (surface && camera && *(const int*)(camera + 0x04) == 0 &&

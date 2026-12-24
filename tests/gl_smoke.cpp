@@ -1239,10 +1239,10 @@ static void testOpenGL() {
 			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
 			glfn.glActiveTexture(GL_TEXTURE1);
 			int plainRed = -1, metalRed = -1, fallbackRed = -1;
-			auto drawFront = [&](int& red, bool shape = false) {
+			auto drawFront = [&](int& red, bool shape = false, bool fogSync = true) {
 				QueryPerformanceCounter(&gViewTick);
 				fog[0] = 1000.0f; fog[1] = 2000.0f;
-				if (!beginStructureFog(surf, st, true, true, shape)) return;
+				if (!beginStructureFog(surf, st, fogSync, true, shape)) return;
 				glDisableClientState(GL_VERTEX_ARRAY);
 				glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 				glBegin(GL_QUADS);
@@ -1275,6 +1275,23 @@ static void testOpenGL() {
 				"Elevator shine: a listed metal catches the map's sun; unlisted, unchanged");
 			testShadows = 0;
 			drawFront(fallbackRed);
+			// Sky on smooth metal with the fog not synced, as before the first terrain: a fresh sky picture shows, a
+			// stale one does not.
+			gMatCode[0] = 15.0f * 16.0f; // metal 1, roughness 0
+			++gMatVersion;
+			int skyStale = -1, skyFresh = -1, staleSum = 0, freshSum = 0;
+			const LARGE_INTEGER blitWas = gLastSkyBlitTick;
+			drawFront(skyStale, false, false);
+			for (int c = 0; c < 3; ++c) staleSum += px[(64 * 128 + 32) * 4 + c];
+			QueryPerformanceCounter(&gLastSkyBlitTick);
+			drawFront(skyFresh, false, false);
+			for (int c = 0; c < 3; ++c) freshSum += px[(64 * 128 + 32) * 4 + c];
+			gLastSkyBlitTick = blitWas;
+			gMatCode[0] = 15.0f * 16.0f + 15.0f;
+			++gMatVersion;
+			printf("  sky on metal without fog sync: red %d stale, %d fresh; sum %d and %d\n", skyStale, skyFresh, staleSum, freshSum);
+			check(abs(skyStale - 200) <= 1 && freshSum >= staleSum + 10 && glGetError() == GL_NO_ERROR,
+				"Building shine: metal reflects a fresh sky before any terrain was drawn, and none when it is stale");
 			// Lamps: no map sun (indoors), the same metal wall under a lightmap that brightens across it (4 texels,
 			// 60..180 along u) catches a highlight from the lamp it points to; under an even lightmap of the same
 			// mean brightness, or with SetBuildingLamps(0), none. Read in debug view 3 (the shine alone).
@@ -2810,10 +2827,10 @@ static void testOpenGL() {
 		glLoadIdentity();
 		glRotatef(-90.0f, 1.0f, 0.0f, 0.0f); // Tribes: Z up, looking along +Y
 		glTranslatef(-3.0f, -5.0f, -7.0f);
-		gViewTick.QuadPart = 0;
+		gViewTick.QuadPart = gSkySnapFreq.QuadPart = 0; // as when a map starts there: no terrain has set the clock's rate
 		captureCamera();
 		glLoadIdentity();
-		check(gViewTick.QuadPart != 0 && fabsf(gViewPos[0] - 3) + fabsf(gViewPos[1] - 5) + fabsf(gViewPos[2] - 7) < 1e-4f &&
+		check(gViewTick.QuadPart != 0 && gSkySnapFreq.QuadPart > 0 && fabsf(gViewPos[0] - 3) + fabsf(gViewPos[1] - 5) + fabsf(gViewPos[2] - 7) < 1e-4f &&
 			fabsf(gViewRot[5] + 1) < 1e-4f && fabsf(gViewRot[7] - 1) < 1e-4f, // world +Y is ahead, world up is up
 			"Camera: its place and direction come from the world view matrix, at a building as at terrain");
 		gViewPos[0] = gViewPos[1] = gViewPos[2] = 0.0f; // the shape shadow tests below stand at the origin
