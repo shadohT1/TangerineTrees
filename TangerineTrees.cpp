@@ -1592,8 +1592,140 @@ static const char* TERRAIN_FRAG_SRC =
 "in vec3 vViewPos;\n"
 "in float vViewDist;\n"
 "in vec3 vBary;\n"
-"out vec4 fragColor;\n"
-"\n"
+"out vec4 fragColor;\n";
+
+// What rain and snow leave on the ground and on buildings, for the terrain and the building program. Before it they
+// declare uSkyTex, a small copy of the sky, and uHazeColor. "eye": eye space.
+static const char* WET_SRC =
+"uniform float uWet;\n"           // above 0, up to 1: it rains; below 0: it snows (moveWet)
+"uniform float uWetTime;\n"       // seconds, the fraction alone
+"uniform int uWetDebug;\n"        // 1: what a roof keeps dry is red
+"uniform vec4 uWetMap[3];\n"      // eye space to the cover map's clip space, by rows
+"uniform sampler2D uCover;\n"     // unit 10: how far the rain falls before it meets a roof or the ground
+"uniform sampler2D uSeen;\n"      // unit 11: the view before, nearly finished
+"uniform sampler2D uSeenDepth;\n" // unit 12: its depth
+"uniform vec4 uSeenMap[3];\n"     // eye space to that view's eye space, by rows
+"uniform vec4 uSeenProj;\n"       // its projection [0], [5], [8], [9]
+"uniform vec4 uSeenVp;\n"         // 0..1 across it to the texture: scale, offset
+"uniform vec2 uSeenDist;\n"       // depth d there is 1 / (x d + y) metres away; 0: there is no such view
+"// How much of the rain reaches this spot: 0 under a roof, 1 in the open. Beyond the map: beyond. drift: how much\n"
+"// blows in under a roof high above, like a floating platform; 0 for floors, which may be in a tall hall.\n"
+"float rainReach(vec3 eye, float beyond, float drift) {\n"
+"    vec3 m = vec3(dot(uWetMap[0], vec4(eye, 1.0)), dot(uWetMap[1], vec4(eye, 1.0)), dot(uWetMap[2], vec4(eye, 1.0)));\n"
+"    float edge = max(abs(m.x), abs(m.y));\n"
+"    if (edge > 0.95) return beyond;\n"
+"    // The ground itself is in the map too, in full detail: metres of slack, more where the drawn one is coarser.\n"
+"    m.z -= (0.8 + 2.5 * edge) / 300.0;\n"
+"    float open = 0.0;\n"
+"    for (int i = 0; i < 12; ++i) {\n"  // a soft edge
+"        float a = 2.4 * float(i), r = 0.012 * sqrt((float(i) + 0.5) / 12.0);\n"
+"        float above = 300.0 * (m.z + 1.0 - 2.0 * textureLod(uCover, (m.xy + r * vec2(cos(a), sin(a))) * 0.5 + 0.5, 0.0).r);\n"
+"        open += above <= 0.0 ? 1.0 : drift * smoothstep(10.0, 30.0, above);\n"
+"    }\n"
+"    return mix(open / 12.0, beyond, smoothstep(0.75, 0.95, edge));\n"
+"}\n"
+"vec3 wetHash(vec2 p, uint k) {\n"
+"    uvec3 v = uvec3(uvec2(ivec2(p) + 65536), k) * 1664525u + 1013904223u;\n"
+"    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;\n"
+"    v ^= v >> 16u;\n"
+"    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;\n"
+"    return vec3(v >> 8u) / 16777216.0;\n"
+"}\n"
+"float wetNoise(vec2 p) {\n"
+"    vec2 i = floor(p), f = p - i;\n"
+"    f = f * f * (3.0 - 2.0 * f);\n"
+"    return mix(mix(wetHash(i, 7u).x, wetHash(i + vec2(1.0, 0.0), 7u).x, f.x),\n"
+"               mix(wetHash(i + vec2(0.0, 1.0), 7u).x, wetHash(i + 1.0, 7u).x, f.x), f.y);\n"
+"}\n"
+"// Rings that drops make in a puddle: how far the water leans.\n"
+"vec2 wetRings(vec2 p) {\n"
+"    vec2 lean = vec2(0.0);\n"
+"    for (uint k = 0u; k < 2u; ++k) {\n"
+"        vec2 q = p / 0.5 + float(k) * vec2(0.37, 0.71), c = floor(q);\n"
+"        vec3 h = wetHash(c, k);\n"
+"        vec2 d = q - c - 0.35 - 0.3 * h.yz;\n"
+"        float age = fract(uWetTime + h.x), r = max(length(d), 1e-3), out_ = r - 0.35 * age;\n"
+"        lean += d / r * sin(out_ * 45.0) * (1.0 - smoothstep(0.0, 0.1, abs(out_))) * (1.0 - age);\n"
+"    }\n"
+"    return lean;\n"
+"}\n"
+"// Follows a mirrored ray through the view before: what it meets there, else the sky given. start: 0..1 of a step.\n"
+"vec3 wetMirror(vec3 eye, vec3 dir, vec3 sky, float start) {\n"
+"    if (uSeenDist.x == 0.0) return sky;\n"
+"    vec3 a = vec3(dot(uSeenMap[0], vec4(eye, 1.0)), dot(uSeenMap[1], vec4(eye, 1.0)), dot(uSeenMap[2], vec4(eye, 1.0)));\n"
+"    vec3 d = vec3(dot(uSeenMap[0].xyz, dir), dot(uSeenMap[1].xyz, dir), dot(uSeenMap[2].xyz, dir));\n"
+"    a += d * (0.05 - 0.01 * a.z);\n"          // clear of the water itself
+"    if (a.z > -0.3) return sky;\n"
+"    vec3 b = a + d * (d.z > 0.0 ? min(800.0, -0.8 * a.z / d.z) : 800.0);\n" // never past the camera
+"    vec2 from = uSeenProj.xy * a.xy / -a.z - uSeenProj.zw, way = uSeenProj.xy * b.xy / -b.z - uSeenProj.zw - from;\n"
+"    way = mix(vec2(-1.0), vec2(1.0), greaterThanEqual(way, vec2(0.0))) * max(abs(way), vec2(1e-6));\n"
+"    vec2 room = (sign(way) - from) / way;\n"  // how far to the edge of the screen
+"    float most = min(1.0, min(room.x, room.y)), last = -a.z;\n"
+"    if (most <= 0.0) return sky;\n"
+"    vec2 near = vec2(-1.0 / a.z, -1.0 / b.z), at;\n"
+"    float before = 0.0;\n"
+"    for (int i = 0; i < 48; ++i) {\n"         // nearly even steps on the screen
+"        float f = most * pow((float(i) + start) / 48.0, 1.3);\n"
+"        at = from + way * f;\n"
+"        float ray = 1.0 / mix(near.x, near.y, f);\n"
+"        float behind = ray - 1.0 / (uSeenDist.x * textureLod(uSeenDepth, (at * 0.5 + 0.5) * uSeenVp.xy + uSeenVp.zw, 0.0).r + uSeenDist.y);\n"
+"        if (behind > 0.0 && behind < ray - last + 0.5 + 0.05 * ray) {\n"
+"            float lo = before, hi = f;\n"
+"            for (int k = 0; k < 5; ++k) {\n"
+"                float mid = 0.5 * (lo + hi);\n"
+"                vec2 there = from + way * mid;\n"
+"                float gap = 1.0 / mix(near.x, near.y, mid) - 1.0 / (uSeenDist.x * textureLod(uSeenDepth, (there * 0.5 + 0.5) * uSeenVp.xy + uSeenVp.zw, 0.0).r + uSeenDist.y);\n"
+"                if (gap > 0.0) { hi = mid; at = there; behind = gap; } else lo = mid;\n"
+"            }\n"
+"            vec2 rim = smoothstep(vec2(0.8), vec2(1.0), abs(at));\n"
+"            // The ground beside the water shows shade: its picture holds the water's own colour, again and again.\n"
+"            float met = 1.0 / mix(near.x, near.y, hi), clear = d.z < -0.05 ? smoothstep(1.0, 4.0, (met + a.z) / -d.z) : 1.0;\n"
+"            vec3 there3 = textureLod(uSeen, (at * 0.5 + 0.5) * uSeenVp.xy + uSeenVp.zw, 0.0).rgb;\n"
+"            float sure = 0.8 * (1.0 - smoothstep(0.5, 1.0, behind / (0.5 + 0.05 * met))) * (1.0 - max(rim.x, rim.y));\n"
+"            return mix(sky, mix(0.45 * sky, there3, clear), sure);\n"
+"        }\n"
+"        last = ray;\n"
+"        before = f;\n"
+"    }\n"
+"    return sky;\n"
+"}\n"
+"// What a wet surface reflects, over its finished light: a thin film, more on bare and smooth ones (soil), and puddles.\n"
+"// N, up: the surface's normal and the world's up, eye space; at: metres along it; day: how much of the sky it sees.\n"
+"void wetShine(inout vec3 col, vec3 eye, vec3 N, vec3 up, vec2 at, float wet, float soil, float puddle, float day, bool hasSky) {\n"
+"    float dist = length(eye);\n"
+"    vec3 V = -eye / max(dist, 1e-3), lean = vec3(0.0);\n"
+"    if (puddle > 0.01 && dist < 30.0) lean = mat3(gl_ModelViewMatrix) * vec3(wetRings(at) * (0.22 * puddle * (1.0 - dist / 30.0)), 0.0);\n"
+"    N = normalize(N + lean);\n" // a puddle lies along the ground: a level mirror on a slope would show the slope itself
+"    float facing = 1.0 - clamp(dot(N, V), 0.0, 1.0), f2 = facing * facing, f5 = f2 * f2 * facing;\n"
+"    float film = wet * mix(0.35, 1.0, soil) * min(0.02 + 0.40 * f5, 0.20) * (1.0 - 0.7 * smoothstep(40.0, 200.0, dist));\n"
+"    float pool = min(0.18 + 0.82 * f2 * facing, 0.75) * (1.0 - 0.5 * smoothstep(60.0, 250.0, dist));\n"
+"    vec3 R = reflect(-V, N), sky = uHazeColor;\n"
+"    R += up * max(0.03 - dot(R, up), 0.0);\n"
+"    if (hasSky) {\n"
+"        vec4 clip = gl_ProjectionMatrix * vec4(R, 0.0);\n"
+"        vec2 uv = clip.w > 1e-3 ? clip.xy / clip.w * 0.5 + 0.5 : vec2(0.5, 2.0), seen = clamp(uv, vec2(0.02), vec2(0.98, 0.95));\n"
+"        float off = clamp(3.0 * length(uv - seen), 0.0, 1.0);\n"
+"        sky = mix(textureLod(uSkyTex, seen, mix(4.5, 0.5, puddle)).rgb, textureLod(uSkyTex, vec2(0.5, 0.84), 6.0).rgb, off);\n"
+"    }\n"
+"    sky *= day;\n"
+"    float shows = smoothstep(0.21, 0.29, pool * puddle);\n" // seen from above it is too faint to be worth its time
+"    if (shows > 0.0) {\n" // hills and buildings; two rays, for softer edges
+"        float start = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"
+"        R = normalize(R);\n"
+"        sky = mix(sky, 0.5 * (wetMirror(eye, R, sky, start) + wetMirror(eye, R, sky, fract(start + 0.5))), shows);\n"
+"    }\n"
+"    col = mix(col, sky, mix(film, pool, puddle));\n"
+"}\n"
+"// How thick snow lies, 0..1: uneven, with a few bare spots. at: metres. Each layer is turned, so no squares show.\n"
+"float snowPatches(vec2 at) {\n"
+"    const mat2 turn = mat2(0.8, 0.6, -0.6, 0.8);\n"
+"    vec2 b = turn * at, c = turn * b;\n"
+"    return smoothstep(0.18, 0.58, 0.5 * wetNoise(at / 4.1) + 0.3 * wetNoise(b / 1.3) + 0.2 * wetNoise(c / 0.31));\n"
+"}\n"
+"const vec3 SNOW = vec3(0.92, 0.94, 0.97);\n"
+"\n";
+
+static const char* TERRAIN_MAIN_SRC =
 "// Exact top-down GFXBitmap UV mapping verified against Tribes 1.40 0x00576a40 for all 8 orientations.\n"
 "vec2 authoredTileUv(vec2 cellUv, int orient) {\n"
 "    float u = cellUv.x;\n"
@@ -1898,6 +2030,26 @@ static const char* TERRAIN_FRAG_SRC =
 "            detRoughDelta = (acc.a - 0.5) * 0.08 * detAmt;\n"
 "        }\n"
 "\n"
+"        // Rain: soaked ground is darker and smoother, and level or hollow ground has puddles. What they reflect is added\n"
+"        // after the lighting.\n"
+"        float wet = uWet > 0.001 ? uWet * rainReach(vViewPos, 1.0, 1.0) : 0.0, puddle = 0.0, soil = 0.0;\n"
+"        if (uWet < -0.001) {\n" // fresh snow on what is not white already
+"            float up = vNormal.z * inversesqrt(max(dot(vNormal, vNormal), 1e-8));\n"
+"            float white = smoothstep(0.30, 0.60, min(albedo.r, min(albedo.g, albedo.b)));\n"
+"            float lies = -uWet * rainReach(vViewPos, 1.0, 1.0) * smoothstep(0.75, 0.95, up) * snowPatches(vLocalPos.xy);\n"
+"            albedo = mix(albedo, SNOW, 0.6 * lies * (1.0 - white));\n"
+"        }\n"
+"        if (wet > 0.001) {\n"
+"            bool cold = fType == 8 || fType == 9;\n"
+"            if (cold) wet *= 0.4;\n"
+"            soil = smoothstep(-0.02, 0.10, albedo.r - albedo.g);\n" // bare earth soaks darker and shines more than grass
+"            float up = vNormal.z * inversesqrt(max(dot(vNormal, vNormal), 1e-8));\n"
+"            float pool = 0.65 * wetNoise(vLocalPos.xy / 6.0) + 0.35 * wetNoise(vLocalPos.xy / 1.7) + 0.6 * (1.0 - vOcc) + 0.5 * (0.94 - baseAO) + 0.10 * soil - 0.05;\n"
+"            if (!cold) puddle = wet * smoothstep(0.61, 0.65, pool) * smoothstep(0.985, 0.996, up);\n"
+"            albedo *= 1.0 - mix(0.26, 0.38, soil) * wet;\n"
+"            albedo = mix(albedo, 0.45 * albedo + vec3(0.095, 0.080, 0.064), puddle);\n" // muddy water over it
+"        }\n"
+"\n"
 "        // Step 4: Per-material normal map, roughness, micro-AO & exact zero-mean stock-anchored lighting.\n"
 "        col = albedo * light;\n"
 "        if (uNormalStrength > 0.001 || uLightingStrength > 0.001) {\n"
@@ -1908,12 +2060,12 @@ static const char* TERRAIN_FRAG_SRC =
 "            vec3 B = normalize(cross(Nmacro, T));\n"
 "\n"
 "            vec2 nWorldXY = baseNrmXY;\n"
-"            float rough = clamp(baseRough + detRoughDelta, 0.25, 0.98);\n"
+"            float rough = clamp((baseRough + detRoughDelta) * (1.0 - 0.35 * wet), 0.25, 0.98);\n"
 "            float microAO = baseAO;\n"
 "\n"
 "            // Gently taper high-freq normal amplitude at extreme distance so hazy ridges stay silky smooth.\n"
 "            float nrmDistFade = mix(0.35, 1.0, 1.0 - smoothstep(45.0, 150.0, vViewDist));\n"
-"            vec2 nTotal = (nWorldXY + detNrmWorld * 0.20) * (0.85 * uNormalStrength * nrmDistFade);\n"
+"            vec2 nTotal = (nWorldXY + detNrmWorld * 0.20) * (0.85 * uNormalStrength * nrmDistFade * (1.0 - puddle));\n"
 "            vec3 N = normalize(Nmacro + T * nTotal.x + B * nTotal.y);\n"
 "\n"
 "            float lLen2 = dot(uSunDir, uSunDir);\n"
@@ -1955,6 +2107,15 @@ static const char* TERRAIN_FRAG_SRC =
 "                * mix(vec3(1.0), sunSpecTint, 0.65);\n"
 "            vec3 specTint = mix(specBase, albedo * 1.35 + vec3(0.15), 0.40);\n"
 "            col = litCol + specTint * specTerm;\n"
+"        }\n"
+"\n"
+"        // The water on it reflects the sky: a little from above, much at a low angle. Where the view does not show that\n"
+"        // part of the sky, its blurred colour. Far ground is all at a low angle, so there it fades.\n"
+"        if (wet > 0.001) {\n"
+"            mat3 mv = mat3(gl_ModelViewMatrix);\n"
+"            vec3 Nw = mv * (normalize(vNormal) + vec3((baseNrmXY + detNrmWorld * 0.4) * (0.5 * (1.0 - puddle)), 0.0));\n"
+"            float day = mix(0.45, 1.0, smoothstep(0.1, 0.6, dot(light, vec3(0.299, 0.587, 0.114))));\n" // dark hollows see less of it
+"            wetShine(col, vViewPos, normalize(Nw), normalize(mv[2]), vLocalPos.xy, wet, soil, puddle, day, uHasSkyTex != 0);\n"
 "        }\n"
 "\n"
 "        // Step 5a: Subtle macro terrain concavity/ridge occlusion (deepens valleys, lifts crests cleanly).\n"
@@ -2015,6 +2176,7 @@ static const char* TERRAIN_FRAG_SRC =
 "            vec3 skySoft = mix(vec3(max(sLum, 0.08)), skyAvg, 0.30);\n"
 "            col += albedo * skySoft * (0.14 * shadowWeight * clamp(uSkyAmbient, 0.0, 1.0));\n"
 "        }\n"
+"        if (uWetDebug != 0 && uWet != 0.0) col = mix(vec3(1.0, 0.0, 0.0), col, rainReach(vViewPos, 1.0, 1.0));\n"
 "        } // uMist == 0\n"
 "\n"
 "        // Step 5c: Two-layer per-pixel sky-blended fog:\n"
@@ -2593,6 +2755,29 @@ static const char* STRUCT_MAIN_SRC =
 "        // Everything stays before the fog mix and fades with vis: no light reads clearer through haze.\n"
 "        col = vec4(lit, light.a);\n"
 "    }\n"
+"    // Rain and snow on floors and roofs under the open sky. Past the cover map only the lightmap tells rooms from it.\n"
+"    float white = 0.0;\n"
+"    if (uWet != 0.0) {\n"
+"        vec3 Nf = cross(wx, wy);\n"
+"        Nf *= inversesqrt(max(dot(Nf, Nf), 1e-24));\n"
+"        if (dot(Nf, vEye) > 0.0) Nf = -Nf;\n"
+"        float up = dot(Nf, uUpEye);\n"
+"        if (up > 0.3) {\n"
+"            float reach = rainReach(vEye, smoothstep(0.25, 0.5, lMax0), 0.0), lies = abs(uWet) * reach;\n"
+"            if (uWet > 0.0) {\n"
+"                float wet = lies * smoothstep(0.3, 0.6, up);\n"
+"                float pool = 0.65 * wetNoise(vLocal.xy / 3.1) + 0.35 * wetNoise(vLocal.xy / 0.9);\n"
+"                float puddle = wet * smoothstep(0.57, 0.63, pool) * smoothstep(0.985, 0.996, up);\n"
+"                col.rgb *= 1.0 - (0.28 * wet + 0.15 * puddle) * (1.0 - r.a);\n"
+"                float day = mix(0.45, 1.0, smoothstep(0.1, 0.6, dot(litDiff, vec3(0.299, 0.587, 0.114))));\n"
+"                wetShine(col.rgb, vEye, Nf, uUpEye, vLocal.xy, wet, 0.7, puddle, day, uSkyWeight > 0.001);\n"
+"            } else {\n"
+"                white = 0.85 * lies * smoothstep(0.55, 0.85, up) * snowPatches(vLocal.xy) * (1.0 - r.a);\n"
+"                col.rgb = mix(col.rgb, SNOW * litDiff, white);\n"
+"            }\n"
+"            if (uWetDebug != 0) col.rgb = mix(vec3(1.0, 0.0, 0.0), col.rgb, reach);\n"
+"        }\n"
+"    }\n"
 "    // Starts at 80% fog (200 m of 300) so mid-range silhouettes keep their v0.6.2 contrast.\n"
 "    float w = smoothstep(0.80, 0.99, 1.0 - vis) * uSkyWeight;\n"
 "    vec2 uv = (gl_FragCoord.xy - uViewportOrigin) / uViewportSize;\n"
@@ -2605,7 +2790,7 @@ static const char* STRUCT_MAIN_SRC =
 "    float bloomK = swapped && bli < 254 ? 1.0 - floor(uMat[bli >> 2][bli & 3] / 256.0) / 100.0 : 1.0;\n"
      // Metal for the reflections: alpha 235 + roughness (0..15), read only on pixels the stencil says are building.
 "    float metalCode = swapped && bli < 254 ? mod(uMat[bli >> 2][bli & 3], 256.0) : 0.0;\n"
-"    if (uBloomOut > 1.5 && metalCode > 127.5) fragColor.a = (235.0 + mod(metalCode, 16.0)) / 255.0;\n"
+"    if (uBloomOut > 1.5 && metalCode > 127.5 && white < 0.3) fragColor.a = (235.0 + mod(metalCode, 16.0)) / 255.0;\n"
 "    if (mod(uBloomOut, 2.0) > 0.5 && r.a * vis * bloomK > 0.004) fragColor.a = 0.7 * (1.0 - r.a * vis * bloomK);\n"
 "    if (uBldDebug > 2.5)\n"
 "        fragColor.rgb = glint;\n"
@@ -3025,6 +3210,11 @@ static GLint gLocPicmip = -1;
 static GLint gLocSaturation = -1;
 static GLint gLocDynCount = -1, gLocDynPos = -1, gLocDynCol = -1, gLocDynBloom = -1;
 static GLint gLocSkySunMul = -1, gLocSkyAmbMul = -1;
+struct WetLocs { // of WET_SRC, in one program
+	GLint wet, time, debug, map, cover, seen, seenDepth, seenMap, seenProj, seenVp, seenDist;
+	void find(GLuint prog);
+};
+static WetLocs gWetTerrain = {}, gWetStruct = {};
 static GLint gLocHillShadowTex = -1, gLocHasHillShadow = -1, gLocHillShadow = -1;
 static GLint gLocShadowLift = -1;
 static GLint gLocMist = -1;
@@ -3196,6 +3386,7 @@ struct Weather {
 	float last[3], since, before[3];   // before: the camera of the view before
 	float share;                       // how much of the camera's own motion the drops show
 	// The cover map: how far the drops fall before they meet a roof or the ground, seen along their fall.
+	float steady[3];                   // the drops' fall without the gusts, which the map looks along: a dry edge stays put
 	bool cover, ground;                // it is drawn; with the terrain
 	double coverTime;
 	const char* coverObject;
@@ -3205,6 +3396,9 @@ struct Weather {
 	bool hearAsked, hearKnown;         // gWxPbo will soon hold a copy; one has been read
 	double hearTime, heardTime;
 	struct { float axis[3][3], origin[3]; } hearing[2]; // of the copy asked for and of the one read
+	// The view before, which puddles mirror: TEX_ID_FXAA and TEX_ID_AO_DEPTH hold it. seenVp and seenDist as in WET_SRC.
+	bool seen;
+	float seenRot[9], seenPos[3], seenProj[16], seenVp[4], seenDist[2];
 	float roofed, muffled;             // 0..1: how much of the 3 m around the camera is under a roof; 0 all of it is heard .. 1 nothing
 };
 static Weather gWx = {};
@@ -3217,6 +3411,7 @@ static float gRoofIn = 0.0f;           // Weather::muffled, a little later
 static GLuint gWxProg = 0, gWxFbo = 0, gWxVao = 0, gWxPbo = 0, gWxHearFbo = 0;
 static const GLsizei WX_MAP_SIZE = 2048, WX_HEAR_SIZE = 128;
 static const float WX_MAP_R = 64.0f, WX_MAP_SPAN = 600.0f; // metres: half its width, and its whole depth
+static float gWet = 0.0f;              // how wet the ground is, up to 1; below 0: how much snow lies (moveWet)
 static bool weatherWanted() { return gWeather > 0.0f && gMode > 0 && !gWxFailed && gWxSeen > 0; }
 static float gAoProj[16] = {};          // the 3D view's projection, taken at the terrain pass
 static GLint gAoVp[4] = {};             // and its viewport (window pixels)
@@ -3339,10 +3534,10 @@ static GLuint compileShader(GLenum type, const char* src, const char* src2 = NUL
 }
 
 // vsrc NULL: fragment stage only, the vertices keep fixed-function processing (lighting).
-static GLuint buildProgram(const char* vsrc, const char* fsrc, const char* fsrc2 = NULL, const char* fsrc3 = NULL) {
+static GLuint buildProgram(const char* vsrc, const char* fsrc, const char* fsrc2 = NULL, const char* fsrc3 = NULL, const char* fsrc4 = NULL) {
 	GLuint vs = vsrc ? compileShader(GL_VERTEX_SHADER, vsrc) : 0;
 	if (vsrc && !vs) return 0;
-	GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsrc, fsrc2, fsrc3);
+	GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsrc, fsrc2, fsrc3, fsrc4);
 	if (!fs) {
 		if (vs) glfn.glDeleteShader(vs);
 		return 0;
@@ -3646,7 +3841,7 @@ static bool ensureGLReady() {
 	gGlVersionStr = ver ? ver : "unknown";
 	gGlRendererStr = ren ? ren : "unknown";
 
-	gTerrainProg = buildProgram(TERRAIN_VERT_SRC, TERRAIN_FRAG_SRC);
+	gTerrainProg = buildProgram(TERRAIN_VERT_SRC, TERRAIN_FRAG_SRC, WET_SRC, TERRAIN_MAIN_SRC);
 	if (!gTerrainProg) {
 		gGlFailed = true;
 		return false;
@@ -3697,6 +3892,7 @@ static bool ensureGLReady() {
 	gLocHillShadowTex = glfn.glGetUniformLocation(gTerrainProg, "uHillShadowTex");
 	gLocHasHillShadow = glfn.glGetUniformLocation(gTerrainProg, "uHasHillShadow");
 	gLocHillShadow = glfn.glGetUniformLocation(gTerrainProg, "uHillShadow");
+	gWetTerrain.find(gTerrainProg);
 	{
 		GLint prevProg = 0;
 		glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
@@ -3715,8 +3911,9 @@ static bool ensureGLReady() {
 	gLocSceneTex = glfn.glGetUniformLocation(gTerrainProg, "uSceneTex");
 
 	// Optional: if this fails to build, structures simply keep the stock fog path.
-	gStructProg = buildProgram(STRUCT_VERT_SRC, STRUCT_FRAG_SRC, BLD_LIGHT_SRC, STRUCT_MAIN_SRC);
+	gStructProg = buildProgram(STRUCT_VERT_SRC, STRUCT_FRAG_SRC, BLD_LIGHT_SRC, WET_SRC, STRUCT_MAIN_SRC);
 	if (gStructProg) {
+		gWetStruct.find(gStructProg);
 		gLocStructHazeDist = glfn.glGetUniformLocation(gStructProg, "uHazeDist");
 		gLocStructVisDist = glfn.glGetUniformLocation(gStructProg, "uVisDist");
 		gLocStructHazeColor = glfn.glGetUniformLocation(gStructProg, "uHazeColor");
@@ -6309,6 +6506,9 @@ static void moveWeather(float seconds) {
 	const float blow = sqrtf(w.fall[0] * w.fall[0] + w.fall[1] * w.fall[1]);
 	if (blow > most) for (int i = 0; i < 2; ++i) w.fall[i] *= most / blow;
 	w.fall[2] = w.rain ? -28.0f : -3.5f;
+	const float calm = sqrtf(w.wind[0] * w.wind[0] + w.wind[1] * w.wind[1]);
+	for (int i = 0; i < 2; ++i) w.steady[i] = w.wind[i] * (calm > most ? most / calm : 1.0f);
+	w.steady[2] = w.fall[2];
 	// Players ski at 40 to 60 m/s, where true rain would fly level at them: the drops go along with most of the camera's
 	// way, so rain leans 20 degrees at 60 m/s and 4 at a run. The streaks (drawWeather) take the same share.
 	w.share = w.rain ? 0.17f : 0.08f;
@@ -6411,9 +6611,9 @@ static void copyCover(int part) {
 	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gWxFbo);
 }
 
-// Draws the cover map again when the camera has moved on, and four times a second as the wind turns and buildings change
-// their detail. It looks along the drops' fall, so a drop and all that is above it share one texel. Uses the sun map's
-// matrix and building list, which this view no longer needs. False: nothing is known about roofs yet.
+// Draws the cover map again when the camera has moved on, and four times a second as buildings change their detail. It
+// looks along the drops' fall without its gusts, so a drop and all above it share one texel, or nearly. Uses the sun
+// map's matrix and building list, which this view no longer needs. False: nothing is known about roofs yet.
 static bool drawCover() {
 	Weather& w = gWx;
 	float moved = 0;
@@ -6423,9 +6623,9 @@ static bool drawCover() {
 		if (moved < 4.0f * 4.0f && fabs(w.time - w.coverTime) < 0.25) return true;
 		if (w.ground && !ground && moved < 20.0f * 20.0f) return true; // no terrain in view: keep the one that has it
 	}
-	const float len = sqrtf(w.fall[0] * w.fall[0] + w.fall[1] * w.fall[1] + w.fall[2] * w.fall[2]);
+	const float len = sqrtf(w.steady[0] * w.steady[0] + w.steady[1] * w.steady[1] + w.steady[2] * w.steady[2]);
 	float* const a = w.axis[0], * const b = w.axis[1], * const d = w.axis[2];
-	for (int i = 0; i < 3; ++i) d[i] = w.fall[i] / len;
+	for (int i = 0; i < 3; ++i) d[i] = w.steady[i] / len;
 	const float al = sqrtf(1.0f - d[0] * d[0]);
 	for (int i = 0; i < 3; ++i) a[i] = ((i == 0 ? 1.0f : 0.0f) - d[0] * d[i]) / al;
 	b[0] = d[1] * a[2] - d[2] * a[1]; b[1] = d[2] * a[0] - d[0] * a[2]; b[2] = d[0] * a[1] - d[1] * a[0];
@@ -7199,7 +7399,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	// previous view's depth in the shared texture even at identical dimensions.
 	const bool captured = gAoProjValid, indoor = gAoIndoor && !captured;
 	GLint depthBits = 0;
-	if (captured || indoor || gBounceView) glGetIntegerv(GL_DEPTH_BITS, &depthBits);
+	if (captured || indoor || gBounceView || gWx.pending) glGetIntegerv(GL_DEPTH_BITS, &depthBits);
 	const bool view = captured && depthBits > 0;
 	const bool nearby = gBounceView && depthBits > 0 && (bounceWanted() || reflectWanted()) && ensureBounce();
 	const bool reflect = nearby && reflectWanted() && gBldMaskFrame > 0; // no building in view: no metal
@@ -7286,7 +7486,7 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 	const bool bloom = !alone && gBloom > 0.0f && ensureBloom();
 	const bool grade = !alone && gradeActive() && ensureGrade();
 	const bool weather = gWx.pending && !alone && ensureWeather();
-	gWx.pending = false;
+	gWx.pending = gWx.seen = false;
 	if (w < 16 || h < 16 || !(bounce || reflect || ao || fxaa || sharpen || shafts || bloom || grade || weather)) return;
 	GLint prevProgram = 0, prevVao = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevSampler = 0;
 	GLint prevReadFbo = 0, prevDrawFbo = 0, prevReadBuf = GL_BACK, prevDrawBuf = GL_BACK;
@@ -7706,6 +7906,23 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 #ifdef TT_GPU_TIME
 		GpuTimer<3> timer;
 #endif
+		if (gWet > 0.0f && depthBits > 0) { // the next view's puddles mirror this one
+			Weather& s = gWx;
+			bindSharedDepth(GL_TEXTURE7);
+			if (!depthCopied) glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+			depthCopied = true;
+			glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
+			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+			memcpy(s.seenRot, s.rot, sizeof(s.rot));
+			memcpy(s.seenPos, s.pos, sizeof(s.pos));
+			memcpy(s.seenProj, s.proj, sizeof(s.proj));
+			const float vp[4] = { (float)s.vp[2] / w, (float)s.vp[3] / h, (float)(s.vp[0] - x) / w, (float)(s.vp[1] - y) / h };
+			memcpy(s.seenVp, vp, sizeof(vp));
+			const float span = s.range[1] - s.range[0];
+			s.seenDist[0] = 2.0f / (span * s.proj[14]);
+			s.seenDist[1] = (s.proj[10] - 1.0f - 2.0f * s.range[0] / span) / s.proj[14];
+			s.seen = isfinite(s.seenDist[0]) && isfinite(s.seenDist[1]);
+		}
 		glfn.glActiveTexture(GL_TEXTURE7);
 		drawWeather();
 		glBindTexture(GL_TEXTURE_2D, TEX_ID_FXAA);
@@ -8138,6 +8355,91 @@ static void pickEffectiveSunDir(float out[3], bool& sunReal) {
 	memcpy(out, gSkySunValid ? gSkyLightSunDir : kFallbackSunDir, sizeof(kFallbackSunDir));
 }
 
+void WetLocs::find(GLuint prog) {
+	GLint* const at[] = { &wet, &time, &debug, &map, &cover, &seen, &seenDepth, &seenMap, &seenProj, &seenVp, &seenDist };
+	static const char* const names[] = { "uWet", "uWetTime", "uWetDebug", "uWetMap", "uCover", "uSeen", "uSeenDepth", "uSeenMap",
+		"uSeenProj", "uSeenVp", "uSeenDist" };
+	for (int i = 0; i < 11; ++i) *at[i] = glfn.glGetUniformLocation(prog, names[i]);
+}
+
+// Once a view, at the terrain. Ground and roofs take 4 s to get wet, white or dry; on a new map they are so at once.
+static void moveWet() {
+	static LARGE_INTEGER freq = {}, last = {}, fresh = {};
+	static uint64_t epoch = 0;
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+	if (epoch != gCacheEpoch) { // the map known is the old one's: the weather draws it anew
+		epoch = gCacheEpoch;
+		fresh = now;
+		gWx.cover = gWx.seen = false;
+	}
+	const float to = gMode == 5 && gWx.cover && weatherWanted() ? (gWx.rain ? 1.0f : -1.0f) : 0.0f;
+	const float step = (float)((double)(now.QuadPart - last.QuadPart) / (double)freq.QuadPart / 4.0);
+	last = now;
+	if (now.QuadPart - fresh.QuadPart < 3 * freq.QuadPart) gWet = to;
+	else gWet += (std::max)(-step, (std::min)(step, to - gWet));
+}
+
+// Rain and snow on the ground and on buildings, but not under a roof: the bound program (WET_SRC) reads the cover map and
+// the picture of the view before, seen from this view's camera r, pos (laid out like gViewRot and gViewPos).
+struct WetGround {
+	GLint tex[3], sampler[3];
+	const WetLocs* on = NULL;
+	void begin(const WetLocs& l, const float* r, const float* pos) {
+		on = NULL;
+		if (gWet == 0.0f || !gWx.cover || !glfn.glUniform4fv || l.wet < 0 || l.map < 0) return;
+		on = &l;
+		float map[3][4], seen[3][4];
+		for (int k = 0; k < 3; ++k) { // like gSunMap in drawCover
+			const float* const a = gWx.axis[k], * const b = gWx.seenRot;
+			const float s = k == 2 ? 2.0f / WX_MAP_SPAN : 1.0f / WX_MAP_R;
+			for (int i = 0; i < 3; ++i) {
+				map[k][i] = s * (r[i] * a[0] + r[3 + i] * a[1] + r[6 + i] * a[2]);
+				seen[k][i] = r[i] * b[k] + r[3 + i] * b[3 + k] + r[6 + i] * b[6 + k];
+			}
+			map[k][3] = s * (a[0] * pos[0] + a[1] * pos[1] + a[2] * pos[2] - gWx.origin[k]);
+			seen[k][3] = 0.0f;
+			for (int c = 0; c < 3; ++c) seen[k][3] += b[c * 3 + k] * (pos[c] - gWx.seenPos[c]);
+		}
+		LARGE_INTEGER now, freq;
+		QueryPerformanceCounter(&now);
+		QueryPerformanceFrequency(&freq);
+		const float* const p = gWx.seenProj;
+		const float proj[4] = { p[0], p[5], p[8], p[9] };
+		glfn.glUniform1f(l.wet, gWet);
+		glfn.glUniform1f(l.time, (float)((double)(now.QuadPart % freq.QuadPart) / (double)freq.QuadPart));
+		glfn.glUniform1i(l.debug, gWeatherDebug);
+		glfn.glUniform4fv(l.map, 3, map[0]);
+		glfn.glUniform4fv(l.seenMap, 3, seen[0]);
+		glfn.glUniform4fv(l.seenProj, 1, proj);
+		glfn.glUniform4fv(l.seenVp, 1, gWx.seenVp);
+		glfn.glUniform2f(l.seenDist, gWx.seen ? gWx.seenDist[0] : 0.0f, gWx.seenDist[1]);
+		const GLint names[3] = { l.cover, l.seen, l.seenDepth };
+		const GLuint ids[3] = { TEX_ID_COVER, gWx.seen ? TEX_ID_FXAA : 0, gWx.seen ? TEX_ID_AO_DEPTH : 0 };
+		for (int i = 0; i < 3; ++i) {
+			glfn.glUniform1i(names[i], 10 + i);
+			glfn.glActiveTexture(GL_TEXTURE0 + 10 + i);
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex[i]);
+			glBindTexture(GL_TEXTURE_2D, ids[i]);
+			sampler[i] = 0;
+			if (glfn.hasSamplers) { glGetIntegerv(GL_SAMPLER_BINDING, &sampler[i]); if (sampler[i]) glfn.glBindSampler(10 + i, 0); }
+		}
+	}
+	void end() {
+		if (!on) return;
+		for (int i = 0; i < 3; ++i) {
+			glfn.glActiveTexture(GL_TEXTURE0 + 10 + i);
+			glBindTexture(GL_TEXTURE_2D, (GLuint)tex[i]);
+			if (sampler[i]) glfn.glBindSampler(10 + i, (GLuint)sampler[i]);
+		}
+		glfn.glUniform1f(on->wet, 0.0f);
+		on = NULL;
+	}
+};
+// The camera while buildings draw: the engine's own, since the camera's building is drawn before gViewRot is taken.
+static float gBldRot[9] = {}, gBldPos[3] = {};
+
 static void renderTerrainPass(void* renderImage, char* surface) {
 	if (!ensureGLReady()) return;
 
@@ -8532,6 +8834,9 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 	if (gLocHillShadowTex >= 0) glfn.glUniform1i(gLocHillShadowTex, 9);
 	if (gLocHasHillShadow >= 0) glfn.glUniform1i(gLocHasHillShadow, hillShadowOn ? 1 : 0);
 	if (gLocHillShadow >= 0) glfn.glUniform1f(gLocHillShadow, hillShadowOn ? gHillShadow : 0.0f);
+	moveWet();
+	WetGround wet;
+	wet.begin(gWetTerrain, gViewRot, gViewPos);
 
 	glfn.glBindVertexArray(gVao);
 	glfn.glBindBuffer(GL_ARRAY_BUFFER, gVbo);
@@ -8571,6 +8876,7 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 		if (prevSampler9) glfn.glBindSampler(9, (GLuint)prevSampler9);
 		if (gLocHasHillShadow >= 0) glfn.glUniform1i(gLocHasHillShadow, 0);
 	}
+	wet.end();
 	prepareMist(block, tm[11], (gMode == 5 && gHasSkyTex) ? trsVisDist : 0.0f);
 
 	glPopMatrix();
@@ -8633,7 +8939,19 @@ static void renderTerrainPass(void* renderImage, char* surface) {
 // ---------------------------------------------------------------------------------------
 // Structure fog: binds gStructProg around one stock interior draw. Only the program and unit 6 are held
 // across that draw. The engine caches its active unit, so each half restores the unit it found.
-struct StructFogState { GLint program, tex6, sampler6, tex7, sampler7; bool relief; };
+struct StructFogState { GLint program, tex6, sampler6, tex7, sampler7; bool relief; WetGround wet; };
+
+// The engine's camera matrix at +0x70: flags, then its right, forward and up in the world, then its place. Laid out like
+// gViewRot and gViewPos.
+static void takeCamera(const char* camera, float* rot, float* pos) {
+	const float* const at = (const float*)(camera + 0x74);
+	for (int c = 0; c < 3; ++c) {
+		rot[c * 3] = at[c];
+		rot[c * 3 + 1] = at[6 + c];
+		rot[c * 3 + 2] = -at[3 + c];
+		pos[c] = at[9 + c];
+	}
+}
 
 // The structure program's bloom mark: whether this building may mark at all, and whether the uniform is on now.
 static int gStructMarkable = 0, gStructBloomOut = 0; // uBloomOut's values
@@ -8802,12 +9120,15 @@ static bool beginStructureFog(const char* surface, StructFogState& st, bool fogS
 	}
 	glfn.glUniform2f(gLocStructVpOrigin, (float)vp[0], (float)vp[1]);
 	glfn.glUniform2f(gLocStructVpSize, (float)vp[2], (float)vp[3]);
+	st.wet.begin(gWetStruct, gBldRot, gBldPos);
+	glfn.glActiveTexture((GLenum)active);
 	return true;
 }
 
-static void endStructureFog(const StructFogState& st) {
+static void endStructureFog(StructFogState& st) {
 	GLint active = GL_TEXTURE0;
 	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	st.wet.end();
 	glfn.glActiveTexture(GL_TEXTURE6);
 	glBindTexture(GL_TEXTURE_2D, (GLuint)st.tex6);
 	if (st.sampler6) glfn.glBindSampler(6, (GLuint)st.sampler6);
@@ -10182,6 +10503,7 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 		*GFX_HAS_VERTEX_ARRAYS && *GFX_USE_VERTEX_ARRAYS && *GFX_MIN_ARRAY_INDICES <= 0) {
 		const char* surface = *(const char* const*)rc;
 		const char* camera = *((const char* const*)rc + 1);
+		if (camera && gWet != 0.0f) takeCamera(camera, gBldRot, gBldPos);
 		active = surface && camera && *(const int*)(camera + 0x04) == 0 &&
 			(*(void* const* const*)surface)[0x144 / 4] == SET_DEPTH_MODE &&
 			*(const int*)(surface + 0x170) >= 3 && // base + lightmap + haze fit in one pass
@@ -10422,14 +10744,7 @@ static void __fastcall hookWeatherRender(void* self, void* /*edx*/, void* rc) {
 	((TerrainRenderFn)gOrigWeatherRender)(self, rc);
 	gWxSwallow = false;
 	if (!ours) return;
-	// The camera's own matrix at +0x70: flags, then its right, forward and up in the world, then its place.
-	const float* const at = (const float*)(camera + 0x74);
-	for (int c = 0; c < 3; ++c) {
-		w.rot[c * 3] = at[c];
-		w.rot[c * 3 + 1] = at[6 + c];
-		w.rot[c * 3 + 2] = -at[3 + c];
-		w.pos[c] = at[9 + c];
-	}
+	takeCamera(camera, w.rot, w.pos);
 	const bool rain = WEATHER_POOL[0x20064] != 0;
 	const int most = *(const int*)WEATHER_POOL, wanted = *(const int*)(WEATHER_POOL + 8);
 	w.rain = rain;

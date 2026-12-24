@@ -152,8 +152,8 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetShapeSpec(0..3);` | Metal and painted armour sheen (default 1) |
 | `TangerineTrees::SetShapeRim(0..1);` | Rim light on shapes (default off) |
 | `TangerineTrees::SetSunShafts(0..1);` | Sun shaft strength (default 0.25) |
-| `TangerineTrees::SetWeather(0..2);` | Redrawn rain and snow on maps that have them, and how much: `1` is the map's own amount, `0` the game's own drawing (default `0.5`). Nothing falls through roofs or bridges, it takes the light and the fog of the map, and rain splashes where it lands. If there is a `rain_indoor.ogg` in `base/sound`, it plays under a roof instead of the game's rain sound. "Show Weather" in the game's options still turns all of it off |
-| `TangerineTrees::SetWeatherDebug(0/1);` | `1` draws in red the rain and snow that a roof stops. Not saved (default `0`) |
+| `TangerineTrees::SetWeather(0..2);` | Redrawn rain and snow on maps that have them, and how much: `1` is the map's own amount, `0` the game's own drawing (default `0.5`). Nothing falls through roofs or bridges, it takes the light and the fog of the map, and rain splashes where it lands. Rain wets the ground and the floors and roofs of buildings: darker, with puddles that mirror the sky, hills and buildings. Snow settles on them and on bare ground. What is under a roof stays dry. If there is a `rain_indoor.ogg` in `base/sound`, it plays under a roof instead of the game's rain sound. "Show Weather" in the game's options still turns all of it off |
+| `TangerineTrees::SetWeatherDebug(0/1);` | `1` draws in red the rain and snow that a roof stops, and the ground and floors it keeps dry. Not saved (default `0`) |
 | `TangerineTrees::SetSoftParticles(0..3);` | Fade distance in metres at particle intersections (default 0.75, zero disables it) |
 | `TangerineTrees::Mode(0..5);` | `0` = Stock, `1` = Physical Material, `2` = Grenade Elasticity, `3` = LOD Tier, `4` = Orientation & Transitions, `5` = Remaster |
 | `TangerineTrees::Enable();` / `Disable();` / `Toggle();` | Toggle active mode vs. untouched Stock (`0`) |

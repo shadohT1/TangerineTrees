@@ -351,6 +351,28 @@ static void testLogic() {
 	}
 }
 
+// Weather straight down on a view from above, with a roof over its left half; the cover map is left bound to unit 10.
+static void halfRoofed() {
+	gWx.rain = gWx.cover = true;
+	gWx.seen = false;
+	gWxSeen = 60;
+	memset(gViewRot, 0, sizeof(gViewRot));
+	memset(gViewPos, 0, sizeof(gViewPos));
+	memset(gWx.axis, 0, sizeof(gWx.axis));
+	for (int i = 0; i < 3; ++i) gViewRot[i * 4] = gWx.axis[i][i] = 1.0f;
+	gWx.axis[2][2] = -1.0f;
+	gWx.origin[0] = gWx.origin[1] = 32.0f;
+	gWx.origin[2] = 0.0f;
+	std::vector<float> roof(64 * 64, 1.0f);
+	for (int i = 0; i < 64 * 64; ++i) if (i % 64 < 32) roof[i] = 0.49f; // 6 m above
+	glfn.glActiveTexture(GL_TEXTURE0 + 10);
+	glBindTexture(GL_TEXTURE_2D, TEX_ID_COVER);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 64, 64, 0, GL_DEPTH_COMPONENT, GL_FLOAT, roof.data());
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+}
+
 static void testOpenGL() {
 	WNDCLASSA wc = {};
 	wc.lpfnWndProc = DefWindowProcA;
@@ -617,6 +639,55 @@ static void testOpenGL() {
 				"Mode 5 tile0 albedo * lightmap exact display-RGB match");
 			check(abs((int)c1[0] - 123) <= 2 && abs((int)c1[1] - 95) <= 2 && abs((int)c1[2] - 45) <= 2,
 				"Mode 5 tile1 albedo * lightmap exact display-RGB match");
+
+			{ // Rain and snow on it: darker and whiter in the open, untouched under a roof (the map's left half).
+				const Weather wxWas = gWx;
+				const float wetWas = gWet;
+				float rotWas[9], posWas[3];
+				memcpy(rotWas, gViewRot, sizeof(rotWas)); memcpy(posWas, gViewPos, sizeof(posWas));
+				halfRoofed();
+				const GLuint other = TEX_ID_LIGHT;
+				glBindTexture(GL_TEXTURE_2D, other);
+				gMode = 5;
+				auto draw = [&](bool rain, unsigned char* out) {
+					gWx.rain = rain;
+					gCacheEpoch += 1000; // a new map: no waiting, but it wants a new cover map
+					moveWet();
+					const bool waited = !gWx.cover && gWet == 0.0f;
+					gWx.cover = true;
+					moveWet();
+					WetGround w; w.begin(gWetTerrain, gViewRot, gViewPos);
+					glDrawArrays(GL_TRIANGLES, 0, 6);
+					const bool on = w.on != NULL;
+					w.end();
+					GLint back = 0;
+					glfn.glActiveTexture(GL_TEXTURE0 + 10);
+					glGetIntegerv(GL_TEXTURE_BINDING_2D, &back);
+					glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, out);
+					return waited && on && gWet == (rain ? 1.0f : -1.0f) && back == (GLint)other;
+				};
+				static unsigned char rained[128 * 128 * 4], snowed[128 * 128 * 4];
+				glfn.glUniform3f(gLocHazeColor, 0, 0, 0); // no sky in it here: only how dark it gets
+				const bool kept = draw(true, rained);
+				glfn.glUniform3f(gLocHazeColor, 0.5f, 0.5f, 0.5f);
+				const bool keptToo = draw(false, snowed);
+				auto lum = [](const unsigned char* p, int x) { int n = 0; for (int y = 40; y < 88; ++y) n += p[(y * 128 + x) * 4 + 1]; return n / 48; };
+				printf("  wet ground, green: under the roof %d (dry %d), in the open %d (dry %d)\n", lum(rained, 40), lum(px, 40), lum(rained, 88), lum(px, 88));
+				check(kept && keptToo && glGetError() == GL_NO_ERROR, "Wet ground: at once on a new map, unit 10 put back");
+				printf("  snow on it: under the roof %d, in the open %d\n", lum(snowed, 40), lum(snowed, 88));
+				check(lum(snowed, 40) == lum(px, 40) && lum(snowed, 88) > lum(px, 88) + 8, "Snow on the ground: in the open, not under a roof");
+				check(lum(rained, 40) == lum(px, 40) && lum(rained, 88) < lum(px, 88) - 8, "Wet ground: darker in the open, dry under a roof");
+				gWx.origin[2] = -40.0f; // the same roof, 46 m above
+				glfn.glUniform3f(gLocHazeColor, 0, 0, 0);
+				const bool high = draw(true, rained);
+				glfn.glUniform3f(gLocHazeColor, 0.5f, 0.5f, 0.5f);
+				gWx.origin[2] = 0.0f;
+				check(high && lum(rained, 40) < lum(px, 40) - 8, "Wet ground: rain drifts in under a platform high above");
+				glBindTexture(GL_TEXTURE_2D, 0);
+				glDeleteTextures(1, &TEX_ID_COVER);
+				gWx = wxWas; gWet = wetWas; gWxSeen = 0;
+				memcpy(gViewRot, rotWas, sizeof(rotWas)); memcpy(gViewPos, posWas, sizeof(posWas));
+			}
 
 			// Also verify Mode 5 with Steps 3, 4 & 5 (sky snapshot + async PBO + atmospheric haze + occlusion) active
 			glClearColor(0.55f, 0.15f, 0.72f, 1.0f); // Simulated purple sky
@@ -1027,6 +1098,125 @@ static void testOpenGL() {
 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex6);
 		check(prog == 0 && active == GL_TEXTURE1 && (GLuint)tex6 == tex[2] && glGetError() == GL_NO_ERROR,
 			"Structure fog: program, active unit and unit 6 binding restored, GL_NO_ERROR");
+
+		{ // Rain and snow on a floor: darker and whiter in the open, untouched under a roof (the left half).
+			const Weather wxWas = gWx;
+			const float wetWas = gWet;
+			float rotWas[9], posWas[3];
+			memcpy(rotWas, gViewRot, sizeof(rotWas)); memcpy(posWas, gViewPos, sizeof(posWas));
+			halfRoofed();
+			gWx.origin[2] = 50.0f; // the floor is 50 m down
+			memcpy(gBldRot, gViewRot, sizeof(gBldRot)); memcpy(gBldPos, gViewPos, sizeof(gBldPos));
+			glBindTexture(GL_TEXTURE_2D, 0);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			auto blue = [&](int x) { int n = 0; for (int y = 16; y < 112; ++y) n += px[(y * 128 + x) * 4 + 2]; return n / 96; };
+			auto alpha = [&]() { for (int i = 3; i < 128 * 128 * 4; i += 4) if (px[i] != ref[i]) return false; return true; };
+			int got[2][2] = {};
+			bool same = true;
+			for (int i = 0; i < 2; ++i) {
+				gWet = i ? -1.0f : 1.0f;
+				same = draw(1000.0f, 2000.0f) && alpha() && same;
+				got[i][0] = blue(32); got[i][1] = blue(96);
+			}
+			gWet = 0.0f;
+			same = draw(1000.0f, 2000.0f) && maxDiff(ref) <= 1 && same;
+			const int dry = ref[(64 * 128 + 96) * 4 + 2];
+			printf("  a floor, blue %d: rain under the roof %d, in the open %d; snow %d, %d\n", dry, got[0][0], got[0][1], got[1][0], got[1][1]);
+			check(same && abs(got[0][0] - dry) <= 1 && abs(got[1][0] - dry) <= 1 && got[0][1] < dry - 5 && got[1][1] > dry + 30 &&
+				glGetError() == GL_NO_ERROR, "Weather on buildings: wet or white in the open, dry under a roof, alpha kept");
+
+			{ // A red wall 40 m ahead over a wet floor: its mirror image stays where it is when the view before was another one.
+				const float ahead[9] = { 1, 0, 0, 0, 0, -1, 0, 1, 0 }; // looking along the world's y, laid out like gViewRot
+				const float ca = cosf(0.14f), sa = sinf(0.14f); // that one: 8 degrees turned, and moved
+				const float turned[9] = { ca, 0, sa, sa, 0, -ca, 0, 1, 0 }, still[3] = {}, moved[3] = { 1.5f, -1.0f, 0.5f };
+				auto look = [&](const float* r, const float* p) {
+					float m[16] = {};
+					for (int k = 0; k < 3; ++k)
+						for (int c = 0; c < 3; ++c) { m[c * 4 + k] = r[c * 3 + k]; m[12 + k] -= r[c * 3 + k] * p[c]; }
+					m[15] = 1.0f;
+					glMatrixMode(GL_MODELVIEW);
+					glLoadMatrixf(m);
+				};
+				glMatrixMode(GL_PROJECTION);
+				glPushMatrix();
+				glLoadIdentity();
+				glFrustum(-0.5, 0.5, -0.5, 0.5, 0.5, 500.0);
+				glGetFloatv(GL_PROJECTION_MATRIX, gWx.seenProj);
+				const float floor3[4][4] = { { -60, 2, -3, 9 }, { 60, 2, -3, 9 }, { 60, 100, -3, 9 }, { -60, 100, -3, 9 } };
+				memcpy(gViewRot, ahead, sizeof(gViewRot)); memcpy(gBldRot, ahead, sizeof(gBldRot));
+				memset(gWx.origin, 0, sizeof(gWx.origin));
+				glfn.glActiveTexture(GL_TEXTURE0 + 10);
+				glBindTexture(GL_TEXTURE_2D, TEX_ID_COVER);
+				glClearColor(0, 0, 0, 1);
+				const float clear = 1.0f;
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 1, 1, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &clear);
+				static unsigned char plain[128 * 128 * 4], shown[2][128 * 128 * 4];
+				gWet = 1.0f;
+				gWx.seen = false;
+				glVertexPointer(3, GL_FLOAT, 16, floor3);
+				glfn.glActiveTexture(GL_TEXTURE1);
+				look(ahead, still);
+				bool drawn = draw(1000.0f, 2000.0f);
+				memcpy(plain, px, sizeof(plain));
+				for (int i = 0; i < 2; ++i) {
+					const float* const r = i ? turned : ahead, * const p = i ? moved : still;
+					look(r, p);
+					glPushAttrib(GL_ALL_ATTRIB_BITS);
+					for (GLenum unit : { GL_TEXTURE1, GL_TEXTURE0 }) { glfn.glActiveTexture(unit); glDisable(GL_TEXTURE_2D); }
+					glEnable(GL_DEPTH_TEST);
+					glDepthMask(GL_TRUE);
+					glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+					glColor3f(1, 0, 0);
+					glBegin(GL_QUADS);
+					glVertex3f(-10, 40, -3); glVertex3f(10, 40, -3); glVertex3f(10, 40, 20); glVertex3f(-10, 40, 20);
+					glEnd();
+					for (GLuint id : { TEX_ID_FXAA, TEX_ID_AO_DEPTH }) {
+						glBindTexture(GL_TEXTURE_2D, id);
+						glCopyTexImage2D(GL_TEXTURE_2D, 0, id == TEX_ID_FXAA ? GL_RGBA8 : GL_DEPTH_COMPONENT24, 0, 0, 128, 128, 0);
+						glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+						glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+					}
+					glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+					glPopAttrib();
+					glfn.glActiveTexture(GL_TEXTURE0);
+					glBindTexture(GL_TEXTURE_2D, tex[0]);
+					glfn.glActiveTexture(GL_TEXTURE1);
+					memcpy(gWx.seenRot, r, sizeof(gWx.seenRot)); memcpy(gWx.seenPos, p, sizeof(gWx.seenPos));
+					const float whole[4] = { 1, 1, 0, 0 };
+					memcpy(gWx.seenVp, whole, sizeof(whole));
+					gWx.seenDist[0] = 2.0f / gWx.seenProj[14];
+					gWx.seenDist[1] = (gWx.seenProj[10] - 1.0f) / gWx.seenProj[14];
+					gWx.seen = true;
+					look(ahead, still);
+					drawn = draw(1000.0f, 2000.0f) && drawn;
+					memcpy(shown[i], px, sizeof(px));
+				}
+				int one = 0, both = 0, either = 0, beside = 0;
+				for (int y = 0; y < 128; ++y)
+					for (int x = 0; x < 128; ++x) {
+						bool red[2];
+						const int at = (y * 128 + x) * 4;
+						for (int i = 0; i < 2; ++i) red[i] = shown[i][at] > plain[at] + 8 && shown[i][at + 2] < plain[at + 2];
+						one += red[0]; both += red[0] && red[1]; either += red[0] || red[1];
+						beside += (red[0] || red[1]) && (x < 46 || x > 81 || y >= 64); // the wall spans 48 to 80
+					}
+				printf("  mirrored wall: %d pixels, the same %d of %d after turning, beside it %d\n", one, both, either, beside);
+				check(drawn && one > 60 && both * 10 > either * 8 && beside == 0 && glGetError() == GL_NO_ERROR,
+					"Weather on buildings: a puddle mirrors the wall behind it, also when the camera turns and moves");
+				glMatrixMode(GL_PROJECTION);
+				glPopMatrix();
+				glMatrixMode(GL_MODELVIEW);
+				glLoadIdentity();
+				glVertexPointer(3, GL_FLOAT, 16, verts);
+				glDeleteTextures(1, &TEX_ID_FXAA);
+				glDeleteTextures(1, &TEX_ID_AO_DEPTH);
+				gFxaaTexW = gFxaaTexH = gSkyDepthW = gSkyDepthH = 0;
+				gWet = 0.0f;
+			}
+			glDeleteTextures(1, &TEX_ID_COVER);
+			gWx = wxWas; gWet = wetWas; gWxSeen = 0;
+			memcpy(gViewRot, rotWas, sizeof(rotWas)); memcpy(gViewPos, posWas, sizeof(posWas));
+		}
 
 		gLastSkyBlitTick.QuadPart -= gSkySnapFreq.QuadPart;
 		check(!beginStructureFog(surf, st), "Structure fog: stale sky snapshot falls back to stock");
