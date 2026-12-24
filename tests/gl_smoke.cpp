@@ -1156,6 +1156,30 @@ static void testOpenGL() {
 			printf("  metal mark alpha: off %d, on %d, blended %d, painted %d, glow core %d\n", metalOff, metalOn, metalBlend, paint, glowCore);
 			check(metalOff == 255 && metalOn == 241 && metalBlend == 255 && paint == 255 && glowCore <= 1 &&
 				memcmp(offRgb, onRgb, 3) == 0, "Metal mark: only with reflections on, only unblended metal, colour unchanged, bloom's mark kept");
+			// Glass (65536 above the material code: relief B is its mask, not a halo) marks 251 where the mask is white, over
+			// metal 1 in the frame too; where it is black the frame's own row holds. It neither glows nor blooms.
+			auto relief = [&](uint8_t b, uint8_t a) {
+				const unsigned char texel[4] = { 128, 128, b, a };
+				glfn.glActiveTexture(GL_TEXTURE7);
+				glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
+				glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+				glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+				glfn.glActiveTexture(GL_TEXTURE1);
+			};
+			uint8_t plainRgb[3], glassRgb[3], haloRgb[3];
+			relief(0, 0);
+			const int frame = alphaOf(65536.0f, 1.0f, 1.0f, false, plainRgb), metalFrame = alphaOf(65536.0f + 246.0f, 1.0f, 1.0f, false, rgb);
+			relief(255, 0);
+			const int glass = alphaOf(65536.0f, 1.0f, 1.0f, false, glassRgb), glassMetal = alphaOf(65536.0f + 246.0f, 1.0f, 1.0f, false, rgb);
+			const int glassOff = alphaOf(65536.0f, 1.0f, 0.0f, false, rgb), glassBlend = alphaOf(65536.0f, 1.0f, 1.0f, true, rgb);
+			const int halo = alphaOf(0.0f, 1.0f, 1.0f, false, haloRgb);
+			alphaOf(0.0f, bloomNow, 0.0f, false, rgb);
+			relief(0, 255);
+			printf("  glass mark alpha: glass %d, over metal %d, frame %d, metal frame %d, off %d, blended %d, a halo %d\n",
+				glass, glassMetal, frame, metalFrame, glassOff, glassBlend, halo);
+			check(glass == 251 && glassMetal == 251 && frame == 255 && metalFrame == 241 && glassOff == 255 && glassBlend == 255 &&
+				halo == 255 && memcmp(plainRgb, glassRgb, 3) == 0 && memcmp(plainRgb, haloRgb, 3) != 0,
+				"Glass mark: only where the mask is white, the frame keeps its own row, no glow and no bloom");
 		}
 
 		// Sun-facing relief: a wall facing the camera (identity camera, so world = eye), u running across it, height
@@ -3125,7 +3149,7 @@ static void testOpenGL() {
 			const float sunWas = gSunShadow;
 			const int contactWas = gContactMask;
 			gSunShadow = 0.0f; gContactMask = 0;
-			enum { CARD = 1, SMOKE = 2, SHAPE = 4, DIM = 8, GOLD = 16 };
+			enum { CARD = 1, SMOKE = 2, SHAPE = 4, DIM = 8, GOLD = 16, GLASS = 32, COVER = 64 };
 			auto room = [&](int with) {
 				const float light = with & DIM ? 0.06f : 1.0f;
 				glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 100.0);
@@ -3138,6 +3162,7 @@ static void testOpenGL() {
 					BldStencil mark(!(with & SHAPE));
 					glColor4f(0.4f * light, 0.4f * light, 0.4f * light, 240.0f / 255.0f);
 					if (with & GOLD) glColor4f(0.52f, 0.36f, 0.19f, 240.0f / 255.0f);
+					if (with & GLASS) glColor4f(0.03f, 0.03f, 0.03f, 251.0f / 255.0f);
 					quad(-10.0f, -1.0f, -0.5f, 40.0f, -1.0f, -40.0f);
 					glColor4f(0.9f * light, 0.15f * light, 0.15f * light, 1.0f);
 					if (with & GOLD) glColor4f(0.52f, 0.36f, 0.19f, 1.0f);
@@ -3147,6 +3172,13 @@ static void testOpenGL() {
 					BldStencil shape(false);
 					glColor4f(0.1f, 0.1f, 1.0f, 1.0f);
 					quad(-1.6f, -1.0f, -3.0f, -0.6f, 0.4f, -3.0f);
+				}
+				if (with & COVER) { // smoke right before the camera, over the floor too
+					noteSeeThrough(clearImage);
+					glDepthMask(GL_FALSE); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+					glColor4f(0.0f, 1.0f, 0.0f, 0.8f);
+					quad(-3.0f, -3.0f, -1.0f, 3.0f, 3.0f, -1.0f);
+					glDisable(GL_BLEND); glDepthMask(GL_TRUE);
 				}
 				if (with & SMOKE) {
 					noteSeeThrough(clearImage);
@@ -3240,6 +3272,21 @@ static void testOpenGL() {
 			for (int i = 0; i < 128 * 128; ++i) most = (std::max)(most, luma(dbg, i) - 1.4f * luma(other, i));
 			printf("  reflections: in a dark room, at most %.1f above 1.4 times a pixel's brightness\n", most);
 			check(most <= 1.0f, "Reflections: at full strength a dark room stays dark");
+			// Glass, a near-black pane: it mirrors the wall untinted and past metal's 1.4, but adds next to nothing in the dark.
+			shot(dbg, GLASS, 1.0f);
+			const int paneRed = at(dbg, 40, 36, 0), paneGreen = at(dbg, 40, 36, 1), paneOpen = at(dbg, 120, 30, 0);
+			shot(dbg, GLASS | DIM, 1.0f);
+			const int paneDim = at(dbg, 40, 36, 0);
+			shot(dbg, GLASS | SHAPE, 1.0f);
+			printf("  reflections: glass before the red wall %d,%d (stock 8), nothing to mirror %d, in a dark room %d, on a shape %d\n",
+				paneRed, paneGreen, paneOpen, paneDim, at(dbg, 40, 36, 0));
+			check(paneRed >= 30 && paneGreen <= paneRed / 3 && abs(paneOpen - 8) <= 1 && paneDim <= 12 && abs(at(dbg, 40, 36, 0) - 8) <= 1,
+				"Reflections: dark glass mirrors the wall, stays dark in a dark room, and only on a building");
+			shot(dbg, GLASS | COVER, 1.0f);
+			const int coveredRed = at(dbg, 40, 36, 0);
+			room(GLASS | COVER); grab(other); discardPostView();
+			printf("  reflections: glass behind smoke, red %d (without reflections %d)\n", coveredRed, at(other, 40, 36, 0));
+			check(abs(coveredRed - at(other, 40, 36, 0)) <= 1, "Reflections: a pane behind smoke does not shine through it");
 			// Gold beside gold stays that gold: multiplying the two colours once turned the corners of a gold room orange.
 			float worst[3] = {};
 			for (int i = 0; i < 3; ++i) {
@@ -3286,7 +3333,7 @@ static void testOpenGL() {
 				glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x821A /* GL_DEPTH_STENCIL_ATTACHMENT */, GL_TEXTURE_2D, tex[1], 0);
 				glViewport(0, 0, FW, FH);
 				std::vector<uint8_t> frame((size_t)FW * FH * 4);
-				auto hall = [&](float yaw) {
+				auto hall = [&](float yaw, bool glass) {
 					glMatrixMode(GL_PROJECTION); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.05625, 0.05625, 0.1, 300.0);
 					glMatrixMode(GL_MODELVIEW); glLoadIdentity(); glRotatef(yaw, 0.0f, 1.0f, 0.0f);
 					glClearColor(0.4f, 0.5f, 0.6f, 1.0f);
@@ -3296,6 +3343,7 @@ static void testOpenGL() {
 					{
 						BldStencil mark(true);
 						glColor4f(0.4f, 0.4f, 0.4f, 240.0f / 255.0f);
+						if (glass) glColor4f(0.03f, 0.03f, 0.03f, 251.0f / 255.0f);
 						quad(-30.0f, -1.8f, 20.0f, 30.0f, -1.8f, -10.0f);
 						glColor4f(0.6f, 0.15f, 0.15f, 1.0f);
 						quad(-30.0f, -1.8f, -10.0f, 30.0f, 4.0f, -10.0f);
@@ -3310,10 +3358,12 @@ static void testOpenGL() {
 				const int POINTS = 48;
 				uint8_t before[POINTS][3] = {};
 				bool seen[POINTS] = {};
+				for (bool glass : { false, true }) {
 				int jump = 0, followed = 0, moved = 0;
+				memset(seen, 0, sizeof(seen));
 				for (int f = 0; f <= 240; ++f) {
 					const float yaw = f * 0.25f;
-					hall(yaw);
+					hall(yaw, glass);
 					applyFxaa(0, 0, FW, FH);
 					glReadPixels(0, 0, FW, FH, GL_RGBA, GL_UNSIGNED_BYTE, frame.data());
 					const float a = yaw * 3.14159265f / 180.0f;
@@ -3335,9 +3385,11 @@ static void testOpenGL() {
 					}
 				}
 				// 13 now; 23 with the surfaces' facing kept in 8 bits, which made mirrored edges wobble.
-				printf("  reflections while turning: %d steps followed, %d changed, largest change %d\n", followed, moved, jump);
-				check(followed > 2000 && moved > 200 && jump <= 16,
+				printf("  reflections while turning, %s: %d steps followed, %d changed, largest change %d\n", glass ? "glass" : "metal",
+					followed, moved, jump);
+				check(followed > 2000 && moved > 200 && jump <= 16, glass ? "Reflections while turning: glass does not pop either" :
 					"Reflections while turning: what a point on the floor mirrors drifts, it does not pop");
+				}
 				glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
 				glfn.glDeleteFramebuffers(1, &fbo);
 				glDeleteTextures(2, tex);
