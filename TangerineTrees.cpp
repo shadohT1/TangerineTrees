@@ -5542,6 +5542,18 @@ static void captureAoIndoor() {
 	gAoProjValid = false;
 }
 
+// Where the camera is and looks, from the world view matrix that is current when terrain or a building is about to be
+// drawn. Deep inside a base only buildings are, and without this the walls' sun relief and the sky's light on players
+// would go stale and switch off there.
+static void captureCamera() {
+	float m[16];
+	glGetFloatv(GL_MODELVIEW_MATRIX, m);
+	for (int c = 0; c < 3; ++c)
+		for (int i = 0; i < 3; ++i) gViewRot[c * 3 + i] = m[c * 4 + i];
+	for (int c = 0; c < 3; ++c) gViewPos[c] = -(m[c * 4] * m[12] + m[c * 4 + 1] * m[13] + m[c * 4 + 2] * m[14]);
+	QueryPerformanceCounter(&gViewTick);
+}
+
 // While contact shadows or reflections are on, a building (and terrain, with SetContactMask(2)) sets stencil bit 0x80 where it passes
 // depth and a shape (or terrain, with 1) drawn later clears it, so the bit marks the pixels that cast no contact. The
 // first mark of each frame clears the bit. Other stencil bits and all state are kept; with fewer than 8 stencil bits
@@ -9576,6 +9588,11 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 			gBackdrop = BackdropDone;
 		}
 	}
+	const char* maskSurface = rc ? *(const char* const*)rc : NULL;
+	const char* maskCamera = rc ? *((const char* const*)rc + 1) : NULL;
+	const bool view3D = maskSurface && maskCamera && *(const int*)(maskCamera + 0x04) == 0 &&
+		(*(void* const* const*)maskSurface)[0x144 / 4] == SET_DEPTH_MODE;
+	if (view3D && gMode > 0) captureCamera(); // before beginStructureFog lights the relief with it
 	// gHasLastWrittenWorldHaze: the Mode 5 world haze sync (SetWorldHaze) is live right now.
 	const bool fogSync = gWorldHazeSync && gHasLastWrittenWorldHaze && !gSkyClamp;
 	const bool relief = gBldReliefTex && !gBldSwaps.empty();
@@ -9590,10 +9607,6 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 			beginStructureFog(surface, st, fogSync, relief);
 	}
 	++gStructDraws[active ? 1 : 0];
-	const char* maskSurface = rc ? *(const char* const*)rc : NULL;
-	const char* maskCamera = rc ? *((const char* const*)rc + 1) : NULL;
-	const bool view3D = maskSurface && maskCamera && *(const int*)(maskCamera + 0x04) == 0 &&
-		(*(void* const* const*)maskSurface)[0x144 / 4] == SET_DEPTH_MODE;
 	if (view3D) {
 		captureBounceView("building");
 		if (gMode > 0) captureAoIndoor();
@@ -10102,15 +10115,10 @@ static void __fastcall hookTerrainRender(void* self, void* /*edx*/, void* rc) {
 	}
 
 	if (gMode > 0 && rc && self) { // the camera's own matrix: building relief, contact shadows, sun shafts
-		float m[16];
-		glGetFloatv(GL_MODELVIEW_MATRIX, m);
+		captureCamera();
 #ifdef TT_GROUND_BENCH
-		memcpy(groundMatrix, m, sizeof(m));
+		glGetFloatv(GL_MODELVIEW_MATRIX, groundMatrix);
 #endif
-		for (int c = 0; c < 3; ++c)
-			for (int i = 0; i < 3; ++i) gViewRot[c * 3 + i] = m[c * 4 + i];
-		for (int c = 0; c < 3; ++c) gViewPos[c] = -(m[c * 4] * m[12] + m[c * 4 + 1] * m[13] + m[c * 4 + 2] * m[14]);
-		QueryPerformanceCounter(&gViewTick);
 		// SimTerrain::RenderImage +0x18 is its SimTerrain (constructor, 0x005352f0).
 		const char* const owner = (const char*)self + 0x18;
 		gSunWorld = isReadableMemoryRange(owner, sizeof(void*)) ? *(const char* const*)owner : NULL;

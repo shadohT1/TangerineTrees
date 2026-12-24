@@ -2805,6 +2805,19 @@ static void testOpenGL() {
 		static const char shadowsOn = 1;
 		const float* dirWas = gPlanetShadowDir;
 		const char* shadowsWas = gPlanetShadows;
+		// Deep inside a base only a building tells where the camera looks (captureCamera in its hook).
+		glMatrixMode(GL_MODELVIEW);
+		glLoadIdentity();
+		glRotatef(-90.0f, 1.0f, 0.0f, 0.0f); // Tribes: Z up, looking along +Y
+		glTranslatef(-3.0f, -5.0f, -7.0f);
+		gViewTick.QuadPart = 0;
+		captureCamera();
+		glLoadIdentity();
+		check(gViewTick.QuadPart != 0 && fabsf(gViewPos[0] - 3) + fabsf(gViewPos[1] - 5) + fabsf(gViewPos[2] - 7) < 1e-4f &&
+			fabsf(gViewRot[5] + 1) < 1e-4f && fabsf(gViewRot[7] - 1) < 1e-4f, // world +Y is ahead, world up is up
+			"Camera: its place and direction come from the world view matrix, at a building as at terrain");
+		gViewPos[0] = gViewPos[1] = gViewPos[2] = 0.0f; // the shape shadow tests below stand at the origin
+		gViewTick.QuadPart = 0;
 		for (int i = 0; i < 9; ++i) gViewRot[i] = i % 4 == 0 ? 1.0f : 0.0f;
 		gSunShadow = 0.5f;
 		scene(); applyFxaa(0, 0, 128, 128); glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, noSun);
