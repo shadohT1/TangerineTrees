@@ -294,6 +294,42 @@ static void testLogic() {
 		resetToDefaults();
 	}
 
+	// A broken install says what is wrong: which picture folders are empty, and on an unknown exe (this test is one) why
+	// the plugin did not start. The update ZIP brings only buildings.
+	{
+		char tmp[MAX_PATH];
+		GetTempPathA(MAX_PATH, tmp);
+		const std::string root = std::string(tmp) + "tt_smoke_install", note = root + "\\note.txt";
+		CreateDirectoryA(root.c_str(), NULL);
+		std::vector<std::string> seen;
+		for (const char* sub : { "buildings", "textures", "detail" }) {
+			const std::string dir = root + "\\" + sub;
+			CreateDirectoryA(dir.c_str(), NULL);
+			seen.push_back(emptyPictureFolders(root)); // a folder without a PNG counts as empty
+			std::ofstream(dir + "\\a.png") << "x";
+		}
+		seen.push_back(emptyPictureFolders(root));
+		check(seen == std::vector<std::string>{ "textures, detail, buildings", "textures, detail", "detail", "" },
+			"Install: the picture folders without a PNG are named, and a full install names none");
+
+		std::string text;
+		if (!isSupportedTribesExe()) {
+			writeWrongExeNote(note);
+			std::ifstream in(note, std::ios::binary);
+			text.assign(std::istreambuf_iterator<char>(in), {});
+		}
+		check(text.find("did not start") != std::string::npos && text.find("gl_smoke") != std::string::npos &&
+			text.find("AfterHope 1.41") != std::string::npos,
+			"Install: on an unknown exe a note says why the plugin did not start, which exe it is and which it needs");
+
+		for (const char* sub : { "buildings", "textures", "detail" }) {
+			DeleteFileA((root + "\\" + sub + "\\a.png").c_str());
+			RemoveDirectoryA((root + "\\" + sub).c_str());
+		}
+		DeleteFileA(note.c_str());
+		RemoveDirectoryA(root.c_str());
+	}
+
 	{
 		// The per-map normals equal the per-frame ones wherever a vertex has all its triangles: a 20x20-square
 		// patch of a 257x257 map, built with the same checkerboard diagonals, compared on its inner vertices.
