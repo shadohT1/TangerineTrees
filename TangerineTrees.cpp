@@ -1,6 +1,6 @@
 // TangerineTrees: OpenGL terrain inspection and remaster plugin for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v1.0.0):
+// Features (v1.0.1):
 //  - Hooks SimTerrain::RenderImage::render via its vtable slot (0x00667940 -> 0x00534ef0),
 //    chaining cleanly with prior hooks and returning immediately to untouched stock rendering
 //    whenever disabled (Mode 0).
@@ -93,7 +93,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
-static const char* VERSION = "1.0.0";
+static const char* VERSION = "1.0.1";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
@@ -8683,14 +8683,16 @@ void WetLocs::find(GLuint prog) {
 	for (int i = 0; i < 11; ++i) *at[i] = glfn.glGetUniformLocation(prog, names[i]);
 }
 
-// Once a view, at the terrain. Ground and roofs take 4 s to get wet, white or dry; on a new map they are so at once.
+// At the terrain, at buildings, as some maps show no terrain, and at the end of every view. Ground and roofs take 4 s to get
+// wet, white or dry; on a new map they are so at once.
 static void moveWet() {
 	static LARGE_INTEGER freq = {}, last = {}, fresh = {};
 	static uint64_t epoch = 0;
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
 	if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-	if (epoch != gCacheEpoch) { // the map known is the old one's: the weather draws it anew
+	// The map known is the old one's: the weather draws it anew. Without terrain only a second without a view tells.
+	if (epoch != gCacheEpoch || now.QuadPart - last.QuadPart > freq.QuadPart) {
 		epoch = gCacheEpoch;
 		fresh = now;
 		gWx.cover = gWx.seen = false;
@@ -11181,7 +11183,10 @@ static void __fastcall hookInteriorRender(void* self, void* /*edx*/, void* rc) {
 	const char* maskCamera = rc ? *((const char* const*)rc + 1) : NULL;
 	const bool view3D = maskSurface && maskCamera && *(const int*)(maskCamera + 0x04) == 0 &&
 		(*(void* const* const*)maskSurface)[0x144 / 4] == SET_DEPTH_MODE;
-	if (view3D && gMode > 0) captureCamera(); // before beginStructureFog lights the relief with it
+	if (view3D && gMode > 0) {
+		captureCamera(); // before beginStructureFog lights the relief with it
+		if (gWet != 0.0f) moveWet(); // and draws what still lies there from the last map
+	}
 	// gHasLastWrittenWorldHaze: the Mode 5 world haze sync (SetWorldHaze) is live right now.
 	const bool fogSync = gWorldHazeSync && gHasLastWrittenWorldHaze && !gSkyClamp;
 	const bool relief = !gSwapOf.empty();
@@ -11878,6 +11883,7 @@ static void discardPostView() {
 
 static void postBeforeHud(const void* ctl) {
 	resetSoftFxView();
+	if (gMode > 0) moveWet();
 	const bool wantPost = (gWx.pending || gFxaa || gSharpen > 0.0f || gSunShafts > 0.0f || gBloom > 0.0f ||
 		gAo > 0.0f || gSunShadow > 0.0f || gAoDebug || gradeActive() || bounceWanted() || reflectWanted()) && gMode > 0;
 	// ensureGLReady also detects a reused context handle and lost objects, so a HUD-first frame (indoors,
