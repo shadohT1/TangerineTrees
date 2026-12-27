@@ -928,6 +928,13 @@ static void testOpenGL() {
 				glfn.glUniform3f(gLocHazeColor, 0.5f, 0.5f, 0.5f);
 				gWx.origin[2] = 0.0f;
 				check(high && lum(rained, 40) < lum(px, 40) - 8, "Wet ground: rain drifts in under a platform high above");
+				const bool lay = gWet == 1.0f;
+				Sleep(1100); // the next map loads, and shows no terrain that would tell
+				postBeforeHud(NULL); // every view ends there
+				const bool gone = gWet == 0.0f && !gWx.cover;
+				gWx.cover = true; // the same map after all, back from the command map: the weather has drawn it again
+				postBeforeHud(NULL);
+				check(lay && gone && gWet == 1.0f, "Wet ground: gone after a second without a view, and at once back with the weather");
 				glBindTexture(GL_TEXTURE_2D, 0);
 				glDeleteTextures(1, &TEX_ID_COVER);
 				gWx = wxWas; gWet = wetWas; gWxSeen = 0;
