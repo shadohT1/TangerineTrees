@@ -25,7 +25,7 @@ So far it has been tested on one graphics card only, an AMD Radeon RX 7800 XT. I
 
 ## Install
 
-1. Download `TangerineTrees-v1.0.0.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases), which also list what is new in each version. To upgrade from v0.7.0 or later, the small `TangerineTrees-v1.0.0-update.zip` is enough. From before v0.7.3, also save [`hud.cs`](https://github.com/shadohT1/TangerineTrees/raw/v1.0.0/config/libs/std.hud/hud.cs) over the one in `config\libs\std.hud\`.
+1. Download `TangerineTrees-v1.0.1.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases), which also list what is new in each version. To upgrade from v0.7.0 or later, the small `TangerineTrees-v1.0.1-update.zip` is enough. From before v0.7.3, also save [`hud.cs`](https://github.com/shadohT1/TangerineTrees/raw/v1.0.1/config/libs/std.hud/hud.cs) over the one in `config\libs\std.hud\`.
 2. Close Tribes. Extract `TangerineTrees.dll` and the `TangerineTrees\` folder into the game's `plugins\` folder.
 3. Optional: copy the ZIP's `config\` contents into the game's `config\` folder for the menu, and its `base\sound\` folder into `base\` for the new rain and snow sounds.
 4. Start Tribes in OpenGL mode. The remaster is already on.
@@ -57,7 +57,7 @@ Close Tribes and delete everything in `plugins\` whose name starts with `Tangeri
 
 ## Build
 
-With the Visual Studio C++ tools installed, `build.cmd` builds `Release\TangerineTrees.dll`, and `build.cmd check` also runs the tests.
+With the Visual Studio C++ tools installed, `build.cmd` builds `TangerineTrees.dll`. `build.cmd check` builds it in `Release\` and also runs the tests.
 
 ## License
 
