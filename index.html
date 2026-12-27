@@ -43,6 +43,9 @@ figure.wide{grid-column:1/-1}
 .cmp:fullscreen img{object-fit:contain}
 figcaption{display:flex;gap:12px;align-items:center;justify-content:space-between;padding-top:10px}
 figcaption button{flex:none;padding:0 12px;font-size:15px}
+.film{margin:16px auto 20px}
+.film video{display:block;width:100%;height:auto;aspect-ratio:16/9;background:#041416}
+.film figcaption{color:var(--soft)}
 footer{background:var(--deep);color:var(--soft)}
 footer p+p{margin-top:8px}
 footer a{color:var(--ink)}
@@ -52,14 +55,18 @@ footer a{color:var(--ink)}
 <body>
 <header>
 <h1>Tribes stock vs remaster</h1>
-<p style="margin-inline:auto;max-width:1240px">Drag across any picture. Stock Tribes 1.40 is on the left of the line, the TangerineTrees remaster on the right.</p>
+<figure class="film">
+<video controls playsinline preload="none" width="1280" height="720" poster="img/video.webp" src="video/tangerinetrees-1.0.mp4" aria-label="Release video of TangerineTrees 1.0, stock beside the remaster"></video>
+<figcaption>The release video: 80 seconds, 27 MB. The sound is the game's own, so some scenes are silent.</figcaption>
+</figure>
+<p style="margin-inline:auto;max-width:1240px">Drag across any picture below. Stock Tribes 1.40 is on the left of the line, the TangerineTrees remaster on the right.</p>
 </header>
 <nav aria-label="All pictures"><div><span>Set every picture to</span>
 <button id="all-stock" data-v="100">Stock</button><button id="all-half" data-v="50" aria-pressed="true">Half and half</button><button id="all-new" data-v="0">Remaster</button></div></nav>
 <main id="maps"></main>
 <footer>
 <p>Each pair was taken in the same game from the same camera, about a second apart, so clouds, rain and moving parts can differ slightly. The pictures are 1920x1080 and unedited apart from compression.</p>
-<p>Remaster: the TangerineTrees Quality preset with bloom at 150%, light bounce at 200%, reflections at 100% and a light cool colour grade, plus a sky from the MarmaladeSkies plugin. The pictures show v1.0.0. Stock: both plugins turned off.</p>
+<p>Remaster: the TangerineTrees Quality preset with bloom at 150%, light bounce at 200%, reflections at 100% and a light cool colour grade, plus a sky from the MarmaladeSkies plugin. The pictures and the video show v1.0.0. Stock: both plugins turned off.</p>
 <p><a href="https://github.com/shadohT1/TangerineTrees">TangerineTrees on GitHub</a></p>
 </footer>
 <script>
