@@ -149,6 +149,56 @@ static void testLogic() {
 		clearImageCache();
 	}
 
+	// Pixels in a bank come back unchanged and take address space only while it is open
+	{
+		const std::vector<std::vector<uint8_t>> levels = { std::vector<uint8_t>(32u << 20, 7), { 1, 2, 3 } };
+		auto freeMb = []() {
+			MEMORYSTATUSEX ms = { sizeof(ms) };
+			GlobalMemoryStatusEx(&ms);
+			return (int)(ms.ullAvailVirtual >> 20);
+		};
+		const int before = freeMb();
+		const PixelBank bank = bankPixels(levels);
+		const int closed = freeMb();
+		std::shared_ptr<const uint8_t> view = openBank(bank);
+		const int open = freeMb();
+		const bool same = view && !memcmp(view.get(), levels[0].data(), levels[0].size()) &&
+			!memcmp(view.get() + levels[0].size(), levels[1].data(), 3);
+		view.reset();
+		check(same && bank.bytes == (32u << 20) + 3 && before - closed < 2 && closed - open >= 32 && freeMb() - open >= 32 &&
+			!openBank(PixelBank()) && !bankPixels({}).section, "Pixel bank: bytes kept, no address space while closed");
+	}
+
+	// The fingerprint never hides a match: over pictures 0.95 to 1.00 alike, whatever reaches 0.99 is reported exactly
+	{
+		uint32_t seed = 3;
+		auto noise = [&]() { return (int)((seed = seed * 1664525u + 1013904223u) >> 24); };
+		bool exact = true;
+		int matches = 0, others = 0, skipped = 0;
+		for (int size : { 4, 16, 48, 64 })
+			for (int blur = 0; blur < 2; ++blur) // fine noise, and large shapes that the fingerprint sees
+				for (int step = 0; step <= 60; ++step) {
+					std::vector<uint8_t> a((size_t)size * size * 4, 255), b;
+					for (int y = 0; y < size; ++y)
+						for (int x = 0; x < size; ++x)
+							a[((size_t)y * size + x) * 4 + 1] = (uint8_t)(blur ? 40 + 60 * (x * 3 / size) + 30 * (y * 2 / size) : noise());
+					b = a;
+					for (size_t i = 1; i < b.size(); i += 4) b[i] = (uint8_t)(std::max)(0, (std::min)(255, b[i] + (noise() - 128) * step / 100));
+					BldMaster m;
+					std::vector<float> ga, gb;
+					float print[BLD_PRINT * BLD_PRINT], full = 0.0f;
+					exact = exact && makeBuildingRef("a", a.data(), size, size, m) && greyUnit(b.data(), (size_t)size * size, gb) &&
+						greyUnit(a.data(), (size_t)size * size, ga);
+					for (size_t i = 0; i < ga.size(); ++i) full += gb[i] * ga[i];
+					greyPrint(gb, size, size, print);
+					const float fast = correlateRef(gb, print, m.refs[0]);
+					(full >= 0.99f ? matches : others)++;
+					skipped += fast == 0.0f;
+					exact = exact && (full >= 0.99f ? fast == full : fast < 0.99f);
+				}
+		check(exact && matches > 100 && others > 50 && skipped > 0, "Buildings: the fingerprint finds exactly the matches of the full comparison");
+	}
+
 	// Verify all visual presets have live sky-fog sync enabled (zero white-fog regression)
 	{
 		bool allSynced = (kPresetCount == 8);
@@ -172,6 +222,7 @@ static void testLogic() {
 		gBldShine = 0.75f;
 		gBldDetailRange = 12.0f;
 		gBldLamps = false;
+		gBldPack = true;
 		gSkyClamp = true;
 		gAoBias = 0.35f; // AO bias persists like the other AO knobs (L3)
 		const std::string iniPath = "Release\\test_tangerine_prefs.ini";
@@ -180,14 +231,14 @@ static void testLogic() {
 		resetToDefaults();
 		check(gMode == 5 && gCurrentPreset == 0 && fabsf(gPicmip) < 1e-4f && fabsf(gAtmoFog - 1.0f) < 1e-3f,
 			"resetToDefaults restores balanced");
-		check(gBldEnabled && fabsf(gBldShine - 0.2f) < 1e-3f && gBldDetailRange == 6.0f && gBldLamps && !gSkyClamp,
+		check(gBldEnabled && fabsf(gBldShine - 0.2f) < 1e-3f && gBldDetailRange == 6.0f && gBldLamps && !gBldPack && !gSkyClamp,
 			"resetToDefaults restores the building and horizon settings");
 
 		check(loadPrefsFromFile(iniPath), "loadPrefsFromFile reads saved .ini");
 		check(gMode == 5 && gCurrentPreset == 6 && fabsf(gPicmip - 4.5f) < 1e-3f &&
 			fabsf(gSkyBlend - 0.62f) < 1e-3f && fabsf(gAtmoFog - 1.25f) < 1e-3f && fabsf(gSaturation - 0.52f) < 1e-3f,
 			"ini round-trip restores preset and fine-tune override");
-		check(!gBldEnabled && fabsf(gBldShine - 0.75f) < 1e-3f && gBldDetailRange == 12.0f && !gBldLamps && gSkyClamp,
+		check(!gBldEnabled && fabsf(gBldShine - 0.75f) < 1e-3f && gBldDetailRange == 12.0f && !gBldLamps && gBldPack && gSkyClamp,
 			"ini round-trip restores the building and horizon settings");
 		{
 			const char* getArgs[2] = { "Get", "aobias" };
@@ -676,6 +727,70 @@ static void testOpenGL() {
 			check(abs((int)c1[0] - 123) <= 2 && abs((int)c1[1] - 95) <= 2 && abs((int)c1[2] - 45) <= 2,
 				"Mode 5 tile1 albedo * lightmap exact display-RGB match");
 
+			{ // The depth and the stencil mark that the engine's terrain would have left, laid down by the pass itself: the same
+				// to the last bit, without colour; the ground then covers every pixel of it.
+				const DiagVert hill[4] = { { -31.3f, -17.7f, -3.1f, 1, 0, 0, 0, 0, 1, 1 }, { 23.9f, -29.4f, 7.7f, 1, 0, 0, 0, 0, 1, 1 },
+					{ 37.1f, 33.3f, -9.2f, 1, 0, 0, 0, 0, 1, 1 }, { -19.6f, 41.8f, 12.4f, 1, 0, 0, 0, 0, 1, 1 } };
+				const uint16_t corners[6] = { 0, 1, 2, 0, 2, 3 };
+				glPushAttrib(GL_ALL_ATTRIB_BITS);
+				glfn.glBufferData(GL_ARRAY_BUFFER, sizeof(hill), hill, GL_STREAM_DRAW);
+				glfn.glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(corners), corners, GL_STREAM_DRAW);
+				glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity(); glFrustum(-0.1, 0.1, -0.1, 0.1, 0.1, 500.0);
+				glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();
+				glTranslatef(0.7f, -3.3f, -38.9f); glRotatef(-71.3f, 1, 0, 0); glRotatef(23.7f, 0, 0, 1);
+				glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glEnable(GL_POLYGON_OFFSET_FILL);
+				glStencilFunc(GL_ALWAYS, 0x80, 0x80); glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+				glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+				gTerrainUnitsNow = 8.0f;
+				static float depth[2][128 * 128];
+				static unsigned char mark[2][128 * 128], laid[128 * 128 * 4], ground[128 * 128 * 4];
+				bool stateKept = true;
+				for (int ours = 0; ours < 2; ++ours) {
+					glDepthMask(GL_TRUE);
+					glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+					if (ours) {
+						glDepthMask(GL_FALSE);
+						layTerrainDepth(6, true, true);
+						GLint program = 0; GLboolean colours[4] = {}, writes = GL_TRUE; GLfloat units = 0.0f;
+						glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+						glGetBooleanv(GL_COLOR_WRITEMASK, colours);
+						glGetBooleanv(GL_DEPTH_WRITEMASK, &writes);
+						glGetFloatv(GL_POLYGON_OFFSET_UNITS, &units);
+						stateKept = program == (GLint)gTerrainProg && colours[0] && colours[1] && colours[2] && colours[3] && !writes &&
+							units == 7.0f && !glIsEnabled(GL_STENCIL_TEST);
+					} else { // as the engine draws
+						glfn.glUseProgram(0);
+						glPolygonOffset(0.0f, 8.0f);
+						glEnable(GL_STENCIL_TEST);
+						glBegin(GL_TRIANGLES);
+						for (uint16_t c : corners) glVertex3fv(&hill[c].x);
+						glEnd();
+						glDisable(GL_STENCIL_TEST);
+						glfn.glUseProgram(gTerrainProg);
+					}
+					glReadPixels(0, 0, 128, 128, GL_DEPTH_COMPONENT, GL_FLOAT, depth[ours]);
+					glReadPixels(0, 0, 128, 128, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, mark[ours]);
+				}
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, laid);
+				glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, NULL);
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, ground);
+				int marked = 0, tinted = 0, bare = 0;
+				for (int i = 0; i < 128 * 128; ++i) {
+					const bool blue[2] = { laid[i * 4] == 0 && laid[i * 4 + 2] == 255, ground[i * 4] == 0 && ground[i * 4 + 2] == 255 };
+					marked += mark[1][i] == 0x80;
+					tinted += !blue[0];
+					bare += blue[1] != (mark[1][i] == 0);
+				}
+				printf("  terrain depth without the engine's: %d pixels, %d tinted, %d not covered by the ground\n", marked, tinted, bare);
+				check(stateKept && marked > 2000 && tinted == 0 && bare == 0 && memcmp(depth[0], depth[1], sizeof(depth[0])) == 0 &&
+					memcmp(mark[0], mark[1], sizeof(mark[0])) == 0 && glGetError() == GL_NO_ERROR,
+					"Terrain depth: the pass leaves the depth and the mark that the engine's own terrain leaves, and covers them");
+				gTerrainUnitsNow = 0.0f;
+				glMatrixMode(GL_PROJECTION); glPopMatrix();
+				glMatrixMode(GL_MODELVIEW); glPopMatrix();
+				glfn.glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STREAM_DRAW);
+				glPopAttrib();
+			}
 			{ // Rain and snow on it: darker and whiter in the open, untouched under a roof (the map's left half).
 				const Weather wxWas = gWx;
 				const float wetWas = gWet;
@@ -1260,50 +1375,67 @@ static void testOpenGL() {
 		QueryPerformanceCounter(&gLastSkyBlitTick);
 		check(!beginStructureFog(surf, st), "Structure fog: invalid haze range falls back to stock");
 
-		// Building relief: runs without a sky snapshot, leaves opaque (engine) textures exactly as fixed-function
-		// draws them, shades a swapped texture (alpha 254 = layer 0) and restores unit 7.
-		GLuint reliefTex = 0, keep7 = 0;
-		glGenTextures(1, &reliefTex);
+		// Building relief: runs without a sky snapshot, leaves the engine's own textures (a batch without a master) exactly
+		// as fixed-function draws them, shades a swapped texture and restores unit 7. The first relief comes as a decoded
+		// master brings it, without a mask: what stands in its other two bytes (255 would be all glow) must not show.
+		GLuint keep7 = 0;
 		glGenTextures(1, &keep7);
-		const unsigned char slope[4] = { 255, 255, 0, 0 }; // steepest slope towards the light: x1.5, no glow
 		glfn.glActiveTexture(GL_TEXTURE7);
-		glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
-		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, slope);
-		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+		glBindTexture(GL_TEXTURE_2D, keep7);
 		glfn.glActiveTexture(GL_TEXTURE1);
-		gBldReliefTex = reliefTex;
+		gBldMasters.assign(1, BldMaster());
+		gBldMasters[0].relief.assign((size_t)BLD_RELIEF * BLD_RELIEF * 4, 255); // steepest slope towards the light: x1.5
+		addReliefMips(gBldMasters[0]);
+		uploadBuildingRelief(0, gBldMasters[0].relief);
+		// The later ones are one texel each, in this master.
+		const unsigned char slope[4] = { 255, 255, 0, 0 };
+		BldMaster remaster;
+		glGenTextures(1, &remaster.reliefTex);
+		auto reliefTexel = [&](const unsigned char* texel) {
+			glfn.glActiveTexture(GL_TEXTURE7);
+			glBindTexture(GL_TEXTURE_2D, remaster.reliefTex);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glBindTexture(GL_TEXTURE_2D, keep7);
+			glfn.glActiveTexture(GL_TEXTURE1);
+		};
+		auto material = [&](int code) { // materials.csv: metal * 16 + roughness; + 256 * bloom.csv's dimming, + 65536 for glass
+			remaster.mat = (uint8_t)(code & 255);
+			remaster.bloomDim = (uint8_t)(code >> 8 & 255);
+			remaster.glass = code >= 65536;
+		};
+		const BldMaster* drawn = NULL; // the next batches' master
 		gLastSkyBlitTick.QuadPart -= gSkySnapFreq.QuadPart; // stale: relief alone must bind the program
 		auto drawRelief = [&]() {
 			fog[0] = 1000.0f; fog[1] = 2000.0f;
 			const bool ok = beginStructureFog(surf, st, true, true);
-			if (ok) { glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
+			if (ok) { setBatchMaster(drawn, false); glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
 			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
 			return ok;
 		};
-		check(drawRelief() && maxDiff(ref) <= 1, "Building relief: engine textures (alpha 255) draw exactly as stock");
-		const unsigned char swapped[4] = { 200, 100, 60, 254 };
+		check(drawRelief() && maxDiff(ref) <= 1, "Building relief: engine textures draw exactly as stock");
+		const unsigned char swapped[4] = { 200, 100, 60, 255 };
 		glfn.glActiveTexture(GL_TEXTURE0);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, swapped);
 		glfn.glActiveTexture(GL_TEXTURE1);
+		drawn = &gBldMasters[0];
 		bool lit = drawRelief();
 		for (int c = 0; c < 3 && lit; ++c) lit = abs((int)px[(64 * 128 + 32) * 4 + c] - (int)(ref[(64 * 128 + 32) * 4 + c] * 1.5f)) <= 2;
 		GLint tex7 = -1;
 		glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
 		glfn.glActiveTexture(GL_TEXTURE7);
-		glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &tex7);
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex7);
 		glfn.glActiveTexture((GLenum)active);
 		check(lit && active == GL_TEXTURE1 && (GLuint)tex7 == keep7 && glGetError() == GL_NO_ERROR,
 			"Building relief: swapped texture shaded x1.5 at full slope, unit 7 restored");
+		glDeleteTextures(1, &gBldMasters[0].reliefTex);
+		gBldMasters.clear();
+		drawn = &remaster;
 		// Glow core, flat relief, no halo, under a dim blue-ish lightmap (64, 96, 128): the texel keeps the
 		// lightmap's colour at full brightness, base * (0.5, 0.75, 1.0), instead of base * lightmap.
 		const unsigned char core[4] = { 128, 128, 0, 255 }, dim[4] = { 64, 96, 128, 255 };
-		glfn.glActiveTexture(GL_TEXTURE7);
-		glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
-		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, core);
-		glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
-		glfn.glActiveTexture(GL_TEXTURE1);
+		reliefTexel(core);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, dim);
 		bool glows = drawRelief();
 		const float tint[3] = { 0.5f, 0.75f, 1.0f };
@@ -1326,13 +1458,11 @@ static void testOpenGL() {
 		// bloom.csv strength 0.3 (dim 70 above the material code): the mark falls to 0.3, alpha 0.7 * 0.7; the colour
 		// and a material code below it (metal 1, roughness 1) are unchanged.
 		const uint8_t fullRgb[3] = { px[(64 * 128 + 32) * 4], px[(64 * 128 + 32) * 4 + 1], px[(64 * 128 + 32) * 4 + 2] };
-		gMatCode[0] = 15.0f * 16.0f + 15.0f + 256.0f * 70.0f;
-		++gMatVersion;
+		material(15 * 16 + 15 + 256 * 70);
 		drawRelief();
 		const int markDim = px[(64 * 128 + 32) * 4 + 3];
 		const bool dimRgb = memcmp(px + (64 * 128 + 32) * 4, fullRgb, 3) == 0;
-		gMatCode[0] = 0.0f;
-		++gMatVersion;
+		material(0);
 		printf("  bloom mark alpha at strength 0.3: %d (full glow %d), colour unchanged %d\n", markDim, markOn, dimRgb);
 		check(abs(markDim - 125) <= 2 && dimRgb, "Bloom strength per texture: bloom.csv 0.3 marks 0.3 of the glow");
 		gBloom = bloomWas;
@@ -1350,7 +1480,7 @@ static void testOpenGL() {
 			glEnable(GL_BLEND);
 			if (batchBlend) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 			else glBlendFunc(GL_ONE, GL_ZERO);
-			if (ok) { updateStructBloomMark(); glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
+			if (ok) { updateStructBloomMark(); setBatchMaster(drawn, false); glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
 			glDisable(GL_BLEND);
 			glBlendFunc(GL_ONE, GL_ZERO);
 			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
@@ -1368,18 +1498,18 @@ static void testOpenGL() {
 		// batch, at the same colour; a glow core keeps its bloom mark; painted steel (metal 0) marks nothing.
 		{
 			const float bloomNow = gBloom;
-			auto alphaOf = [&](float code, float bloom, float reflect, bool blend, uint8_t* rgb) {
-				gMatCode[0] = code; ++gMatVersion;
+			auto alphaOf = [&](int code, float bloom, float reflect, bool blend, uint8_t* rgb) {
+				material(code);
 				gBloom = bloom; gReflect = reflect;
 				const int a = drawBatch(false, blend);
 				memcpy(rgb, &px[(64 * 128 + 32) * 4], 3);
 				return a;
 			};
 			uint8_t offRgb[3], onRgb[3], rgb[3];
-			const int metalOff = alphaOf(246.0f, 0.0f, 0.0f, false, offRgb), metalOn = alphaOf(246.0f, 0.0f, 1.0f, false, onRgb);
-			const int metalBlend = alphaOf(246.0f, 0.0f, 1.0f, true, rgb), paint = alphaOf(6.0f, 0.0f, 1.0f, false, rgb);
-			const int glowCore = alphaOf(246.0f, 1.0f, 1.0f, false, rgb);
-			alphaOf(0.0f, bloomNow, 0.0f, false, rgb);
+			const int metalOff = alphaOf(246, 0.0f, 0.0f, false, offRgb), metalOn = alphaOf(246, 0.0f, 1.0f, false, onRgb);
+			const int metalBlend = alphaOf(246, 0.0f, 1.0f, true, rgb), paint = alphaOf(6, 0.0f, 1.0f, false, rgb);
+			const int glowCore = alphaOf(246, 1.0f, 1.0f, false, rgb);
+			alphaOf(0, bloomNow, 0.0f, false, rgb);
 			printf("  metal mark alpha: off %d, on %d, blended %d, painted %d, glow core %d\n", metalOff, metalOn, metalBlend, paint, glowCore);
 			check(metalOff == 255 && metalOn == 241 && metalBlend == 255 && paint == 255 && glowCore <= 1 &&
 				memcmp(offRgb, onRgb, 3) == 0, "Metal mark: only with reflections on, only unblended metal, colour unchanged, bloom's mark kept");
@@ -1387,20 +1517,16 @@ static void testOpenGL() {
 			// metal 1 in the frame too; where it is black the frame's own row holds. It neither glows nor blooms.
 			auto relief = [&](uint8_t b, uint8_t a) {
 				const unsigned char texel[4] = { 128, 128, b, a };
-				glfn.glActiveTexture(GL_TEXTURE7);
-				glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
-				glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
-				glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
-				glfn.glActiveTexture(GL_TEXTURE1);
+				reliefTexel(texel);
 			};
 			uint8_t plainRgb[3], glassRgb[3], haloRgb[3];
 			relief(0, 0);
-			const int frame = alphaOf(65536.0f, 1.0f, 1.0f, false, plainRgb), metalFrame = alphaOf(65536.0f + 246.0f, 1.0f, 1.0f, false, rgb);
+			const int frame = alphaOf(65536, 1.0f, 1.0f, false, plainRgb), metalFrame = alphaOf(65536 + 246, 1.0f, 1.0f, false, rgb);
 			relief(255, 0);
-			const int glass = alphaOf(65536.0f, 1.0f, 1.0f, false, glassRgb), glassMetal = alphaOf(65536.0f + 246.0f, 1.0f, 1.0f, false, rgb);
-			const int glassOff = alphaOf(65536.0f, 1.0f, 0.0f, false, rgb), glassBlend = alphaOf(65536.0f, 1.0f, 1.0f, true, rgb);
-			const int halo = alphaOf(0.0f, 1.0f, 1.0f, false, haloRgb);
-			alphaOf(0.0f, bloomNow, 0.0f, false, rgb);
+			const int glass = alphaOf(65536, 1.0f, 1.0f, false, glassRgb), glassMetal = alphaOf(65536 + 246, 1.0f, 1.0f, false, rgb);
+			const int glassOff = alphaOf(65536, 1.0f, 0.0f, false, rgb), glassBlend = alphaOf(65536, 1.0f, 1.0f, true, rgb);
+			const int halo = alphaOf(0, 1.0f, 1.0f, false, haloRgb);
+			alphaOf(0, bloomNow, 0.0f, false, rgb);
 			relief(0, 255);
 			printf("  glass mark alpha: glass %d, over metal %d, frame %d, metal frame %d, off %d, blended %d, a halo %d\n",
 				glass, glassMetal, frame, metalFrame, glassOff, glassBlend, halo);
@@ -1421,11 +1547,7 @@ static void testOpenGL() {
 			gPlanetShadowDir = testShadowDir;
 			gPlanetShadows = &testShadows;
 			const unsigned char uphillU[4] = { 255, 128, 0, 0 }, white[4] = { 255, 255, 255, 255 };
-			glfn.glActiveTexture(GL_TEXTURE7);
-			glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
-			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, uphillU);
-			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
-			glfn.glActiveTexture(GL_TEXTURE1);
+			reliefTexel(uphillU);
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
 			const float id[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 			memcpy(gViewRot, id, sizeof(id));
@@ -1437,6 +1559,7 @@ static void testOpenGL() {
 				QueryPerformanceCounter(&gViewTick);
 				fog[0] = 1000.0f; fog[1] = 2000.0f;
 				if (!beginStructureFog(surf, st, true, true, shape)) return -1.0f;
+				setBatchMaster(drawn, shape);
 				glDisableClientState(GL_VERTEX_ARRAY);
 				glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 				glBegin(GL_QUADS);
@@ -1466,11 +1589,7 @@ static void testOpenGL() {
 			gBldNormals = true;
 			// Height rising along v instead (v runs along y): the same, along y.
 			const unsigned char uphillV[4] = { 128, 255, 0, 0 };
-			glfn.glActiveTexture(GL_TEXTURE7);
-			glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
-			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, uphillV);
-			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
-			glfn.glActiveTexture(GL_TEXTURE1);
+			reliefTexel(uphillV);
 			const float fromMinusV = shadeAt(0.0f, true, -1.0f), fromPlusV = shadeAt(0.0f, true, 1.0f);
 			printf("  sun-facing relief: sun from -u x%.3f, from +u x%.3f; u reversed x%.3f, x%.3f; -v x%.3f, +v x%.3f; "
 				"top-left light x%.3f\n", fromMinusU, fromPlusU, flippedMinus, flippedPlus, fromMinusV, fromPlusV, topLeft);
@@ -1484,16 +1603,13 @@ static void testOpenGL() {
 			// 3/8 * F0 (the texture's own colour, red 0.78) and red reaches the top. With the map's sun missing (the
 			// fallback sun), no highlight. No sky snapshot here, so no sky reflection either.
 			const unsigned char flat[4] = { 128, 128, 0, 0 };
-			glfn.glActiveTexture(GL_TEXTURE7);
-			glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
-			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, flat);
-			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
-			glfn.glActiveTexture(GL_TEXTURE1);
+			reliefTexel(flat);
 			int plainRed = -1, metalRed = -1, fallbackRed = -1;
 			auto drawFront = [&](int& red, bool shape = false, bool fogSync = true) {
 				QueryPerformanceCounter(&gViewTick);
 				fog[0] = 1000.0f; fog[1] = 2000.0f;
 				if (!beginStructureFog(surf, st, fogSync, true, shape)) return;
+				setBatchMaster(drawn, shape);
 				glDisableClientState(GL_VERTEX_ARRAY);
 				glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 				glBegin(GL_QUADS);
@@ -1511,16 +1627,13 @@ static void testOpenGL() {
 			const float shineWas = gBldShine;
 			gBldShine = 1.0f; // full strength, so the highlight clips
 			drawFront(plainRed);
-			gMatCode[0] = 15.0f * 16.0f + 15.0f; // metal 1, roughness 1
-			++gMatVersion;
+			material(15 * 16 + 15); // metal 1, roughness 1
 			drawFront(metalRed);
 			int shapePlain = -1, shapeMetal = -1;
 			drawFront(shapeMetal, true);
-			gMatCode[0] = 0.0f;
-			++gMatVersion;
+			material(0);
 			drawFront(shapePlain, true);
-			gMatCode[0] = 15.0f * 16.0f + 15.0f;
-			++gMatVersion;
+			material(15 * 16 + 15);
 			printf("  elevator shine: red unlisted %d, metal %d\n", shapePlain, shapeMetal);
 			check(abs(shapePlain - 200) <= 1 && shapeMetal >= 245 && glGetError() == GL_NO_ERROR,
 				"Elevator shine: a listed metal catches the map's sun; unlisted, unchanged");
@@ -1528,8 +1641,7 @@ static void testOpenGL() {
 			drawFront(fallbackRed);
 			// Sky on smooth metal with the fog not synced, as before the first terrain: a fresh sky picture shows, a
 			// stale one does not.
-			gMatCode[0] = 15.0f * 16.0f; // metal 1, roughness 0
-			++gMatVersion;
+			material(15 * 16); // metal 1, roughness 0
 			int skyStale = -1, skyFresh = -1, staleSum = 0, freshSum = 0;
 			const LARGE_INTEGER blitWas = gLastSkyBlitTick;
 			drawFront(skyStale, false, false);
@@ -1538,8 +1650,7 @@ static void testOpenGL() {
 			drawFront(skyFresh, false, false);
 			for (int c = 0; c < 3; ++c) freshSum += px[(64 * 128 + 32) * 4 + c];
 			gLastSkyBlitTick = blitWas;
-			gMatCode[0] = 15.0f * 16.0f + 15.0f;
-			++gMatVersion;
+			material(15 * 16 + 15);
 			printf("  sky on metal without fog sync: red %d stale, %d fresh; sum %d and %d\n", skyStale, skyFresh, staleSum, freshSum);
 			check(abs(skyStale - 200) <= 1 && freshSum >= staleSum + 10 && glGetError() == GL_NO_ERROR,
 				"Building shine: metal reflects a fresh sky before any terrain was drawn, and none when it is stale");
@@ -1567,6 +1678,7 @@ static void testOpenGL() {
 				QueryPerformanceCounter(&gViewTick);
 				fog[0] = 1000.0f; fog[1] = 2000.0f;
 				if (clientActiveTexture && beginStructureFog(surf, st, true, true)) {
+					setBatchMaster(drawn, false);
 					float light[8][2];
 					for (int i = 0; i < 8; ++i) { // a second wall elsewhere in the sheet must not widen the first's part
 						light[i][0] = i < 4 ? first + (last - first) * verts[i][0] / 64.0f : i / 8.0f;
@@ -1653,8 +1765,7 @@ static void testOpenGL() {
 				"Building lamps: indoors a listed metal catches a highlight from the lamp its lightmap brightens towards");
 			testShadows = 1;
 			gBldShine = shineWas;
-			gMatCode[0] = 0.0f;
-			++gMatVersion;
+			material(0);
 			gViewTick.QuadPart = 0; // the tests after this one light relief from the top left
 			printf("  shine: red unlisted %d, metal %d, fallback sun %d\n", plainRed, metalRed, fallbackRed);
 			check(abs(plainRed - 200) <= 1 && metalRed >= 245 && abs(fallbackRed - 200) <= 1 && glGetError() == GL_NO_ERROR,
@@ -1664,12 +1775,9 @@ static void testOpenGL() {
 		// Anti-tiling: a 2x2 swapped texture repeated 4x4 times over the quad, listed with its lines locked both ways
 		// and every turn allowed, turns some repeats; switched off it draws exactly as before.
 		{
-			const unsigned char flat[4] = { 128, 128, 0, 0 }, quad2[16] = { 250, 0, 0, 254, 0, 250, 0, 254, 0, 0, 250, 254, 250, 250, 250, 254 };
+			const unsigned char flat[4] = { 128, 128, 0, 0 }, quad2[16] = { 250, 0, 0, 255, 0, 250, 0, 255, 0, 0, 250, 255, 250, 250, 250, 255 };
 			const float uvs[4][2] = { { 0, 0 }, { 4, 0 }, { 4, 4 }, { 0, 4 } };
-			glfn.glActiveTexture(GL_TEXTURE7);
-			glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
-			glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, flat);
-			glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+			reliefTexel(flat);
 			glfn.glActiveTexture(GL_TEXTURE0);
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, quad2);
 			glfn.glActiveTexture(GL_TEXTURE1);
@@ -1678,10 +1786,9 @@ static void testOpenGL() {
 			unsigned char plain[128 * 128 * 4] = {};
 			drawRelief();
 			memcpy(plain, px, sizeof(plain));
-			const float key[4] = { 0, 255, 0, 0 }, info[4] = { 0, 0, 1, 1 };
-			memcpy(gAtKey, key, sizeof(key));
-			memcpy(gAtInfo, info, sizeof(info));
-			gAtCount = 1;
+			const float locked[5] = { 0, 0, 1, 1, 255 };
+			memcpy(remaster.at, locked, sizeof(locked));
+			remaster.antiTile = true;
 			const bool turned = drawRelief() && maxDiff(plain) > 100;
 			gAntiTile = false;
 			const bool off = drawRelief() && maxDiff(plain) == 0;
@@ -1691,7 +1798,7 @@ static void testOpenGL() {
 			// them: an oblique wall (the first port scaled its noise by rounding-prone derivatives and flickered all
 			// over) and a floor seen almost edge-on (scaling the noise by octaves still flickered there).
 			const float blend[4] = { 0, 0, 0, 1 };
-			memcpy(gAtInfo, blend, sizeof(blend));
+			memcpy(remaster.at, blend, sizeof(blend));
 			glfn.glActiveTexture(GL_TEXTURE0);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -1731,7 +1838,7 @@ static void testOpenGL() {
 			const int jumps = wallJumps + floorJumps;
 			printf("  anti-tiling flicker: wall %d, edge-on floor %d of %d pixels jump\n", wallJumps, floorJumps, 128 * 128);
 			glVertexPointer(3, GL_FLOAT, 16, verts);
-			gAtCount = 0;
+			remaster.antiTile = false;
 			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 			check(turned && off && glGetError() == GL_NO_ERROR,
 				"Building anti-tiling: a listed texture's repeats turn; SetAntiTile(0) draws exactly as before");
@@ -1740,10 +1847,8 @@ static void testOpenGL() {
 
 		// Elevator (shape) batches: GL-lit base MODULATE plus the engine's DECAL haze layer on unit 1. The shape
 		// program keeps fixed-function vertex lighting, so an engine texture matches stock; a swapped one gets relief.
-		glfn.glActiveTexture(GL_TEXTURE7);
-		glBindTexture(GL_TEXTURE_2D_ARRAY, reliefTex);
-		glfn.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, slope);
-		glBindTexture(GL_TEXTURE_2D_ARRAY, keep7);
+		reliefTexel(slope);
+		drawn = NULL;
 		const unsigned char opaque[4] = { 200, 100, 60, 255 }, hazeTexel[4] = { 10, 200, 30, 128 };
 		glfn.glActiveTexture(GL_TEXTURE0);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, opaque);
@@ -1768,7 +1873,7 @@ static void testOpenGL() {
 		glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, refHazed);
 		auto drawShape = [&](bool hazed) {
 			const bool ok = beginStructureFog(surf, st, false, true, true, hazed);
-			if (ok) { glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
+			if (ok) { setBatchMaster(drawn, true); glDrawArrays(GL_QUADS, 0, 4); endStructureFog(st); }
 			glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px);
 			return ok;
 		};
@@ -1779,6 +1884,7 @@ static void testOpenGL() {
 		glfn.glActiveTexture(GL_TEXTURE0);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, swapped);
 		glfn.glActiveTexture(GL_TEXTURE1);
+		drawn = &remaster;
 		bool shaped = drawShape(false);
 		for (int c = 0; c < 3 && shaped; ++c)
 			shaped = abs((int)px[(64 * 128 + 32) * 4 + c] - (std::min)(255, (int)(refBare[(64 * 128 + 32) * 4 + c] * 1.5f))) <= 2;
@@ -1792,8 +1898,7 @@ static void testOpenGL() {
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE); // unit 1
 		glfn.glActiveTexture(GL_TEXTURE0);
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
-		gBldReliefTex = 0;
-		glDeleteTextures(1, &reliefTex);
+		glDeleteTextures(1, &remaster.reliefTex);
 		glDeleteTextures(1, &keep7);
 
 		glDisableClientState(GL_VERTEX_ARRAY);
@@ -1964,8 +2069,8 @@ static void testOpenGL() {
 	}
 
 	// Building remaster: a fake engine texture cache holds an 8x8 "building" texture (4 levels) and a look-alike.
-	// The tick swaps only the building texture, colour-scaled to the engine's level 0; Mode 0 puts every level back
-	// byte for byte; after a cache flush (generation bump) the restore writes nothing.
+	// Only the building texture gets a picture, colour-scaled to the engine's level 0, and the flush hook has the engine
+	// draw with it; the engine's own textures stay as they are.
 	{
 		check(ensureGLReady(), "Buildings: GL ready");
 		auto pattern = [](int x, int y, int c, int seed) {
@@ -1987,6 +2092,8 @@ static void testOpenGL() {
 		for (int level = 0, s = 8; s >= 1; ++level, s /= 2)
 			glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, orig[level].data());
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 		std::vector<unsigned char> look(8 * 8 * 4, 255);
 		for (int i = 0; i < 64; ++i)
 			for (int c = 0; c < 3; ++c) look[i * 4 + c] = pattern(i % 8, i / 8, c, 5) ^ (unsigned char)(i * 29);
@@ -2044,78 +2151,123 @@ static void testOpenGL() {
 			return active == GL_TEXTURE2 && bound == (GLint)keep;
 		};
 
-		tickBuildings();
+		// Ticks until every texture in the cache is compared and every picture ordered is on the graphics card.
+		auto settle = [&]() {
+			for (int i = 0; i < 2000; ++i) {
+				tickBuildings();
+				bool busy = gBldScanned < *(int*)(cache + 0x08) || !gBldReads.empty() || gBldDecode || gBldUpload;
+				for (const BldSwap& s : gBldSwaps) busy |= !s.ready;
+				if (!busy) return;
+				glFlush(); // in the game, each frame's end does it
+				Sleep(1);
+			}
+		};
+		auto pictureOf = [](GLuint t) { const BldSwap* s = swapOf(t); return s ? s->tex : 0u; };
+		auto newMaster = [&](const BldMaster& n) { dropBuildingSwaps(false); gBldMasters.assign(1, n); };
+
+		settle();
+		const GLuint picture = pictureOf(tex), relief0 = gBldMasters[0].reliefTex;
 		int w = 0, wo = 0;
-		const std::vector<unsigned char> l2 = levelOf(tex, 2, w); // 8x8 level of the swapped 32x32
-		levelOf(other, 0, wo);
+		const std::vector<unsigned char> l2 = levelOf(picture, 2, w); // 8x8 level of the 32x32 picture
+		levelOf(picture, 0, wo);
 		int maxDiff = 0;
 		for (size_t i = 0; i < l2.size() && w == 8; ++i) maxDiff = (std::max)(maxDiff, abs((int)l2[i] - (int)orig[0][i]));
-		levelOf(tex, 0, w);
-		check(gBldSwaps.size() == 1 && w == 32 && wo == 8 && maxDiff <= 1 && unitsKept() && glGetError() == GL_NO_ERROR,
-			"Buildings: only the matching texture swapped, colour-scaled to the engine's, units restored");
-		check(gBldMasters[0].mips.empty() && !gBldMasters[0].avg.empty() && !gBldMasters[0].relief.empty(),
-			"Buildings: a swapped master's pixels are dropped, its colour average and relief kept");
+		check(gBldSwaps.size() == 1 && picture && !pictureOf(other) && w == 8 && wo == 32 && maxDiff <= 1 && unitsKept() &&
+			glGetError() == GL_NO_ERROR, "Buildings: only the matching texture gets a picture, colour-scaled to the engine's, units restored");
+		// The engine draws a model's texture with its alpha into the picture, where bloom reads a low one as glow.
+		bool opaque = true;
+		for (int level = 0; level < 6; ++level) {
+			const std::vector<unsigned char> texels = levelOf(picture, level, w);
+			for (size_t i = 3; i < texels.size(); i += 4) opaque = opaque && texels[i] == 255;
+		}
+		check(opaque, "Buildings: a picture is opaque in every size, so nothing glows by it");
+		check(!gBldUpload && !gBldDecode && glIsTexture(relief0), "Buildings: a picture's pixels and relief are on the graphics card only");
 
-		GLint minFilter = 0;
-		gMode = 0;
-		tickBuildings();
-		bool exact = true;
-		for (int level = 0; level < 4; ++level) exact = exact && levelOf(tex, level, w) == orig[level];
-		levelOf(tex, 4, w);
-		const int extra = w;
-		glfn.glActiveTexture(GL_TEXTURE0);
-		glBindTexture(GL_TEXTURE_2D, tex);
-		glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minFilter);
-		glBindTexture(GL_TEXTURE_2D, keep);
-		glfn.glActiveTexture(GL_TEXTURE2);
-		check(exact && extra == 0 && minFilter == GL_LINEAR_MIPMAP_NEAREST && gBldSwaps.empty() && unitsKept() &&
-			glGetError() == GL_NO_ERROR, "Buildings: Mode 0 restores every level byte for byte, the filter and the units");
-
-		gMode = 5;
-		gBldMasters.assign(1, m); // with its pixels again
-		tickBuildings();
-		const size_t swapped = gBldSwaps.size();
-		generation = 8; // the engine flushed its cache: these names are no longer ours
-		gMode = 0;
-		tickBuildings();
-		levelOf(tex, 0, w);
-		check(swapped == 1 && w == 32 && gBldSwaps.empty() && glGetError() == GL_NO_ERROR,
-			"Buildings: after a cache flush the restore writes nothing");
-
-		// A second copy of the texture that the master's first reference does not match (Broadside's bright
-		// cold_32b): stock until the copy is added as an extra reference, then swapped.
-		{
-			GLuint copy = 0;
-			glGenTextures(1, &copy);
+		auto paramsOf = [&](GLuint t) {
+			const GLenum which[4] = { GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER };
+			std::array<GLint, 4> p = {};
 			glfn.glActiveTexture(GL_TEXTURE0);
-			glBindTexture(GL_TEXTURE_2D, copy);
-			for (int level = 0, s = 8; s >= 1; ++level, s /= 2)
-				glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, orig[level].data());
+			glBindTexture(GL_TEXTURE_2D, t);
+			for (int i = 0; i < 4; ++i) glGetTexParameteriv(GL_TEXTURE_2D, which[i], &p[i]);
 			glBindTexture(GL_TEXTURE_2D, keep);
 			glfn.glActiveTexture(GL_TEXTURE2);
+			return p;
+		};
+		bool untouched = paramsOf(tex) == std::array<GLint, 4>{ GL_CLAMP_TO_EDGE, GL_REPEAT, GL_NEAREST, GL_LINEAR_MIPMAP_NEAREST };
+		for (int level = 0; level < 4; ++level) untouched = untouched && levelOf(tex, level, w) == orig[level];
+		levelOf(tex, 4, w);
+		check(untouched && w == 0 && paramsOf(picture) == std::array<GLint, 4>{ GL_CLAMP_TO_EDGE, GL_REPEAT, GL_NEAREST, GL_LINEAR_MIPMAP_LINEAR },
+			"Buildings: the engine's texture stays as it was, byte for byte, and the picture has its edges and filter");
+
+		// The engine binds the base texture from +0x244 of its surface: the hook puts the picture's name there for the
+		// length of the draw.
+		static GLuint drawnWith = 0;
+		struct Flush {
+			static void __fastcall look(void* s, void*, int, int*, int*, int*, int*, int*, int*, int) {
+				drawnWith = *(const GLuint*)((const char*)s + 0x244);
+			}
+		};
+		void* const flushWas = gOrigSurfaceFlush;
+		gOrigSurfaceFlush = (void*)&Flush::look;
+		auto drawn = [&](GLuint t) { // the texture the engine draws with when t is its own, 0 if the hook loses t
+			int none[20] = {}, uvs[20] = { 1 };
+			*(GLuint*)(surface + 0x244) = t;
+			drawnWith = 0;
+			hookSurfaceFlush(surface, NULL, 0, none, none, none, uvs, none, none, 0);
+			return *(const GLuint*)(surface + 0x244) == t ? drawnWith : 0u;
+		};
+		{
+			const bool on = drawn(tex) == picture && drawn(other) == other;
+			gMode = 0;
+			tickBuildings();
+			const bool off = drawn(tex) == tex;
+			gMode = 5;
+			const bool back = drawn(tex) == picture;
+			gBldSwaps.front().ready = gBldSwaps.front().seen = false;
+			const bool early = drawn(tex) == tex && gBldSwaps.front().seen;
+			gBldSwaps.front().ready = true;
+			generation = 8; // the engine flushed its cache: before the next tick its names may be other textures'
+			const bool flushed = drawn(tex) == tex;
+			check(on && off && back && early && flushed && glGetError() == GL_NO_ERROR, "Buildings: the engine draws with the "
+				"picture once it is ready, with its own texture in Mode 0 and after a flush, and keeps its own name");
+		}
+
+		// The next map has the same texture: its picture is still on the card. The map after it has not, and lets it go.
+		{
+			gBldMasters[0].mips.clear(); // no pixels and no file: it cannot be decoded again
+			settle();
+			const bool again = drawn(tex) == picture && gBldSwaps.size() == 1 && gBldMasters[0].reliefTex == relief0;
+			names[1] = other;
+			generation = 9;
+			settle();
+			const bool kept = gBldSwaps.size() == 1 && !gBldSwaps.front().used && glIsTexture(picture) && drawn(tex) == tex;
+			gBldFlushed = (GetTickCount() - 61000) | 1;
+			tickBuildings();
+			check(again && kept && gBldSwaps.empty() && !glIsTexture(picture) && !glIsTexture(relief0) && !gBldMasters[0].reliefTex,
+				"Buildings: a flush keeps the pictures for the next map; one that map does not use goes after a minute, with its relief");
+			names[1] = tex;
+		}
+
+		// A texture that the master's first reference does not match (Broadside's bright cold_32b): stock until it is
+		// added as an extra reference.
+		{
 			BldMaster m2;
 			const bool built = makeBuildingMaster("ext_test2", look.data(), 8, 8, mas.data(), 32, 32, m2);
-			names[0] = copy;
+			names[0] = tex;
 			*(int*)(cache + 0x08) = 1;
-			gBldMasters.assign(1, m2);
-			gMode = 5;
-			generation = 9;
-			tickBuildings();
-			const size_t without = gBldSwaps.size();
+			newMaster(m2);
+			settle();
+			const bool without = gBldSwaps.empty();
 			const bool added = addBuildingRef(gBldMasters[0], orig[0].data(), 8, 8) &&
 				!addBuildingRef(gBldMasters[0], orig[1].data(), 4, 4);
 			generation = 10;
-			tickBuildings();
-			levelOf(copy, 0, w);
-			check(built && without == 0 && added && gBldSwaps.size() == 1 && w == 32 && unitsKept() &&
-				glGetError() == GL_NO_ERROR, "Buildings: a copy matching only an extra reference is swapped");
-			gMode = 0;
-			tickBuildings();
-			glDeleteTextures(1, &copy);
+			settle();
+			check(built && without && added && gBldSwaps.size() == 1 && pictureOf(tex) && unitsKept() &&
+				glGetError() == GL_NO_ERROR, "Buildings: a texture matching only an extra reference gets the picture");
 		}
 
 		// A see-through effect frame (alpha below 255, junk colour under its clear pixels) beside an opaque texture of the
-		// same colours: the clear master matches only the frame, is swapped with its own alpha and gets no relief layer.
+		// same colours: the clear master matches only the frame, keeps its own alpha and gets no relief.
 		{
 			std::vector<unsigned char> fx(8 * 8 * 4), solid(8 * 8 * 4), fxMas(32 * 32 * 4);
 			for (int y = 0; y < 8; ++y)
@@ -2152,13 +2304,9 @@ static void testOpenGL() {
 			names[0] = solidTex;
 			names[1] = fxTex;
 			*(int*)(cache + 0x08) = 2;
-			gBldMasters.assign(1, mf);
-			gMode = 5;
-			generation = 20;
-			tickBuildings();
-			int ws = 0;
-			levelOf(solidTex, 0, ws);
-			const std::vector<unsigned char> f2 = levelOf(fxTex, 2, w); // 8x8 level of the swapped 32x32
+			newMaster(mf);
+			settle();
+			const std::vector<unsigned char> f2 = levelOf(pictureOf(fxTex), 2, w); // 8x8 level of the 32x32 picture
 			int alphaDiff = 255, colourDiff = 255;
 			if (w == 8) {
 				alphaDiff = colourDiff = 0;
@@ -2168,17 +2316,15 @@ static void testOpenGL() {
 						for (int c = 0; c < 3; ++c) colourDiff = (std::max)(colourDiff, abs((int)f2[i * 4 + c] - (int)fx[i * 4 + c]));
 				}
 			}
-			check(built && gBldSwaps.size() == 1 && gBldSwaps[0].name == fxTex && ws == 8 && alphaDiff <= 1 &&
-				colourDiff <= 2 && gBldMasters[0].layer < 0 && unitsKept() && glGetError() == GL_NO_ERROR,
-				"Buildings: a see-through effect frame is swapped with its own alpha; its opaque look-alike stays stock");
-			gMode = 0;
-			tickBuildings();
+			check(built && gBldSwaps.size() == 1 && !pictureOf(solidTex) && alphaDiff <= 1 && colourDiff <= 2 &&
+				!gBldMasters[0].reliefTex && unitsKept() && glGetError() == GL_NO_ERROR,
+				"Buildings: a see-through effect frame gets a picture with its own alpha; its opaque look-alike stays stock");
 			glDeleteTextures(1, &fxTex);
 			glDeleteTextures(1, &solidTex);
 		}
 
-		// Object lights: blink frames are separate textures. The scan finds each stock frame, swaps nothing, and gives it
-		// a strength from its brightness where it covers: the bright frame near 1, the dim one less, the clear "off"
+		// Object lights: blink frames are separate textures. The scan finds each stock frame, orders no picture, and gives
+		// it a strength from its brightness where it covers: the bright frame near 1, the dim one less, the clear "off"
 		// frame and a texture of another colour none.
 		{
 			auto frame = [](int r, int g, int bl, bool on) {
@@ -2218,18 +2364,26 @@ static void testOpenGL() {
 			}
 			*(int*)(cache + 0x08) = 4;
 			*(int*)(cache + 0x0c) = 4;
+			dropBuildingSwaps(false);
 			gBldMasters.clear();
-			gMode = 5;
-			generation = 21;
-			for (int t = 0; t < 2; ++t) tickBuildings();
+			settle();
 			const float kb = lightBloom(tex[0]), kd = lightBloom(tex[1]), ko = lightBloom(tex[2]), kx = lightBloom(tex[3]);
-			int wb = 0;
-			levelOf(tex[0], 0, wb);
 			printf("  lights: bright %.2f dim %.2f off %.2f other %.2f\n", kb, kd, ko, kx);
 			check(fabsf(kb - 250.0f / 255.0f) < 0.01f && fabsf(kd - 95.0f / 255.0f) < 0.01f && ko == 0.0f && kx == 0.0f &&
-				gBldSwaps.empty() && wb == 4 && unitsKept() && glGetError() == GL_NO_ERROR,
-				"Lights: each blink frame is found unswapped with its own bloom strength; the off frame and another "
-				"colour get none");
+				gBldSwaps.empty() && unitsKept() && glGetError() == GL_NO_ERROR,
+				"Lights: each blink frame is found with its own bloom strength; the off frame and another colour get none");
+			{
+				const float bloomWas = gBloom;
+				gBloom = 1.0f;
+				const unsigned before = gLightDraws;
+				drawn(tex[0]);
+				const unsigned lit = gLightDraws;
+				gMode = 0;
+				drawn(tex[0]);
+				gMode = 5;
+				check(lit == before + 1 && gLightDraws == lit, "Lights: marked for bloom in Mode 5, not in stock");
+				gBloom = bloomWas;
+			}
 			{ // Bloom items: the player's file over bloom.csv's defaults, weapons set all parts, every change saved, reset
 				char tmpDir[MAX_PATH];
 				GetTempPathA(MAX_PATH, tmpDir);
@@ -2331,20 +2485,14 @@ static void testOpenGL() {
 				gFxSeenGlow.clear();
 				gBldMasters.clear();
 			}
-			gMode = 0;
-			tickBuildings();
-			const bool cleared = lightBloom(tex[0]) == 0.0f;
-			check(cleared, "Lights: leaving Mode 5 forgets them, so nothing blooms in stock");
+			dropBuildingSwaps(false);
 			gBldLights.clear();
 			glDeleteTextures(4, tex);
-			*(int*)(cache + 0x08) = 2;
-			*(int*)(cache + 0x0c) = 2;
 		}
 
-		// Only the reference is loaded: the first match queues the master's decode, the swap follows when the worker
-		// has it. Two copies of the texture wait here: the pixels stay for the second and go after it. Switched off and
-		// on, the master is decoded again and keeps its relief layer. The rest is freed once no swap uses it and the
-		// budget is passed.
+		// Only the reference is loaded: the first match orders the master's decode. Two copies of the texture share one
+		// picture; one half as bright, as another map's palette makes it, gets its own. Switched off, buildings leave the
+		// graphics card, and on again they are decoded anew.
 		{
 			char dir[MAX_PATH];
 			GetTempPathA(MAX_PATH, dir);
@@ -2368,74 +2516,185 @@ static void testOpenGL() {
 					fclose(f);
 				}
 			}
-			GLuint lazy[2] = {};
-			glGenTextures(2, lazy);
+			std::vector<unsigned char> dim = orig[0];
+			for (size_t i = 0; i < dim.size(); ++i) if (i % 4 < 3) dim[i] /= 2;
+			GLuint lazy[3] = {};
+			glGenTextures(3, lazy);
 			glfn.glActiveTexture(GL_TEXTURE0);
-			for (GLuint t : lazy) {
-				glBindTexture(GL_TEXTURE_2D, t);
-				for (int level = 0, s = 8; s >= 1; ++level, s /= 2)
-					glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, orig[level].data());
+			for (int i = 0; i < 3; ++i) {
+				glBindTexture(GL_TEXTURE_2D, lazy[i]);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, (i == 2 ? dim : orig[0]).data());
+				names[i] = lazy[i];
 			}
 			glBindTexture(GL_TEXTURE_2D, keep);
 			glfn.glActiveTexture(GL_TEXTURE2);
 			BldMaster r;
 			const bool refOnly = makeBuildingRef("ext_lazy", orig[0].data(), 8, 8, r) && r.mips.empty();
-			gBldMasters.assign(1, r);
 			gBldDir = bldDir;
-			names[0] = lazy[0];
-			names[1] = lazy[1];
-			*(int*)(cache + 0x08) = 2;
-			generation = 11;
-			gMode = 5;
-			tickBuildings();
-			const bool queued = gBldSwaps.empty() && gBldPending.size() == 2 && gBldMasters[0].requested;
-			auto tickUntil = [&](size_t swaps) {
-				for (int i = 0; i < 400 && gBldSwaps.size() < swaps; ++i) {
-					Sleep(5);
-					tickBuildings();
-				}
+			*(int*)(cache + 0x08) = *(int*)(cache + 0x0c) = 3;
+			newMaster(r);
+			settle();
+			auto off8 = [&](GLuint t, const std::vector<unsigned char>& want) { // how far its 8x8 level is from want
+				const std::vector<unsigned char> got = levelOf(pictureOf(t), 2, w);
+				int most = w == 8 ? 0 : 255;
+				for (size_t i = 0; i < got.size() && w == 8; ++i) most = (std::max)(most, abs((int)got[i] - (int)want[i]));
+				return most;
 			};
-			tickUntil(1);
-			const bool waits = gBldSwaps.size() == 1 && gBldPending.size() == 1 && !gBldMasters[0].mips.empty();
-			tickBuildings();
-			levelOf(lazy[0], 0, w);
-			levelOf(lazy[1], 0, wo);
-			check(refOnly && queued && waits && gBldSwaps.size() == 2 && w == 32 && wo == 32 && gBldPending.empty() &&
-				gBldMasters[0].layer >= 0 && gBldMasters[0].mips.empty() && unitsKept() && glGetError() == GL_NO_ERROR,
-				"Buildings: an undecoded master is decoded on demand, swapped into both copies, then its pixels are dropped");
+			const int offBright = off8(lazy[0], orig[0]), offDim = off8(lazy[2], dim);
+			const std::vector<unsigned char> first = levelOf(pictureOf(lazy[0]), 0, w);
+			const GLuint relief = gBldMasters[0].reliefTex;
+			printf("  shared pictures: %d for 3 textures, colours off by %d and %d\n", (int)gBldSwaps.size(), offBright, offDim);
+			check(refOnly && gBldSwaps.size() == 2 && w == 32 && pictureOf(lazy[0]) == pictureOf(lazy[1]) &&
+				pictureOf(lazy[0]) != pictureOf(lazy[2]) && offBright <= 1 && offDim <= 1 && relief && !gBldDecode && !gBldUpload &&
+				unitsKept() && glGetError() == GL_NO_ERROR,
+				"Buildings: a master is decoded on demand; copies share a picture, one in other colours gets its own");
 
-			const int layer = gBldMasters[0].layer;
-			const std::vector<unsigned char> first = levelOf(lazy[0], 0, w);
-			gMode = 0;
+			gBldEnabled = false;
 			tickBuildings();
-			levelOf(lazy[0], 0, wo);
-			gMode = 5;
-			tickUntil(1); // the second copy still waits
-			const bool held = gBldPending.size() == 1 && !gBldMasters[0].mips.empty();
-			gMode = 0;
-			tickBuildings();
-			check(held && gBldPending.empty() && gBldMasters[0].mips.empty(), "Buildings: switched off, waiting pixels are dropped");
-			gMode = 5;
-			tickUntil(2);
-			check(wo == 8 && gBldSwaps.size() == 2 && levelOf(lazy[0], 0, w) == first && gBldMasters[0].layer == layer &&
-				gBldMasters[0].mips.empty() && glGetError() == GL_NO_ERROR,
-				"Buildings: off and on again decodes the master again and gives the same picture");
+			const bool gone = gBldSwaps.empty() && !glIsTexture(relief) && drawn(lazy[0]) == lazy[0];
+			gBldEnabled = true;
+			settle();
+			check(gone && gBldSwaps.size() == 2 && levelOf(pictureOf(lazy[0]), 0, w) == first && gBldMasters[0].reliefTex &&
+				glGetError() == GL_NO_ERROR, "Buildings: switched off they leave the graphics card, on again they look the same");
 
-			const size_t budget = gBldBudget;
-			gBldBudget = 0;
-			evictBuildingMasters();
-			const bool keptInUse = !gBldMasters[0].relief.empty() && gBldMasters[0].layer == layer;
-			gMode = 0;
-			tickBuildings(); // restores: no swap uses it any more
-			evictBuildingMasters();
-			check(keptInUse && gBldMasters[0].relief.empty() && gBldMasters[0].layer < 0 && !gBldFreeLayers.empty(),
-				"Buildings: a decoded master is freed over budget only when no swap uses it");
-			gBldBudget = budget;
-			glDeleteTextures(2, lazy);
+			// Of two pictures to decode, the one whose texture is being drawn goes first. One that cannot be decoded is given
+			// up: its texture stays stock and is not asked for again on this map.
+			newMaster(m);
+			gBldSwaps.push_back({ 0 });
+			gBldSwaps.push_back({ 0 });
+			gBldSwaps.back().seen = true;
+			pumpBuildingDecode();
+			const bool order = gBldDecode && gBldDecode->swap == &gBldSwaps.back();
+			r.name = "ext_missing";
+			newMaster(r);
+			settle();
+			check(order && gBldMasters[0].failed && gBldSwaps.empty() && gSwapOf.empty() && drawn(lazy[0]) == lazy[0] && unitsKept() &&
+				glGetError() == GL_NO_ERROR, "Buildings: a texture on the screen is decoded first; a missing master leaves its texture stock");
+			dropBuildingSwaps(false);
+
+			// Brings a master's pixels to the card as the tick does. The number of pieces, 0 if it is shown before the last.
+			auto bring = [&](const BldMaster& n) {
+				newMaster(BldMaster());
+				gBldSwaps.push_back({ 0, {}, { GL_REPEAT, GL_REPEAT, GL_LINEAR } });
+				gBldUpload = new BldDecode();
+				gBldUpload->swap = &gBldSwaps.back();
+				gBldUpload->out = n;
+				glfn.glActiveTexture(GL_TEXTURE0);
+				int pieces = 0;
+				bool early = false;
+				for (; pieces < 100 && gBldUpload; ++pieces) {
+					early |= gBldSwaps.back().ready;
+					uploadBuildingPiece();
+				}
+				return gBldSwaps.size() == 1 && gBldSwaps.back().ready && !early ? pieces : 0;
+			};
+			{
+				std::vector<unsigned char> noise(1024 * 1024 * 4);
+				uint32_t seed = 3;
+				for (unsigned char& b : noise) b = (unsigned char)((seed = seed * 1664525u + 1013904223u) >> 24);
+				BldMaster big;
+				big.rw = big.rh = 8;
+				const bool built = buildMasterPixels(noise, 1024, 1024, big, false);
+				const int pieces = bring(big);
+				bool same = pieces > 0;
+				glfn.glActiveTexture(GL_TEXTURE2);
+				for (int level = 0; same && level < 11; ++level) same = levelOf(gBldSwaps.back().tex, level, w) == big.mips[level];
+				glfn.glActiveTexture(GL_TEXTURE0);
+				check(built && same && pieces == 14 && glGetError() == GL_NO_ERROR,
+					"Buildings: a 1024x1024 picture arrives unchanged in 4 pieces and 10 smaller sizes, and is shown after the last");
+			}
+
+			// Reliefs of noise, one without a mask, one with: all four bytes of the second and the slope's two of the first
+			// reach the card in every size, and the sizes are the relief's averages.
+			{
+				uint32_t seed = 1;
+				dropBuildingSwaps(false);
+				gBldMasters.assign(2, BldMaster());
+				gBldMasters[1].glow = true;
+				bool same = true;
+				int off = 0;
+				for (int k = 0; k < 2; ++k) {
+					BldMaster& n = gBldMasters[k];
+					const int bytes = k ? 4 : 2;
+					n.relief.resize((size_t)BLD_RELIEF * BLD_RELIEF * 4);
+					for (unsigned char& b : n.relief) b = (unsigned char)((seed = seed * 1664525u + 1013904223u) >> 24);
+					const std::vector<unsigned char> full = n.relief;
+					std::vector<unsigned char> exact(full.size()), got(full.size());
+					addReliefMips(n);
+					glfn.glActiveTexture(GL_TEXTURE0);
+					uploadBuildingRelief(k, n.relief);
+					GLint was = 0;
+					glGetIntegerv(GL_TEXTURE_BINDING_2D, &was);
+					glBindTexture(GL_TEXTURE_2D, n.reliefTex);
+					size_t at = 0;
+					for (int level = 0, s = BLD_RELIEF; s; ++level, s /= 2) {
+						glGetTexImage(GL_TEXTURE_2D, level, k ? GL_RGBA : GL_RG, GL_UNSIGNED_BYTE, got.data());
+						same = same && !memcmp(got.data(), &n.relief[at], (size_t)s * s * bytes);
+						boxDownRgba(full.data(), BLD_RELIEF, BLD_RELIEF / s, BLD_RELIEF / s, exact.data(), s, s);
+						for (size_t i = 0; i < (size_t)s * s * bytes; ++i)
+							off = (std::max)(off, abs((int)n.relief[at++] - (int)exact[i / bytes * 4 + i % bytes]));
+					}
+					same = same && at == n.relief.size();
+					glBindTexture(GL_TEXTURE_2D, (GLuint)was);
+					glDeleteTextures(1, &n.reliefTex);
+				}
+				glfn.glActiveTexture(GL_TEXTURE2);
+				check(same && glGetError() == GL_NO_ERROR, "Buildings: a relief reaches the graphics card unchanged, two bytes a texel without a mask");
+				printf("  relief sizes: %d of 255 from the exact average at most\n", off);
+				check(off <= 2, "Buildings: the relief's smaller sizes are its averages");
+			}
+
+			// Packed, a picture of soft shades and hard edges comes back from the card's own decoder with 42 dB or more,
+			// 30 dB in its smaller sizes, in a quarter of the bytes, and opaque in every size. Noise stays unpacked.
+			if (!glfn.glCompressedTexImage2D) {
+				printf("  no BC7 on this graphics card: packing not checked\n");
+			} else {
+				std::vector<unsigned char> pic(256 * 256 * 4), noise(pic.size());
+				uint32_t seed = 7;
+				for (size_t i = 0; i < pic.size(); i += 4) {
+					const int x = (int)(i / 4) % 256, y = (int)(i / 4) / 256, bolt = (x % 64 - 32) * (x % 64 - 32) + (y % 64 - 32) * (y % 64 - 32) < 150 ? 60 : 0;
+					pic[i] = (unsigned char)(90 + x / 4 + bolt);
+					pic[i + 1] = (unsigned char)(80 + y / 4 + bolt);
+					pic[i + 2] = (unsigned char)(y % 64 < 3 ? 30 : 70 + (x + y) / 8 + bolt / 2);
+					for (int c = 0; c < 3; ++c) noise[i + c] = (unsigned char)((seed = seed * 1664525u + 1013904223u) >> 24);
+					pic[i + 3] = noise[i + 3] = 255;
+				}
+				BldMaster p, q;
+				p.rw = p.rh = q.rw = q.rh = 64;
+				bool built = buildMasterPixels(pic, 256, 256, p, false) && buildMasterPixels(noise, 256, 256, q, false);
+				fitBuildingPixels(p, p.sum);
+				fitBuildingPixels(q, q.sum);
+				const std::vector<std::vector<uint8_t>> want = p.mips, wantNoise = q.mips;
+				packBuildingPixels(p);
+				packBuildingPixels(q);
+				built = built && p.packed && p.mips[0].size() * 4 == want[0].size() && bring(p) == (int)want.size();
+				if (built) glBindTexture(GL_TEXTURE_2D, gBldSwaps.back().tex);
+				double lowest[2] = { 99.0, 99.0 }; // of the full size, of the next three
+				bool alpha = built;
+				for (size_t level = 0; built && level < want.size(); ++level) {
+					std::vector<uint8_t> got(want[level].size() + 64); // AMD writes 16 bytes and more for sizes under 4 x 4
+					glGetTexImage(GL_TEXTURE_2D, (GLint)level, GL_RGBA, GL_UNSIGNED_BYTE, got.data());
+					double sq = 0.0;
+					for (size_t i = 0; i < want[level].size(); i += 4) {
+						alpha = alpha && got[i + 3] == 255;
+						for (int c = 0; c < 3; ++c) sq += ((double)got[i + c] - want[level][i + c]) * ((double)got[i + c] - want[level][i + c]);
+					}
+					double& low = lowest[level > 0];
+					if (level < 4) low = (std::min)(low, 10.0 * log10(255.0 * 255.0 / (std::max)(1e-6, sq / (want[level].size() / 4 * 3))));
+				}
+				printf("  packed textures: %.1f dB, smaller sizes %.1f dB at least\n", lowest[0], lowest[1]);
+				check(built && alpha && lowest[0] >= 42.0 && lowest[1] >= 30.0 && glGetError() == GL_NO_ERROR,
+					"Buildings: packed for the card, a texture keeps its look in a quarter of the memory");
+				check(!q.packed && q.mips == wantNoise, "Buildings: a texture that packing would spoil stays as it is");
+			}
+			glBindTexture(GL_TEXTURE_2D, 0);
+			glDeleteTextures(3, lazy);
 			DeleteFileA((bldDir + "\\ext_lazy.png").c_str());
 			RemoveDirectoryA(bldDir.c_str());
 		}
 
+		dropBuildingSwaps(false);
+		gOrigSurfaceFlush = flushWas;
 		gMode = prevMode;
 		gBldSurface = NULL;
 		gBldSupported = false;
@@ -2729,6 +2988,7 @@ static void testOpenGL() {
 				glClearColor(0.1f, 0.4f, 1.0f, 0.0f);
 				glClear(GL_COLOR_BUFFER_BIT);
 				glDisable(GL_SCISSOR_TEST);
+				gGlowSeen = true;
 			};
 			auto blueSpill = [](const uint8_t* on, const uint8_t* off) {
 				long s = 0;
@@ -2748,8 +3008,15 @@ static void testOpenGL() {
 			applyFxaa(0, 0, 127, 127);
 			glReadPixels(0, 0, 127, 127, GL_RGBA, GL_UNSIGNED_BYTE, bl);
 			const long spillEdge = blueSpill(bl, line);
+			const bool used = !gGlowSeen; // each view needs its own
+			edgeScene();
+			gGlowSeen = false;
+			applyFxaa(0, 0, 127, 127);
+			glReadPixels(0, 0, 127, 127, GL_RGBA, GL_UNSIGNED_BYTE, bl);
+			const bool idle = memcmp(bl, line, 127 * 127 * 4) == 0;
 			printf("  bloom odd size: glow mark at 124..126 x 120..126, spilled blue beside it %ld (targets %d x %d)\n",
 				spillEdge, (int)gBloomW, (int)gBloomH);
+			check(used && idle, "Bloom: no pass at all in a view where nothing marked its glow");
 			gSunShafts = shaftsWas; gToneCurve = toneWas; gGrade = gradeWas; gGradeStrength = gradeStrWas;
 			gBloomDebug = bloomDbgWas; gAoDebug = aoDbgWas; gAo = aoWas;
 			check(spillEdge > 100 && gBloomW == 32 && gBloomH == 32 && glGetError() == GL_NO_ERROR,
@@ -2895,22 +3162,18 @@ static void testOpenGL() {
 			solidAfter[4] == GL_FALSE && glGetError() == GL_NO_ERROR,
 			"Effects: a beam marks bloom by its coverage with its colour as stock, darkening is unmarked, an unblended "
 			"model marks fully; blend state restored");
-		// Model screens: a swapped whole-screen master (layer 4, so its texels carry alpha 250) at bloom strength 0.5
-		// leaves alpha 0.35 and its colour, blended or not (shapes draw blended); a texture that is not one is not marked.
+		// Model screens: a swapped whole-screen master at bloom strength 0.5 leaves alpha 0.35 and its colour, blended or
+		// not (shapes draw blended); a texture that is not one is not marked.
 		{
 			BldMaster scr;
-			scr.layer = 4; scr.glow = scr.glowWhole = true; scr.bloomDim = 50;
-			gBldMasters.push_back(scr);
-			BldSwap sw;
-			sw.name = 0x4D534401u; sw.master = (int)gBldMasters.size() - 1;
-			gBldSwaps.push_back(sw);
-			auto screenQuad = [&](int x, GLuint tex, bool blend, uint8_t out[4], GLint after[2], GLfloat color[4]) {
+			scr.glow = scr.glowWhole = true; scr.bloomDim = 50;
+			auto screenQuad = [&](int x, const BldMaster* m, bool blend, uint8_t out[4], GLint after[2], GLfloat color[4]) {
 				if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
 				glBlendFunc(GL_ONE, GL_ZERO);
 				glfn.glBlendColor(0.1f, 0.2f, 0.3f, 0.4f);
 				ScreenMarkState sm;
-				const bool marked = beginScreenMark(sm, tex) == SCREEN_MARKED;
-				glColor4f(0.9f, 0.6f, 0.2f, 250.0f / 255.0f);
+				const bool marked = beginScreenMark(sm, m) == SCREEN_MARKED;
+				glColor4f(0.9f, 0.6f, 0.2f, 1.0f);
 				glBegin(GL_QUADS);
 				glVertex2f(x / 64.0f - 1.0f, 0.0f); glVertex2f((x + 8) / 64.0f - 1.0f, 0.0f);
 				glVertex2f((x + 8) / 64.0f - 1.0f, 8.0f / 64.0f); glVertex2f(x / 64.0f - 1.0f, 8.0f / 64.0f);
@@ -2927,18 +3190,16 @@ static void testOpenGL() {
 			uint8_t on[4], other[4], blended[4];
 			GLint onAfter[2], otherAfter[2], blendedAfter[2];
 			GLfloat onColor[4], c2[4], c3[4];
-			screenQuad(0, sw.name, false, on, onAfter, onColor);
-			screenQuad(16, sw.name + 1, false, other, otherAfter, c2);
-			screenQuad(32, sw.name, true, blended, blendedAfter, c3);
+			screenQuad(0, &scr, false, on, onAfter, onColor);
+			screenQuad(16, NULL, false, other, otherAfter, c2);
+			screenQuad(32, &scr, true, blended, blendedAfter, c3);
 			printf("  screens: marked %d,%d,%d alpha %d (blend on after %d, colour alpha %.2f); other texture alpha %d; "
 				"blended alpha %d\n", on[0], on[1], on[2], on[3], onAfter[0], onColor[3], other[3], blended[3]);
 			check(abs(on[3] - 89) <= 2 && abs(on[0] - 230) <= 1 && abs(on[1] - 153) <= 1 && onAfter[0] == GL_FALSE &&
 				onAfter[1] == GL_ZERO && fabsf(onColor[3] - 0.4f) < 0.01f && fabsf(onColor[0] - 0.1f) < 0.01f &&
-				other[3] == 250 && abs(blended[3] - 89) <= 2 && blendedAfter[0] == GL_TRUE && glGetError() == GL_NO_ERROR,
+				other[3] == 255 && abs(blended[3] - 89) <= 2 && blendedAfter[0] == GL_TRUE && glGetError() == GL_NO_ERROR,
 				"Screens: a model screen marks bloom at its bloom.csv strength with its colour as stock, blended or not; "
 				"other textures are not marked; blend state and colour restored");
-			gBldSwaps.pop_back();
-			gBldMasters.pop_back();
 		}
 		// bloom.csv strength 0.5: the beam leaves 0.5 * 0.35 + 0.5 (alpha 172), the unblended model 0.35 (89); 0 marks
 		// nothing; the blend colour is put back.
@@ -4307,6 +4568,87 @@ static void testOpenGL() {
 		check(ok && (int)pxC[0] > (int)pxE[0] + 100 && abs((int)pxVc[0] - (int)pxVe[0]) <= 2,
 			"Shape per-pixel light: close point light illuminates mid-triangle far brighter than corners");
 
+		// An object's batches keep the shader on between them: each must look as if it had been switched on for that batch
+		// alone, a batch the shader does not draw must find the stock pipeline, and the end leaves everything as it was.
+		{
+			static GLint program;
+			static std::array<unsigned char, 4> seen;
+			struct Flush {
+				static void __fastcall quad(void*, void*, int, int*, int*, int*, int*, int*, int*, int) {
+					glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+					glClear(GL_COLOR_BUFFER_BIT);
+					glBegin(GL_QUADS);
+					glNormal3f(0, 0, 1);
+					glVertex3f(-10, -10, 0); glVertex3f(10, -10, 0); glVertex3f(10, 10, 0); glVertex3f(-10, 10, 0);
+					glEnd();
+					glReadPixels(64, 64, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, seen.data());
+				}
+			};
+			void* const flushWas = gOrigSurfaceFlush;
+			const int modeWas = gMode;
+			gOrigSurfaceFlush = (void*)&Flush::quad;
+			gMode = 0; // hookShapeRender's checks are not run here
+			gInShapeBase = true;
+			const GLfloat side[4] = { 0.0f, 1.0f, 1.0f, 0.0f }, red[4] = { 0.4f, 0.1f, 0.1f, 1.0f };
+			glLightfv(GL_LIGHT0, GL_POSITION, side);
+			glLightfv(GL_LIGHT0, GL_DIFFUSE, red);
+			glLightfv(GL_LIGHT0, GL_AMBIENT, pAmb);
+			glEnable(GL_LIGHT0);
+			GLuint own = 0, mist = 0;
+			const unsigned char half[4] = { 10, 90, 200, 128 };
+			glGenTextures(1, &own);
+			glGenTextures(1, &mist);
+			glfn.glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, own);
+			glfn.glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, mist);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, half);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			*(GLuint*)(surf + 0x244) = tW;
+			*(int*)(surf + 0x264) = 1; // MODULATE
+			*(int*)(surf + 0x170) = 2; // texture units
+			float thick = 0.5f;
+			int none[20] = {}, normals[20] = { 1 }, uvs[20] = { 1 }, haze[5] = { 1, 1, 0, 0, (int)(intptr_t)&thick };
+			struct Batch { int lights; bool hazed, stock; } const batches[] = { { 2, false, false }, { 1, false, false }, { 3, true, false },
+				{ 3, false, true }, { 3, false, false }, { 2, false, false } };
+			std::vector<std::array<unsigned char, 4>> look[2];
+			bool right = true;
+			for (int alone = 0; alone < 2; ++alone)
+				for (const Batch& b : batches) {
+					*(int*)(surf + 0x218) = b.stock ? 0 : 4; // lit by the engine's lights
+					for (int i = 0; i < 8; ++i) *(int*)(surf + 0x284 + i * 4) = b.lights >> i & 1;
+					hookSurfaceFlush(surf, NULL, 0, none, none, normals, uvs, none, b.hazed ? haze : none, 0);
+					right = right && program == (b.stock ? 0 : (GLint)gShapeProg);
+					look[alone].push_back(seen);
+					if (alone) releaseShape();
+					GLint now = 0;
+					glGetIntegerv(GL_CURRENT_PROGRAM, &now);
+					right = right && now == (alone || b.stock ? 0 : (GLint)gShapeProg);
+				}
+			releaseShape();
+			GLint now = 0, active = 0, bound = 0;
+			glGetIntegerv(GL_CURRENT_PROGRAM, &now);
+			glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+			glfn.glActiveTexture(GL_TEXTURE6);
+			glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+			glBindTexture(GL_TEXTURE_2D, 0);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			glBindTexture(GL_TEXTURE_2D, 0);
+			glfn.glActiveTexture(GL_TEXTURE0);
+			const std::vector<std::array<unsigned char, 4>>& l = look[0];
+			printf("  one object's batches: %u %u %u %u %u %u\n", l[0][0], l[1][0], l[2][0], l[3][0], l[4][0], l[5][0]);
+			check(right && look[0] == look[1] && l[0] != l[1] && l[1] != l[2] && l[2] != l[4] && l[0] == l[5] && now == 0 &&
+				active == GL_TEXTURE0 && bound == (GLint)own && glGetError() == GL_NO_ERROR,
+				"Shape per-pixel light: kept on through an object's batches, each looks as it does alone, all restored after");
+			glDeleteTextures(1, &own);
+			glDeleteTextures(1, &mist);
+			glDisable(GL_LIGHT0);
+			gInShapeBase = false;
+			gMode = modeWas;
+			gOrigSurfaceFlush = flushWas;
+			memset(surf + 0x284, 0, 32);
+			*(int*)(surf + 0x284 + 4) = 1;
+		}
+
 		// Specular/metallic sheen: silver plate facing sun+view gains crisp highlight, dark undersuit stays matte,
 		// and back-facing surface in shadow gets zero specular.
 		{
@@ -4596,6 +4938,60 @@ static void testOpenGL() {
 		hookTerrainRender(NULL, NULL, NULL);
 		check(invalidated && stopped && trySoft(),
 			"M5 new terrain view drops cached depth and retries after a failed view even with backdrop drawn");
+		{ // The engine's terrain under ours only picks its squares; when our pass then does not run, it draws after all
+			static char state[0x5900], surface[0x2e8];
+			static int draws, prepared;
+			struct Engine { // as 0x00578700: once all squares are picked, a draw for one further off, then the two lists of near ones
+				static void __fastcall draw(void*, void*, int, int*, int*, int*, int*, int*, int*, int) { ++draws; }
+				static void __fastcall terrain(void*, void*, void*) {
+					int none[20] = {};
+					*(int*)(state + 0x5860) = 3;
+					*(int*)(state + 0x5874) = 2;
+					hookSurfaceFlush(surface, NULL, 0, none, none, none, none, none, none, 0);
+					for (int list : { 0x5860, 0x5874 })
+						for (int i = 0, n = *(int*)(state + list); i < n; ++i, ++prepared)
+							hookSurfaceFlush(surface, NULL, 0, none, none, none, none, none, none, 0);
+				}
+			};
+			const int modeWas = gMode;
+			const bool buildingsWas = gBldEnabled;
+			void* const flushWas = gOrigSurfaceFlush;
+			void** const stateWas = TERRAIN_RENDER_STATE_PTR;
+			void* fake = state;
+			TERRAIN_RENDER_STATE_PTR = &fake;
+			gOrigTerrainRender = (void*)&Engine::terrain;
+			gOrigSurfaceFlush = (void*)&Engine::draw;
+			gBldEnabled = false;
+			// Whether the pass is told that nothing was drawn, with the engine's lists whole again.
+			auto terrain = [&](int mode, bool coveredLast, bool coversNow, int& drawn, int& copied) {
+				gMode = mode;
+				gTerrainCovered = coveredLast;
+				draws = prepared = 0;
+				bool unseen = false, whole = false;
+				{
+					HiddenTerrain hidden(NULL, NULL);
+					unseen = gTerrainUnseen;
+					whole = *(int*)(state + 0x5860) == 3 && *(int*)(state + 0x5874) == 2 && draws == (unseen ? 0 : 6);
+					gTerrainCovered = coversNow;
+				}
+				drawn = draws;
+				copied = prepared;
+				return whole ? (int)unseen : -1;
+			};
+			int drawn[4] = {}, copied[4] = {};
+			const int unseen[4] = { terrain(5, true, true, drawn[0], copied[0]), terrain(5, true, false, drawn[1], copied[1]),
+				terrain(5, false, true, drawn[2], copied[2]), terrain(0, true, false, drawn[3], copied[3]) };
+			printf("  engine terrain, draws (near squares copied): covered %d (%d), pass missing %d (%d), first frame %d (%d), stock %d (%d)\n",
+				drawn[0], copied[0], drawn[1], copied[1], drawn[2], copied[2], drawn[3], copied[3]);
+			check(unseen[0] == 1 && drawn[0] == 0 && copied[0] == 0 && unseen[1] == 1 && drawn[1] == 6 && unseen[2] == 0 && drawn[2] == 6 &&
+				unseen[3] == 0 && drawn[3] == 6 && !gDropTerrain && !gTerrainUnseen && glGetError() == GL_NO_ERROR,
+				"Engine terrain: only picked, not prepared or drawn, where our pass covers it; drawn otherwise and in stock mode");
+			TERRAIN_RENDER_STATE_PTR = stateWas;
+			gOrigSurfaceFlush = flushWas;
+			gBldEnabled = buildingsWas;
+			gMode = modeWas;
+			gTerrainCovered = false;
+		}
 		gOrigTerrainRender = terrainWas;
 		gBackdrop = backdropWas;
 		gAoProjValid = false;
@@ -5104,9 +5500,9 @@ static void testOpenGL() {
 		glDeleteTextures(1, &colTex); glDeleteTextures(1, &depTex);
 	}
 
-	// H2 regression: the depth copy shared by AO and the sky test has one size. AO at one size, then an FXAA-only frame
-	// at another (which resizes the shared depth), then AO back at the first size: the returning AO frame must match
-	// the first one, with the depth texture at the view's size and no GL error. Both directions.
+	// H2 regression: the depth copy shared by AO and the sun shafts has one size. AO at one size, then an FXAA-only frame
+	// at another (which copies no depth), then AO back at the first size: the returning AO frame must match the first
+	// one, with the depth texture at the view's size and no GL error. Both directions.
 	{
 		const int S = 64;
 		GLuint fbo = 0, colTex = 0, depTex = 0;
@@ -5191,8 +5587,8 @@ static void testOpenGL() {
 			printf("  H2 AO %d -> FXAA %d -> AO %d: depth after FXAA %dx%d, after AO %dx%d, max diff %d, AO pixels %d, "
 				"err 0x%x/0x%x\n", a, b, a, midW, midH, retW, retH, maxDiff, darkened, errRef, errRet);
 			char msg[160];
-			snprintf(msg, sizeof(msg), "H2 AO %d after an FXAA-only %d frame: shared depth resized, AO matches, no GL error", a, b);
-			check(midW == b && midH == b && retW == a && retH == a && maxDiff <= 1 && darkened > 0 &&
+			snprintf(msg, sizeof(msg), "H2 AO %d after an FXAA-only %d frame: that one copies no depth, AO matches, no GL error", a, b);
+			check(midW == a && midH == a && retW == a && retH == a && maxDiff <= 1 && darkened > 0 &&
 				errRef == GL_NO_ERROR && errRet == GL_NO_ERROR, msg);
 		}
 		// The last AO frame left valid 48x48 corner depth. A color-only view at the
@@ -5844,13 +6240,13 @@ static void testOpenGL() {
 		{
 			char* const page = (char*)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 			DWORD was = 0;
-			bool ok = sunReadable(page, 8) && sunReadable(page + 8, 8184) && !sunReadable((void*)16, 4);
+			static char got[8192];
+			page[5000] = 7;
+			bool ok = readEngine(got, page, 8192) && got[5000] == 7 && !readEngine(got, (void*)16, 4) && !readEngine(got, NULL, 4);
 			VirtualProtect(page, 4096, PAGE_NOACCESS, &was);
-			endSunView();
-			ok = ok && !sunReadable(page, 8) && !sunReadable(page + 4000, 200) && sunReadable(page + 4096, 4096);
+			ok = ok && !readEngine(got, page, 8) && !readEngine(got, page + 4000, 200) && readEngine(got, page + 4096, 4096);
 			VirtualFree(page, 0, MEM_RELEASE);
-			endSunView();
-			check(ok, "Shape shadow: a remembered memory check ends with the view and never covers unreadable memory");
+			check(ok && !readEngine(got, page + 4096, 8), "Shape shadow: engine memory that cannot be read is left alone");
 		}
 		{ // the camera moves, a point of the world stays put: it may only move by whole texels of the map
 			const float posWas[3] = { gViewPos[0], gViewPos[1], gViewPos[2] }, world[3] = { 3, 5, -20 };
@@ -5987,6 +6383,44 @@ static void testOpenGL() {
 		check(shapeOnBld == ref && unmasked == ref,
 			"Contact mask: a shape drawn over a building floor shades it as over terrain; SetContactMask(0) restores it");
 		check(stateKept && glGetError() == GL_NO_ERROR, "Contact mask restores stencil state and resets per frame");
+		// Whatever stood before a view's first mark stands again after each scope, and a scope's own state after one inside
+		// it: test off and on, front and back faces alike and not.
+		{
+			auto state = []() {
+				std::array<GLint, 15> s = { glIsEnabled(GL_STENCIL_TEST) };
+				int i = 1;
+				for (GLenum e : { GL_STENCIL_FUNC, GL_STENCIL_REF, GL_STENCIL_VALUE_MASK, GL_STENCIL_FAIL, GL_STENCIL_PASS_DEPTH_FAIL,
+						GL_STENCIL_PASS_DEPTH_PASS, GL_STENCIL_WRITEMASK, 0x8800, 0x8CA3, 0x8CA4, 0x8801, 0x8802, 0x8803, 0x8CA5 })
+					glGetIntegerv(e, &s[i++]);
+				return s;
+			};
+			const auto funcSeparate = (void(APIENTRY*)(GLenum, GLenum, GLint, GLuint))wglGetProcAddress("glStencilFuncSeparate");
+			bool same = funcSeparate != NULL;
+			for (int k = 0; k < 4 && same; ++k) {
+				if (k & 1) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST);
+				glStencilFunc(GL_LESS, 3, 0x7f);
+				glStencilOp(GL_INCR, GL_ZERO, GL_INVERT);
+				glStencilMask(0x55);
+				if (k & 2) funcSeparate(GL_BACK, GL_GREATER, 5, 0x3f);
+				const std::array<GLint, 15> was = state();
+				gBldMaskFrame = 0;
+				{
+					BldStencil wall(true);
+					const std::array<GLint, 15> marking = state();
+					{ BldStencil inside(false); same = same && state() != marking; }
+					same = same && marking != was && state() == marking;
+				}
+				same = same && state() == was;
+				{ BldStencil shape(false); same = same && state() != was; }
+				same = same && state() == was && gStencilOneSided == (k > 1);
+			}
+			glDisable(GL_STENCIL_TEST);
+			glStencilFunc(GL_ALWAYS, 0, ~0u);
+			glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+			glStencilMask(~0u);
+			gBldMaskFrame = 0;
+			check(same && glGetError() == GL_NO_ERROR, "Contact mask: any stencil state is there again after each mark");
+		}
 		// No stencil bits: nothing is marked and a building occludes as before.
 		GLuint depTex = 0;
 		glGenTextures(1, &depTex);
