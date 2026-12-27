@@ -201,14 +201,14 @@ static void testLogic() {
 
 	// Verify all visual presets have live sky-fog sync enabled (zero white-fog regression)
 	{
-		bool allSynced = (kPresetCount == 8);
+		bool allSynced = (kPresetCount == 9);
 		for (int i = 0; i < kPresetCount; ++i) {
 			if (!kPresets[i].worldHaze || kPresets[i].skyBlend < 0.60f) allSynced = false;
 		}
 		check(allSynced && kPresets[5].polyGrid >= 0.99f && kPresets[5].facets > 0.3f &&
 			kPresets[6].picmip >= 4.0f && kPresets[6].saturation < 0.7f &&
 			kPresets[6].shadowLift > 0.2f && kPresets[6].polyGrid == 0.0f,
-			"all 8 built-in presets sync distant fog with live sky, preset 6=hyper grid, preset 7=picmip faded");
+			"all 9 built-in presets sync distant fog with live sky, preset 6=hyper grid, preset 7=picmip faded");
 	}
 
 	// Verify auto-enable default (Mode 5, balanced) and TangerineTrees.ini persistence
@@ -268,8 +268,13 @@ static void testLogic() {
 		check(gBounce == 1.0f && gReflect == 0.75f, "Quality turns on the light bounce and reflections");
 		applyPresetInternal(7, false, true);
 		cmdNextPreset(NULL, 0, 0, NULL);
-		check(gCurrentPreset == 0 && gAo == 0.15f && !gBldEnabled && gSunShadow == 0 && gBounce == 0.25f && gReflect == 0,
-			"cycling past Quality restores the session's shared settings");
+		check(gCurrentPreset == 8 && resolvePresetIndex("fast") == 8 && gAniso == 4 && gDetailStrength == 0 && gBldEnabled && gShapeLight &&
+			gAo + gSunShadow + gHillShadow + gToneCurve + gBounce + gReflect + gSharpen + gBloom + gSunShafts + gSoftParticles + gWeather == 0 &&
+			!gFxaa && !gAntiTile && gBldPack, "Fast turns the screen effects off, keeps the textures and packs them");
+		cmdNextPreset(NULL, 0, 0, NULL);
+		check(gCurrentPreset == 0 && gAo == 0.15f && !gBldEnabled && gSunShadow == 0 && gBounce == 0.25f && gReflect == 0 &&
+			gFxaa && gAntiTile && gBloom == 1.0f && gSoftParticles == 0.5f && gWeather == 0.5f && !gBldPack,
+			"cycling past Quality and Fast restores the session's shared settings");
 		{ // a file saved before Quality had them names neither: on. Saved again untouched, it still names neither.
 			resetToDefaults();
 			applyPrefEntries({ { "Preset", "quality" } });
@@ -280,6 +285,20 @@ static void testLogic() {
 			check(on && saved && text.find("Preset=quality") != std::string::npos &&
 				text.find("Bounce=") == std::string::npos && text.find("Reflect=") == std::string::npos,
 				"a saved Quality without them loads them on, and saves only what differs");
+			resetToDefaults();
+			gSoftParticles = 0.5f;
+		}
+		{ // Fast likewise, with one setting of the player's own on top
+			applyPresetInternal(8, false, true);
+			gFxaa = true;
+			const bool saved = savePrefsToFile(iniPath);
+			std::ifstream f(iniPath);
+			const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+			const bool lean = text.find("Fxaa=true") != std::string::npos && text.find("Bloom=") == std::string::npos &&
+				text.find("TexturePacking=") == std::string::npos && text.find("AntiTile=") == std::string::npos;
+			resetToDefaults();
+			check(saved && lean && loadPrefsFromFile(iniPath) && gCurrentPreset == 8 && gFxaa && gBldPack && gBloom == 0 && !gAntiTile,
+				"a saved Fast keeps what the player changed, and saves only that");
 			resetToDefaults();
 			gSoftParticles = 0.5f;
 		}
@@ -598,6 +617,41 @@ static void testOpenGL() {
 	check(gHasTileArray && gTileArrayRes == 128 && gTileSliceCount == 4 &&
 		(!glfn.hasPbo || (GLuint)afterUnpackBuf == dummyPbo),
 		"syncMaterialTextures built 128x128x4 Texture2DArray + preserved GL_PIXEL_UNPACK_BUFFER (M08)");
+
+	// The terrain's relief pictures take graphics memory only once a setting draws them.
+	{
+		static const unsigned char png[] = { // 4x4, flat relief
+			0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
+			0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x10, 0x49,
+			0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x68, 0x68, 0xf8, 0x0f, 0x47, 0x0c, 0xc4, 0x71, 0x00, 0x36, 0xd1, 0x1f, 0xf1,
+			0x02, 0xd7, 0x21, 0x2b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 };
+		char tmp[MAX_PATH];
+		GetTempPathA(MAX_PATH, tmp);
+		const std::string dir = std::string(tmp) + "tt_smoke_relief", file = dir + "\\lcccc_nrm.png";
+		CreateDirectoryA(dir.c_str(), NULL);
+		FILE* f = NULL;
+		if (!fopen_s(&f, file.c_str(), "wb") && f) {
+			fwrite(png, 1, sizeof(png), f);
+			fclose(f);
+		}
+		const float normalWas = gNormalStrength, lightWas = gLightingStrength;
+		auto loaded = [&](float normal, float light, bool anew) { // 1: there, 0: not there, -1: something is wrong
+			gNormalStrength = normal;
+			gLightingStrength = light;
+			gForceReupload = anew;
+			syncMaterialTextures(fakeBlock, matMap.data(), fakeMatList, &dir);
+			return gHasTileArray && gHasNormalArray == (glIsTexture(gNormalArrayTex) == GL_TRUE) ? (int)gHasNormalArray : -1;
+		};
+		const bool without = loaded(0, 0, true) == 0 && loaded(0, 0, false) == 0, wanted = loaded(1, 0, false) == 1;
+		const bool kept = loaded(0, 0, false) == 1, dropped = loaded(0, 0, true) == 0, lit = loaded(0, 1, false) == 1;
+		check(without && wanted && kept && dropped && lit, "terrain relief pictures are loaded once a setting draws them, and only then");
+		DeleteFileA(file.c_str());
+		RemoveDirectoryA(dir.c_str());
+		gNormalStrength = normalWas;
+		gLightingStrength = lightWas;
+		gForceReupload = true;
+		syncMaterialTextures(fakeBlock, matMap.data(), fakeMatList, &emptyDir);
+	}
 
 	glViewport(0, 0, 128, 128);
 	glMatrixMode(GL_PROJECTION);
@@ -2556,6 +2610,33 @@ static void testOpenGL() {
 			settle();
 			check(gone && gBldSwaps.size() == 2 && levelOf(pictureOf(lazy[0]), 0, w) == first && gBldMasters[0].reliefTex &&
 				glGetError() == GL_NO_ERROR, "Buildings: switched off they leave the graphics card, on again they look the same");
+
+			// The Fast preset: a picture over its limit comes without its largest size and without the relief nothing draws.
+			// Shine asked for afterwards brings the relief, and the next preset the whole picture. Packing is another check's.
+			{
+				const std::vector<unsigned char> half = levelOf(pictureOf(lazy[0]), 1, w);
+				const int presetWas = gCurrentPreset, mostWas = gBldMost;
+				int across = 0;
+				gBldMost = 16;
+				applyPresetInternal(8, false, false);
+				gBldPack = false;
+				settle(); // the first tick drops the old ones
+				settle();
+				const bool lean = gBldSwaps.size() == 2 && levelOf(pictureOf(lazy[0]), 0, across) == half && across == 16 && !gBldMasters[0].reliefTex;
+				gBldShine = 0.2f;
+				settle();
+				settle();
+				const bool relit = gBldMasters[0].reliefTex && levelOf(pictureOf(lazy[0]), 0, across) == half && across == 16;
+				gBldPack = true; // what the preset had set
+				applyPresetInternal(presetWas, false, false);
+				settle();
+				settle();
+				const bool whole = levelOf(pictureOf(lazy[0]), 0, across) == first && across == 32 && gBldMasters[0].reliefTex;
+				gBldMost = mostWas;
+				printf("  Fast preset: smaller pictures without relief %d, relief when wanted %d, whole again %d\n", lean, relit, whole);
+				check(lean && relit && whole && !gBldPack && glGetError() == GL_NO_ERROR,
+					"Buildings: the Fast preset leaves out the largest size and unused reliefs, other settings bring them back");
+			}
 
 			// Of two pictures to decode, the one whose texture is being drawn goes first. One that cannot be decoded is given
 			// up: its texture stays stock and is not asked for again on this map.
@@ -4533,11 +4614,12 @@ static void testOpenGL() {
 		fog[0] = 1000.0f; fog[1] = 2000.0f; fog[2] = 0.5f; fog[3] = 0.5f; fog[4] = 0.5f;
 		*(int*)(surf + 0x23c) = 8;
 		*(int*)(surf + 0x284 + 4) = 1;
-		// Keep gViewRot = identity (eye up = +Z) and fresh gViewTick.
+		// Keep gViewRot = identity (eye up = +Z), and gViewTick fresh for all these tests: a busy PC takes longer than its 250 ms.
 		memset(gViewRot, 0, sizeof(gViewRot));
 		gViewRot[0] = gViewRot[4] = gViewRot[8] = 1.0f;
 		QueryPerformanceFrequency(&gSkySnapFreq);
 		QueryPerformanceCounter(&gViewTick);
+		gViewTick.QuadPart += 3600 * gSkySnapFreq.QuadPart;
 
 		auto drawQuadAt = [&](int mode, int mask, float nx, float ny, float nz, unsigned char pxC[3], unsigned char pxE[3]) {
 			glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
@@ -4647,6 +4729,231 @@ static void testOpenGL() {
 			gOrigSurfaceFlush = flushWas;
 			memset(surf + 0x284, 0, 32);
 			*(int*)(surf + 0x284 + 4) = 1;
+		}
+
+		// Body parts kept on the graphics card (HeldPart): from any side they look as they do the engine's way, which draws
+		// only the faces towards the camera. Half of this cube's faces list their corners the other way round.
+		{
+			static GLint buffer;
+			static int picks, drawn; // how often the engine chose the faces itself, and the corners it was given to draw
+			struct Engine {
+				static int __fastcall pick(void*, void*, int faces, const float* v, const int* c, const int* uc,
+					const float* planes, const float* eye, int* kept, int* uvKept) {
+					int n = 0;
+					++picks;
+					for (int f = 0; f < faces; ++f) {
+						const float *p = v + 4 * c[f * 3], *q = planes + 4 * f;
+						if ((p[0] - eye[0]) * q[0] + (p[1] - eye[1]) * q[1] + (p[2] - eye[2]) * q[2] > 0.0f) continue;
+						for (int k = 0; k < 3; ++k, ++n) { kept[n] = c[f * 3 + k]; uvKept[n] = uc[f * 3 + k]; }
+					}
+					return n;
+				}
+				static void __fastcall draw(void*, void*, int, int*, int* v, int* n, int* uv, int*, int*, int) {
+					glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
+					drawn = v[0];
+					glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(3, GL_FLOAT, 16, (const void*)(intptr_t)v[4]);
+					glEnableClientState(GL_NORMAL_ARRAY); glNormalPointer(GL_FLOAT, 16, (const void*)(intptr_t)n[4]);
+					glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(2, GL_FLOAT, 8, (const void*)(intptr_t)uv[4]);
+					glDrawArrays(GL_TRIANGLES, 0, drawn);
+					glDisableClientState(GL_VERTEX_ARRAY); glDisableClientState(GL_NORMAL_ARRAY); glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+				}
+			};
+			void *const flushWas = gOrigSurfaceFlush, *const cullWas = gOrigCullFaces;
+			const volatile int* const texGenerationWas = gTexGeneration;
+			const int modeWas = gMode;
+			volatile int generation = gBldGeneration + 1; // no remastered pictures here
+			gOrigSurfaceFlush = (void*)&Engine::draw;
+			gOrigCullFaces = (void*)&Engine::pick;
+			gTexGeneration = &generation;
+			gMode = 5;
+			gParts.clear();
+
+			float verts[36 * 4] = {}, away[36 * 4] = {}, coords[36 * 2] = {}, planes[12 * 4] = {};
+			int corners[36], kept[36], uvKept[36];
+			for (int i = 0; i < 36; ++i) {
+				const int f = i / 3, axis = f / 4, side = f / 2 % 2 ? 1 : -1, at = i % 3 + (f % 2 && i % 3); // of a square's 4 corners
+				const float u = at == 1 || at == 2 ? 1.0f : -1.0f, v = at >= 2 ? 1.0f : -1.0f;
+				corners[i] = i;
+				verts[i * 4 + axis] = 5.0f * side;
+				verts[i * 4 + (axis + 1) % 3] = 5.0f * u;
+				verts[i * 4 + (axis + 2) % 3] = 5.0f * v;
+				for (int c = 0; c < 3; ++c) away[i * 4 + c] = verts[i * 4 + c] / 8.66f;
+				coords[i * 2] = 0.3f * u + 0.07f * f;
+				coords[i * 2 + 1] = 0.3f * v + 0.05f * f;
+				planes[f * 4 + axis] = (float)side;
+			}
+			unsigned char picture[16 * 16 * 4];
+			for (int i = 0; i < 16 * 16; ++i) {
+				const unsigned char c[4] = { (unsigned char)(i % 16 * 16), (unsigned char)(i / 16 * 16), (unsigned char)((i % 16 ^ i / 16) * 16), 255 };
+				memcpy(picture + i * 4, c, 4);
+			}
+			GLuint skin = 0;
+			glGenTextures(1, &skin);
+			glBindTexture(GL_TEXTURE_2D, skin);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, picture);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			*(GLuint*)(surf + 0x244) = skin;
+			*(int*)(surf + 0x264) = 1; // MODULATE
+			*(int*)(surf + 0x170) = 2; // texture units
+			*(int*)(surf + 0x218) = 4; // lit by the engine's lights
+			const GLfloat fromSide[4] = { 0.5f, 0.3f, 0.8f, 0.0f };
+			glLightfv(GL_LIGHT1, GL_POSITION, fromSide);
+			glMatrixMode(GL_PROJECTION); glPushMatrix();
+			glMatrixMode(GL_MODELVIEW); glPushMatrix();
+
+			bool clean = true; // everything as the engine left it
+			int most = 0, lit = 0; // of the last comparison: the largest difference, and how much there was to see
+			int cubeFaces = 12;
+			auto look = [&](int view, bool hold) {
+				gHoldParts = hold;
+				glFrontFace(view & 2 ? GL_CW : GL_CCW); // clockwise in the game, whose engine sets that at its start
+				resetSoftFxView(); // as at the start of a view
+				glMatrixMode(GL_PROJECTION);
+				glLoadIdentity();
+				if (view & 1) glScalef(-1.0f, 1.0f, 1.0f); // seen in a mirror
+				glFrustum(-4, 4, -4, 4, 10, 60);
+				glMatrixMode(GL_MODELVIEW);
+				glLoadIdentity();
+				glTranslatef(0, 0, -30);
+				glRotatef(35.0f + 50.0f * view, 0.4f, 1.0f, 0.1f * view);
+				float m[16], eye[3];
+				glGetFloatv(GL_MODELVIEW_MATRIX, m);
+				for (int c = 0; c < 3; ++c) eye[c] = -(m[c * 4] * m[12] + m[c * 4 + 1] * m[13] + m[c * 4 + 2] * m[14]);
+				const int n = hookCullFaces(NULL, NULL, cubeFaces, verts, corners, corners, planes, eye, kept, uvKept);
+				std::vector<float> pos(n * 4), nrm(n * 4), uv(n * 2), mist(n, 1.0f);
+				for (int i = 0; i < n; ++i) {
+					memcpy(&pos[i * 4], verts + kept[i] * 4, 16);
+					memcpy(&nrm[i * 4], away + kept[i] * 4, 16);
+					memcpy(&uv[i * 2], coords + uvKept[i] * 2, 8);
+				}
+				int none[20] = {}, v[5] = { n, n, 0, 0, (int)(intptr_t)pos.data() }, nr[5] = { n, n, 0, 0, (int)(intptr_t)nrm.data() },
+					uvs[20] = { n, n, 0, 0, (int)(intptr_t)uv.data() }, haze[5] = { n, n, 0, 0, (int)(intptr_t)mist.data() };
+				const int before[] = { v[0], v[4], nr[0], nr[4], uvs[0], uvs[4], uvs[5], none[0], haze[0] };
+				glClearColor(0, 0, 0, 1);
+				glClear(GL_COLOR_BUFFER_BIT);
+				hookSurfaceFlush(surf, NULL, 0, none, v, nr, uvs, none, haze, 1);
+				releaseShape();
+				const int after[] = { v[0], v[4], nr[0], nr[4], uvs[0], uvs[4], uvs[5], none[0], haze[0] };
+				GLint side = 0, bound = 0;
+				glGetIntegerv(GL_CULL_FACE_MODE, &side);
+				glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &bound);
+				clean = clean && !memcmp(before, after, sizeof(before)) && side == GL_BACK && !bound && glGetError() == GL_NO_ERROR;
+				std::vector<unsigned char> px(128 * 128 * 4);
+				glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+				return px;
+			};
+			auto alike = [&](const std::vector<unsigned char>& a, const std::vector<unsigned char>& b) {
+				most = lit = 0;
+				for (size_t i = 0; i < a.size(); ++i) {
+					most = (std::max)(most, abs((int)a[i] - (int)b[i]));
+					lit += i % 4 != 3 && a[i] > 40;
+				}
+				return most <= 2 && lit > 500;
+			};
+			auto byCard = [&]() { return drawn == 36 && buffer && buffer == (GLint)gPartVbo; };
+
+			bool same = true, onCard = true;
+			for (int view = 0; view < 8; ++view) {
+				gInShapeBase = view >= 4; // with our lighting too
+				const std::vector<unsigned char> own = look(view, false);
+				onCard = onCard && drawn < 36 && !buffer;
+				const int picked = picks, faces = drawn / 3;
+				same = alike(own, look(view, true)) && same;
+				onCard = onCard && byCard() && picks == picked;
+				printf("  held part, view %d: %d of 12 faces the engine's way, %d from %s, off by %d of 255 at most, %d bright values\n",
+					view, faces, drawn / 3, buffer ? "the graphics card" : "memory", most, lit);
+			}
+			gInShapeBase = false;
+			check(same && onCard && clean && gParts.size() == 1 && gPartEnd == 36 * PART_CORNER && !glIsEnabled(GL_CULL_FACE),
+				"Held parts: from every side the engine's picture, drawn from the graphics card, everything put back");
+
+			*(int*)(surf + 0x180) = (int)skin; // an environment map: the engine reads the corners itself
+			const std::vector<unsigned char> shiny = look(2, false);
+			const bool fromMemory = alike(shiny, look(2, true)) && drawn == 36 && !buffer;
+			*(int*)(surf + 0x180) = 0;
+			for (float& c : coords) c += 0.4f; // the same part with another picture
+			const std::vector<unsigned char> moved = look(2, false);
+			look(2, true);
+			const bool newCoords = alike(moved, look(2, true)) && byCard();
+			for (float& v : verts) v *= 0.8f; // another shape where the first one was
+			const std::vector<unsigned char> smaller = look(2, false);
+			const bool newShape = !alike(moved, smaller) && alike(smaller, look(2, true)) && byCard();
+			++generation; // another map
+			const bool newMap = alike(smaller, look(2, true)) && byCard() && gParts.size() == 1 && gPartEnd == 36 * PART_CORNER;
+			printf("  held part: environment map %d, new coordinates %d, new shape %d, new map %d, state kept %d\n",
+				fromMemory, newCoords, newShape, newMap, clean);
+			check(fromMemory && newCoords && newShape && newMap && clean,
+				"Held parts: right for environment maps, new coordinates, another shape in the same place and another map");
+
+			auto engines = [&](bool hold) { const int picked = picks; return alike(smaller, look(2, hold)) && picks == picked + 1 && !buffer; };
+			fog[0] = 20.0f;
+			const bool hazed = engines(true);
+			fog[0] = 1000.0f;
+			gParts.clear();
+			gPartEnd = PART_ROOM - 40;
+			const bool full = engines(true) && gPartEnd == 0 && alike(smaller, look(2, true)) && byCard();
+			gMode = 0;
+			const bool stock = engines(true);
+			gMode = 5;
+			for (int i = 0; i < 5; ++i) {
+				for (float& c : coords) c += 0.1f;
+				look(2, true);
+				look(2, true);
+			}
+			const int picked = picks;
+			look(2, true);
+			const bool restless = picks == picked + 1 && !buffer;
+			gParts.clear();
+			glEnable(GL_CULL_FACE); // somebody else's
+			look(2, true);
+			const bool foreign = picks == picked + 2 && !buffer && glIsEnabled(GL_CULL_FACE);
+			glDisable(GL_CULL_FACE);
+
+			// What the sun's shadow map is to draw (noteCaster): copied while the engine picks the faces and at a part's first
+			// draw, then the held corners. One face fewer first, so that the second part would start at an odd place.
+			const auto shadowsWas = gPlanetShadows;
+			const float sunWas = gSunShadow;
+			const char shadowsOn = 1;
+			gPlanetShadows = &shadowsOn;
+			gSunShadow = 0.4f;
+			glEnable(GL_DEPTH_TEST);
+			gCasters.clear();
+			gCasterVerts.clear();
+			look(2, false);
+			cubeFaces = 11;
+			look(2, true);
+			cubeFaces = 12;
+			look(2, true);
+			const bool copied = gCasters.size() == 3 && !gCasters[2].vbo && gCasters[2].count == 36 && gCasterVerts.size() == (36 + 33 + 36) * 3;
+			look(2, true);
+			const bool inPlace = gCasters.size() == 4 && gCasters[3].vbo == gPartVbo && gCasters[3].count == 36 && byCard() &&
+				gCasters[3].first * 16 == gParts[planes].at && gCasterVerts.size() == (36 + 33 + 36) * 3;
+			const bool dropped = emptyParts() && gCasters.size() == 3; // the buffer is empty now
+			printf("  held part's shadow: copied %d, from the held corners %d, dropped with them %d\n", copied, inPlace, dropped);
+			check(copied && inPlace && dropped && clean, "Held parts: the sun's shadow map draws them from the graphics card too");
+			endSunView();
+			glDisable(GL_DEPTH_TEST);
+			gPlanetShadows = shadowsWas;
+			gSunShadow = sunWas;
+			printf("  held part, the engine's way: hazed %d, full %d, mode 0 %d, restless %d, foreign culling %d, state kept %d\n",
+				hazed, full, stock, restless, foreign, clean);
+			check(hazed && full && stock && restless && foreign && clean,
+				"Held parts: the engine's way in the haze, in mode 0, once when full, for parts that keep changing, beside foreign culling");
+
+			glFrontFace(GL_CCW);
+			glMatrixMode(GL_PROJECTION); glPopMatrix();
+			glMatrixMode(GL_MODELVIEW); glPopMatrix();
+			glLightfv(GL_LIGHT1, GL_POSITION, pPos);
+			glDeleteTextures(1, &skin);
+			glBindTexture(GL_TEXTURE_2D, tW);
+			*(GLuint*)(surf + 0x244) = tW;
+			gHoldParts = true;
+			gParts.clear();
+			gPart = NULL;
+			gMode = modeWas;
+			gTexGeneration = texGenerationWas;
+			gOrigCullFaces = cullWas;
+			gOrigSurfaceFlush = flushWas;
 		}
 
 		// Specular/metallic sheen: silver plate facing sun+view gains crisp highlight, dark undersuit stays matte,
@@ -5185,6 +5492,19 @@ static void testOpenGL() {
 		drawScene(false, false, false);
 		runShafts(0.0f, true, dirAhead, offBuf);
 		const bool offRan = gShaftsLastRan;
+		{ // a new program, and a view with the sun behind it
+			glfn.glDeleteProgram(gShaftsProg);
+			glfn.glDeleteFramebuffers(1, &gShaftsFbo);
+			gShaftsProg = gShaftsFbo = 0;
+			std::vector<unsigned char> first, second;
+			drawScene(false, false, false);
+			runShafts(0.25f, true, dirBehind, first);
+			const bool once = gShaftsLastRan;
+			drawScene(false, false, false);
+			runShafts(0.25f, true, dirBehind, second);
+			check(once && !gShaftsLastRan && first == offBuf && second == offBuf,
+				"Sun shafts: the first view draws them once, unseen, so that nothing is left to prepare when the sun comes into view");
+		}
 		drawScene(false, false, false);
 		runShafts(0.25f, false, dirAhead, noSunBuf);
 		const bool noSunRan = gShaftsLastRan;
@@ -5979,6 +6299,7 @@ static void testOpenGL() {
 		// up the sun's ray, 10 the same over a roof. Under a steep sun: 11 the player's own body behind the eye, 12 the
 		// same shape when the body could not be drawn, 13 something 4 m above the weapon, 14 a shape that close to a camera
 		// outside the player, 15 the body under a roof. 16 to 18 the flyer over terrain (drawTerrain).
+		bool heldShape = false; // its corners lie on the graphics card, as a body part's do (HeldPart)
 		auto castShape = [&](int blocker) {
 			const float boxes[8][5] = { { -1, 1, 4, 4.5f, -5.6f }, { 6.3f, 1, 7.5f, 4, -5.6f },
 				{ 0.0f, 0.4f, 0.4f, 1.2f, -1.9f }, { 11, 1, 13, 4, -3.6f }, { 11, 1, 13, 4, -3.6f },
@@ -5991,7 +6312,16 @@ static void testOpenGL() {
 			float kept[3][4];
 			for (int i = 0; i < 3; ++i) memcpy(kept[i], verts[corners[3 + i]], sizeof(kept[i]));
 			const int flushed[5] = { 3, 3, 0, 0, (int)(intptr_t)kept }, other[5] = { 3, 3, 0, 0, (int)(intptr_t)verts };
-			const SunMesh mesh = { 2, verts[0], corners, 3, corners[3] };
+			SunMesh mesh = { 2, verts[0], corners, 3, corners[3] };
+			if (heldShape) {
+				float lie[5 + 6][4] = {}; // behind other parts' corners
+				for (int i = 0; i < 6; ++i) memcpy(lie[5 + i], verts[corners[i]], sizeof(lie[0]));
+				if (!gPartVbo) glfn.glGenBuffers(1, &gPartVbo);
+				glfn.glBindBuffer(GL_ARRAY_BUFFER, gPartVbo);
+				glfn.glBufferData(GL_ARRAY_BUFFER, sizeof(lie), lie, GL_STATIC_DRAW);
+				glfn.glBindBuffer(GL_ARRAY_BUFFER, 0);
+				mesh.held = 5 + 1;
+			}
 			auto note = [&](const int* batch) { gSunMesh = mesh; noteCaster(batch); };
 			glDepthMask(GL_FALSE); note(flushed); glDepthMask(GL_TRUE); // an effect
 			{ BldStencil wall(true); note(flushed); }                   // a building
@@ -6017,9 +6347,11 @@ static void testOpenGL() {
 			if (blocker >= 16) drawTerrain(blocker);
 			SunMesh bad = mesh; // an engine pointer that is not readable must not be followed
 			bad.corners = (const int*)16;
+			bad.held = 0;
 			gSunMesh = bad;
 			noteCaster(flushed);
 			mapRules = mapRules && gCasters.size() == (gShapeShadow ? 2u : 0u) && gSunStats.own == (gOwnDraw ? 2u : 0u);
+			mapRules = mapRules && gCasterVerts.empty() == (heldShape || !gShapeShadow);
 			gOwnDraw = false;
 		};
 		// floorBld: the receiver is a building. blocker: 1 a building, 2 a shape drawn after everything else, 3 a batch
@@ -6152,6 +6484,11 @@ static void testOpenGL() {
 			glDeleteTextures(2, tex);
 			check(now[0] == tex[0] && now[1] == tex[1], "Shape shadow: the texture units it uses are put back");
 		}
+		std::vector<uint8_t> mapFromCard;
+		heldShape = true;
+		drawScene(true, 6, mapFromCard);
+		heldShape = false;
+		check(mapFromCard == mapShape, "Shape shadow: a body part held on the graphics card casts the same shadow from there");
 		drawScene(true, 7, mapOutside);
 		drawScene(true, 8, mapHeld);
 		drawScene(true, 9, mapFar);

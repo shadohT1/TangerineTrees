@@ -24,7 +24,7 @@ So far it has been tested on one graphics card only, an AMD Radeon RX 7800 XT. I
 
 ### In-game menu
 
-For the highest visual quality, choose **Terrain → Preset → quality (8 of 8)** or run `TangerineTrees::Preset("quality");`. Close the menu or run `TangerineTrees::Save();` to keep it. The startup default remains `balanced`.
+For the highest visual quality, choose **Terrain → Preset → quality (8 of 9)** or run `TangerineTrees::Preset("quality");`. Close the menu or run `TangerineTrees::Save();` to keep it. The startup default remains `balanced`.
 
 Quality uses full-resolution textures, up to 16× anisotropic filtering, building and shape lighting, FXAA, 60% ambient occlusion, 40% sun and hill shadows, 100% light bounce, 75% reflections, and a 20% tone curve. These effects can cost frame time. Your colour grade, soft particles and per-effect bloom settings stay intact. Cycling out of Quality restores the shared lighting and post-processing settings from before you selected it in that session.
 
@@ -70,7 +70,7 @@ Tribes 1.40 can sometimes crash while starting, most likely because the stock pl
 - **`TangerineTrees::Info();` in the console is an unknown command.** The plugin is not running. `TangerineTrees.dll` must be directly in `plugins\`, and `Tribes.exe` must be the AfterHope 1.41 one: with any other the plugin does nothing. Versions after v0.9.0 then say so in `plugins\TangerineTrees_error.txt`.
 - **The ground or the buildings are as blurry as in the stock game.** Their textures are missing. `plugins\TangerineTrees\` must hold the `textures\`, `detail\` and `buildings\` folders of the full ZIP; the update ZIP has only the building files that changed. Versions after v0.9.0 name the empty folders in the console when the game starts.
 - **With the `quality` preset, lamps do not glow or metal does not reflect.** Run `TangerineTrees::SetBloomDebug(1);` in a room with lamps. The view turns black, with the glowing lights in white. If it is black all over, your graphics driver gives the game no alpha channel, and both effects stay off. `TangerineTrees::SetBloomDebug(0);` goes back.
-- **It is slow.** `TangerineTrees::Preset("balanced");`, the default, leaves out the effects that cost a graphics card the most. To keep part of `quality`, turn them off one by one instead, the most costly first: `TangerineTrees::SetBounce(0);`, `SetAo(0)`, `SetReflect(0)`, `SetFxaa(0)`, `SetSunShadow(0)`. If the game stutters as buildings and players come into view, the card may be short of memory: `TangerineTrees::SetTexturePacking(1);` (after v0.9.0) more than halves what their textures take.
+- **It is slow.** `TangerineTrees::Preset("balanced");`, the default, leaves out the effects that cost a graphics card the most. For an old or built-in one, `TangerineTrees::Preset("fast");` (after v0.9.0) keeps the remastered textures, packed and the largest at half size, and leaves out every effect. To keep part of `quality`, turn them off one by one instead, the most costly first: `TangerineTrees::SetBounce(0);`, `SetAo(0)`, `SetReflect(0)`, `SetFxaa(0)`, `SetSunShadow(0)`. If the game stutters as buildings and players come into view, the card may be short of memory: `TangerineTrees::SetTexturePacking(1);` (after v0.9.0) more than halves what their textures take.
 - **Tribes crashes while starting.** See [xLoader](#recommended-xloader) above.
 
 Still stuck? Open an [issue](https://github.com/shadohT1/TangerineTrees/issues) with what `TangerineTrees::Info();` prints.
@@ -191,9 +191,9 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetAlpha(0..1);` | Diagnostic overlay opacity (default `0.55`; Mode 5 is always opaque) |
 | `TangerineTrees::SetGrid(0\|1);` | Toggle anti-aliased 8 m physical square grid in diagnostic modes (default `1`) |
 | `TangerineTrees::SetAniso(1..16);` | Set anisotropic filtering level for Mode 5 albedo array (default `8x`; normals/detail capped at `4x`) |
-| `TangerineTrees::Preset(nameOrIndex);` | Apply a visual preset (`1`/`balanced`, `2`/`punchy`, `3`/`competitive`, `4`/`classic`, `5`/`atmospheric`, `6`/`hyper`, `7`/`picmip`, `8`/`quality`) and enable Mode 5 |
-| `TangerineTrees::NextPreset();` | Cycle through the eight visual presets (ideal for a keybind) |
-| `TangerineTrees::ListPresets();` | Print all eight built-in presets and mark the active one |
+| `TangerineTrees::Preset(nameOrIndex);` | Apply a visual preset (`1`/`balanced`, `2`/`punchy`, `3`/`competitive`, `4`/`classic`, `5`/`atmospheric`, `6`/`hyper`, `7`/`picmip`, `8`/`quality`, `9`/`fast`) and enable Mode 5 |
+| `TangerineTrees::NextPreset();` | Cycle through the nine visual presets (ideal for a keybind) |
+| `TangerineTrees::ListPresets();` | Print all nine built-in presets and mark the active one |
 | `TangerineTrees::Save();` / `SavePrefs();` | Save active mode, preset, and custom tweaks to `plugins\TangerineTrees.ini` |
 | `TangerineTrees::Load();` / `LoadPrefs();` | Reload `plugins\TangerineTrees.ini` live |
 | `TangerineTrees::ResetPrefs();` | Reset runtime settings to built-in defaults (`Mode 5`, `balanced`) |
@@ -247,6 +247,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetBuildingShine(0..4);` | Strength of the sun highlights and sky reflections on the remastered building textures listed in `buildings\materials.csv` (`name,metal,roughness`, each `0..1`) (default `0.2`, `0` = off) |
 | `TangerineTrees::SetBuildingLamps(0\|1);` | Indoor highlights on those textures from the lamp each wall's lightmap brightens towards, where the sun does not reach; follows `SetBuildingShine` (default `1`) |
 | `TangerineTrees::SetTexturePacking(0\|1);` | Packs the remastered building, object and player textures (BC7) to a quarter of their graphics memory; a texture that would lose visibly by it stays unpacked. For graphics cards with little memory (default `0`) |
+| `TangerineTrees::SetHoldParts(0\|1);` | Keeps the parts of players, items and turrets on the graphics card instead of sending them anew in every frame, a fifth of the frame time or more in a crowd; `0` only to compare. Not saved (default `1`) |
 | `TangerineTrees::SetBuildingDebug(0..3);` | Debug view: `1` tints remastered building textures green and the original ones magenta; `2` shows only the relief's light in grey (mid grey = unchanged); `3` shows only the shine (black = none) (default `0`) |
 | `TangerineTrees::Bench([frames], [label]);` | Profile wall-clock FPS, P50/P95/P99/max frame time, and terrain pass time over `N` frames (default `240`) |
 | `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |

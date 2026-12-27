@@ -48,6 +48,7 @@
 //  TangerineTrees::SetShapeSkyFill(0..3)
 //  TangerineTrees::SetShapeSpec(0..3)
 //  TangerineTrees::SetShapeRim(0..1)
+//  TangerineTrees::SetHoldParts(0|1)
 //  TangerineTrees::SetSoftParticles(0..3)
 //  TangerineTrees::SetSunShafts(0..1)
 //  TangerineTrees::SetWeather(0..2)
@@ -114,6 +115,12 @@ static void* const SHAPE_RENDER_ORIG = (void*)0x004d4a20;         // ShapeBase::
 static void** const SURFACE_FLUSH_SLOT = (void**)0x006477a8;      // OpenGL::Surface vtable +0x34
 static void* const SURFACE_FLUSH_ORIG = (void*)0x00424790;        // OpenGL::Surface::drawSurfaceToBitmap
 static const void* const MOVEABLE_VTABLE = (const void*)0x0065c5bc;
+#else
+static const char kTestArrays = 1;
+static const int kTestMinArray = 0;
+static const char* const GFX_HAS_VERTEX_ARRAYS = &kTestArrays;
+static const char* const GFX_USE_VERTEX_ARRAYS = &kTestArrays;
+static const int* const GFX_MIN_ARRAY_INDICES = &kTestMinArray;
 #endif
 static void* const SET_HAZE_COLOR = (void*)0x004207c0;            // GFXSurface::setHazeColor(const float rgb[3])
 static void** TERRAIN_RENDER_STATE_PTR = (void**)0x00753d1c;       // TerrainRenderState*; not const for the tests
@@ -339,6 +346,7 @@ typedef void(APIENTRY* PFNGLGENBUFFERSPROC)(GLsizei, GLuint*);
 typedef void(APIENTRY* PFNGLBINDBUFFERPROC)(GLenum, GLuint);
 typedef void(APIENTRY* PFNGLBUFFERDATAPROC)(GLenum, GLsizeiptr, const void*, GLenum);
 typedef void(APIENTRY* PFNGLBUFFERSUBDATAPROC)(GLenum, GLintptr, GLsizeiptr, const void*);
+typedef GLboolean(APIENTRY* PFNGLISBUFFERPROC)(GLuint);
 typedef void*(APIENTRY* PFNGLMAPBUFFERPROC)(GLenum, GLenum);
 typedef GLboolean(APIENTRY* PFNGLUNMAPBUFFERPROC)(GLenum);
 typedef struct __GLsync* GLsync;
@@ -394,6 +402,7 @@ struct GLFuncs {
 	PFNGLBINDBUFFERPROC glBindBuffer;
 	PFNGLBUFFERDATAPROC glBufferData;
 	PFNGLBUFFERSUBDATAPROC glBufferSubData;
+	PFNGLISBUFFERPROC glIsBuffer;
 	PFNGLMAPBUFFERPROC glMapBuffer;
 	PFNGLUNMAPBUFFERPROC glUnmapBuffer;
 	PFNGLFENCESYNCPROC glFenceSync;
@@ -480,6 +489,7 @@ static bool loadGLFuncs() {
 	LOAD_GL(glBindBuffer, PFNGLBINDBUFFERPROC);
 	LOAD_GL(glBufferData, PFNGLBUFFERDATAPROC);
 	LOAD_GL(glBufferSubData, PFNGLBUFFERSUBDATAPROC);
+	LOAD_GL(glIsBuffer, PFNGLISBUFFERPROC);
 	LOAD_GL(glMapBuffer, PFNGLMAPBUFFERPROC);
 	LOAD_GL(glUnmapBuffer, PFNGLUNMAPBUFFERPROC);
 	LOAD_GL(glFenceSync, PFNGLFENCESYNCPROC);
@@ -1042,6 +1052,18 @@ struct AsyncDecodeJob {
 	volatile LONG done;
 	HANDLE thread;
 };
+
+// Starts a loading thread. On a PC with few cores it takes turns with the game itself, so there it steps aside: on two
+// cores the slowest frames while textures load went from 31 to 19 ms. With more cores it does not, or another program
+// that uses them all could keep the textures from arriving.
+static HANDLE startLoader(LPTHREAD_START_ROUTINE work, void* job) {
+	const HANDLE t = CreateThread(NULL, 0, work, job, 0, NULL);
+	DWORD_PTR ours = 0, all = 0;
+	int cores = 0;
+	for (GetProcessAffinityMask(GetCurrentProcess(), &ours, &all); ours; ours &= ours - 1) ++cores;
+	if (t && cores <= 4) SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+	return t;
+}
 
 static DWORD WINAPI asyncDecodeWorker(LPVOID param) {
 	AsyncDecodeJob* job = (AsyncDecodeJob*)param;
@@ -2170,9 +2192,9 @@ static const char* TERRAIN_MAIN_SRC =
 "            }\n"
 "            float detAmt = detailFade * uDetailStrength;\n"
 "            // Apply detail modulation in linear light so average emitted luminance is 100% invariant with distance!\n"
-"            vec3 albLin = pow(max(albedo, vec3(1e-4)), vec3(2.2));\n"
-"            albLin *= clamp(1.0 + (acc.r - 0.5) * 0.40 * detAmt, 0.72, 1.28);\n"
-"            albedo = pow(max(albLin, vec3(1e-6)), vec3(1.0 / 2.2));\n"
+"            // (a^2.2 * k)^(1/2.2) is a * k^(1/2.2): one power instead of six. 0.00187 is where 1e-6 of linear light ends.\n"
+"            float detLin = clamp(1.0 + (acc.r - 0.5) * 0.40 * detAmt, 0.72, 1.28);\n"
+"            albedo = max(max(albedo, vec3(1e-4)) * pow(detLin, 1.0 / 2.2), vec3(0.00187));\n"
 "            detNrmWorld = (acc.gb - 0.5) * 2.0 * detAmt;\n"
 "            detRoughDelta = (acc.a - 0.5) * 0.08 * detAmt;\n"
 "        }\n"
@@ -2246,8 +2268,8 @@ static const char* TERRAIN_MAIN_SRC =
 "            float specTerm = pow(max(ndh, 1e-6), specPow) * specMask * (0.095 * gloss * gloss) * (0.55 + 0.45 * fresnel);\n"
 "            specTerm *= sunVis * smoothstep(0.05, 0.25, ndlMacro) * uLightingStrength;\n"
 "\n"
-"            vec3 baseLin = pow(max(albedo * light * aoFactor, vec3(1e-6)), vec3(2.2));\n"
-"            vec3 litCol = pow(max(baseLin * bumpLin, vec3(1e-6)), vec3(1.0 / 2.2));\n"
+"            // The relief scales linear light, by one power as above.\n"
+"            vec3 litCol = max(albedo * light * (aoFactor * pow(bumpLin, 1.0 / 2.2)), vec3(0.00187));\n"
 "            float sunMax = max(uSkySunMul.r, max(uSkySunMul.g, uSkySunMul.b));\n"
 "            vec3 sunSpecTint = (sunMax > 0.05) ? (uSkySunMul / sunMax) : vec3(1.0);\n"
 "            vec3 specBase = ((fType == 8 || fType == 9) ? vec3(0.92, 0.98, 1.05) : vec3(1.04, 0.97, 0.84))\n"
@@ -2668,19 +2690,22 @@ static const char* STRUCT_FRAG_SRC =
 "in vec3 vLocal;\n"
 "in vec3 vEye;\n"
 "out vec4 fragColor;\n"
-"float atHash(vec2 p) {\n"
-"    uvec2 q = uvec2(ivec2(floor(p)) + 65536);\n"
-"    uint h = (q.x * 1597334677u) ^ (q.y * 3812015801u);\n"
+"const uvec2 AT_K = uvec2(1597334677u, 3812015801u);\n"
+"float atMix(uint h) {\n"
 "    h = (h ^ (h >> 16u)) * 2246822519u;\n"
 "    return float(h ^ (h >> 13u)) / 4294967295.0;\n"
 "}\n"
-"float atHash3(vec3 p) { return atHash(p.xy + 1013.0 * p.z); }\n"
+"float atHash(vec2 p) {\n"
+"    uvec2 q = uvec2(ivec2(floor(p)) + 65536) * AT_K;\n"
+"    return atMix(q.x ^ q.y);\n"
+"}\n"
+// Noise between the hashes of (x + 1013 z, y + 1013 z) at the eight corners around p: their products differ by constants.
 "float atNoise(vec3 p) {\n"
 "    vec3 i = floor(p), f = fract(p);\n"
 "    f = f * f * (3.0 - 2.0 * f);\n"
-"    vec2 e = vec2(1.0, 0.0);\n"
-"    return mix(mix(mix(atHash3(i), atHash3(i + e.xyy), f.x), mix(atHash3(i + e.yxy), atHash3(i + e.xxy), f.x), f.y),\n"
-"               mix(mix(atHash3(i + e.yyx), atHash3(i + e.xyx), f.x), mix(atHash3(i + e.yxx), atHash3(i + e.xxx), f.x), f.y), f.z);\n"
+"    uvec2 a = uvec2(ivec2(i.xy + 1013.0 * i.z) + 65536) * AT_K, b = a + AT_K, c = a + 1013u * AT_K, d = c + AT_K;\n"
+"    return mix(mix(mix(atMix(a.x ^ a.y), atMix(b.x ^ a.y), f.x), mix(atMix(a.x ^ b.y), atMix(b.x ^ b.y), f.x), f.y),\n"
+"               mix(mix(atMix(c.x ^ c.y), atMix(d.x ^ c.y), f.x), mix(atMix(c.x ^ d.y), atMix(d.x ^ d.y), f.x), f.y), f.z);\n"
 "}\n"
 // One of the 8 turns and mirrors of a square, k = 0..7, numbered in GL's t-down texture space (antitile.csv's turns too).
 "mat2 atTurn(float k) {\n"
@@ -2689,6 +2714,7 @@ static const char* STRUCT_FRAG_SRC =
 "    return k >= 4.0 ? mat2(-1, 0, 0, 1) * m : m;\n"
 "}\n"
 "mat2 atAllowedTurn(float h, uint bits) {\n"
+"    if (bits == 255u) return atTurn(h < 1.0 ? floor(h * 8.0) : 0.0);\n" // all of them: what the loops would find
 "    int count = 0;\n" // GLSL 3.30 has no bitCount
 "    for (int i = 0; i < 8; i++) count += int((bits >> uint(i)) & 1u);\n"
 "    int pick = int(h * float(count));\n"
@@ -2704,26 +2730,28 @@ static const char* STRUCT_FRAG_SRC =
 "}\n"
 // Plain stone at one noise octave (cells 2^-oc world units): two samples shifted, along the axes that are not locked,
 // by a slow noise over the building's own position, blended where the noise steps.
-"void atBlend(float oc, vec2 dx, vec2 dy, out vec3 col, out vec4 rel) {\n"
-"    vec2 lock = uMaster[1].zw, free = 1.0 - lock;\n"
-"    bool turn = lock.x + lock.y < 0.5;\n" // stone that may move any way may also turn
+"void atSample(float n, bool turn, vec2 dx, vec2 dy, out vec3 col, out vec4 rel) {\n"
+"    mat2 m = turn ? atAllowedTurn(atHash(vec2(n, 91.0)), uint(uMaster[0].z)) : mat2(1, 0, 0, 1);\n"
+"    vec2 uv = m * vBaseUv + sin(vec2(3.0, 7.0) * n) * (1.0 - uMaster[1].zw);\n"
+"    col = textureGrad(uBase, uv, m * dx, m * dy).rgb;\n"
+"    rel = atRelief(uv, m, dx, dy);\n"
+"}\n"
+"void atBlend(float oc, vec2 dx, vec2 dy, vec3 mean, out vec3 col, out vec4 rel) {\n"
+"    bool turn = uMaster[1].z + uMaster[1].w < 0.5;\n" // stone that may move any way may also turn
 "    vec3 p = vLocal + uAtSeed * vec3(5.0, 11.0, 3.0);\n"
 "    float l = atNoise(p * exp2(oc) + 31.0 * oc) * 8.0, ia = floor(l), f = fract(l);\n"
-"    vec4 s[2], r[2];\n"
-"    for (int i = 0; i < 2; i++) {\n"
-"        float n = ia + float(i);\n"
-"        mat2 m = turn ? atAllowedTurn(atHash(vec2(n, 91.0)), uint(uMaster[0].z)) : mat2(1, 0, 0, 1);\n"
-"        vec2 uv = m * vBaseUv + sin(vec2(3.0, 7.0) * n) * free;\n"
-"        s[i] = textureGrad(uBase, uv, m * dx, m * dy);\n"
-"        r[i] = atRelief(uv, m, dx, dy);\n"
-"    }\n"
-"    vec3 d = s[0].rgb - s[1].rgb;\n"
-"    float w = smoothstep(0.35, 0.65, f - 0.1 * (d.r + d.g + d.b));\n"
+// The nearer sample first. Where the other one would get no weight even if it were white, this one is all there is.
+"    bool second = f >= 0.5;\n"
+"    vec3 s; vec4 r;\n"
+"    atSample(second ? ia + 1.0 : ia, turn, dx, dy, col, rel);\n"
+"    if ((second ? 1.0 - f : f) + 0.1 * (3.0 - col.r - col.g - col.b) <= 0.35) return;\n"
+"    atSample(second ? ia : ia + 1.0, turn, dx, dy, s, r);\n"
+"    vec3 d = second ? s - col : col - s;\n"
+"    float w = smoothstep(0.35, 0.65, f - 0.1 * (d.r + d.g + d.b)), k = second ? 1.0 - w : w;\n"
 // A blend of two unrelated samples is flatter than either: rescale its difference from the mean colour.
-"    vec3 mean = textureLod(uBase, vBaseUv, 16.0).rgb;\n"
 "    float gain = turn ? inversesqrt(w * w + (1.0 - w) * (1.0 - w)) : 1.0;\n"
-"    col = clamp(mean + (mix(s[0].rgb, s[1].rgb, w) - mean) * gain, 0.0, 1.0);\n"
-"    rel = mix(r[0], r[1], w);\n"
+"    col = clamp(mean + (mix(col, s, k) - mean) * gain, 0.0, 1.0);\n"
+"    rel = mix(rel, r, k);\n"
 "}\n"
 // A panel (frame > 0) keeps the original across its frame band; inside, each repeat shows the texture turned or
 // mirrored. A texture locked both ways turns each repeat only where its lines stay (turns). A plain texture blends
@@ -2756,8 +2784,9 @@ static const char* STRUCT_FRAG_SRC =
 // there moves colours by as little, where scaling the noise by it moved whole patches every frame.
 "    float o = min(log2(tiles * 1.4), -log2(16.0 * max(max(length(wx), length(wy)), 1e-6))), oc = floor(o);\n"
 "    vec3 c0, c1; vec4 r0, r1;\n"
-"    atBlend(oc, dx, dy, c0, r0);\n"
-"    atBlend(oc + 1.0, dx, dy, c1, r1);\n"
+"    vec3 mean = textureLod(uBase, vBaseUv, 16.0).rgb;\n"
+"    atBlend(oc, dx, dy, mean, c0, r0);\n"
+"    atBlend(oc + 1.0, dx, dy, mean, c1, r1);\n"
 "    base.rgb = mix(c0, c1, o - oc);\n"
 "    rel = mix(r0, r1, o - oc);\n"
 "}\n";
@@ -2827,7 +2856,9 @@ static const char* BLD_LIGHT_SRC =
 
 static const char* STRUCT_MAIN_SRC =
 "void main() {\n"
-"    vec4 base = texture(uBase, vBaseUv);\n"
+"    bool swapped = uMaster[0].x > 0.5;\n"
+"    bool stone = swapped && uMaster[0].z >= 0.0 && uMaster[1].x <= 0.0 && uMaster[1].z + uMaster[1].w <= 1.5;\n" // antiTile looks it up
+"    vec4 base = stone ? vec4(0.0, 0.0, 0.0, 1.0) : texture(uBase, vBaseUv);\n"
 "    vec2 dx = dFdx(vBaseUv), dy = dFdy(vBaseUv);\n"
 "    vec3 wx = dFdx(vEye), wy = dFdy(vEye);\n"
 "    vec2 lx = dFdx(vLightUv), ly = dFdy(vLightUv);\n"
@@ -2844,8 +2875,7 @@ static const char* STRUCT_MAIN_SRC =
 "    vec3 litDiff = light.rgb * mix(bSkyTint, vec3(1.0), lampKeep * 0.75);\n"
 "    float vis = clamp(vVis, 0.0, 1.0);\n"
 "    vec4 r = vec4(0.5, 0.5, 0.0, 0.0);\n"
-"    bool swapped = uMaster[0].x > 0.5;\n"
-"    if (swapped && uReliefStrength + uGlowStrength > 0.0) r = texture(uRelief, vBaseUv);\n"
+"    if (swapped && !stone && uReliefStrength + uGlowStrength > 0.0) r = texture(uRelief, vBaseUv);\n"
 "    if (swapped && uMaster[0].z >= 0.0) antiTile(base, r, dx, dy, wx, wy);\n"
      // What materials.csv and bloom.csv say of this texture. 65536 on top: it has a glass mask, kept where the glow's halo
      // would be. Its glass takes no highlight (a guessed lamp was a pale blob on a black pane), only the reflections.
@@ -3495,9 +3525,37 @@ struct SunMesh {
 	const float* verts;      // 4 floats each, object space
 	const int* corners;      // 3 vertex numbers per face
 	int kept, first;         // corners the engine kept, and the first of them
+	int held;                // a HeldPart: its first corner in gPartVbo, counted from 1; 0: it is not there
 };
 static SunMesh gSunMesh = {};
 static bool gOwnDraw = false;          // castOwnBody is running: meshes are copied, nothing reaches the screen
+// Body parts. For every part of every player, item and turret the engine picks the faces towards the camera and copies
+// their corners in every frame, and the driver reads them all anew: a quarter of the frame in a crowd. A part's corners
+// never change, so from its first draw on they stay on the graphics card. The engine is then given one triangle of it, by
+// which we see that the part is still the one we know, and the card leaves out the faces turned away. Parts that reach
+// into the haze go the engine's way: their corners carry the haze of the moment.
+struct HeldPart {
+	const int* corners;     // the engine's list of them, 3 a face
+	int faces;              // 0: not seen yet
+	int at;                 // its first byte in gPartVbo
+	std::vector<char> copy; // the corners as they lie there: all positions (4 floats), normals (4), coordinates (2)
+	float mid[3], radius;
+	bool held, lit;
+	int changes;            // times it was not the same any more; over 4: always the engine's way
+	int turn;               // the face to compare next, another one each time
+};
+static bool gHoldParts = true;                           // TangerineTrees::SetHoldParts, for comparing
+static std::unordered_map<const void*, HeldPart> gParts; // by the planes of its faces: a list for each animation frame
+static const int PART_ROOM = 4 << 20, PART_CORNER = 40;  // bytes; 32 players use a tenth of it
+static GLuint gPartVbo = 0;
+static int gPartEnd = 0;               // bytes in use
+static int gPartGeneration = 0;        // the engine's texture cache when it was emptied last: another one, another map
+static int gPartView = 0;              // 1: this view may use it, -1: not, 0: not looked yet
+static GLenum gPartSkip = 0;           // the side of a face the card leaves out in this view, 0: not looked yet
+static const char* gPartSurface = NULL; // the engine's surface, from the last batch
+static HeldPart* gPart = NULL;         // the part the next batch draws, the corners the engine was given of it, and where
+static int gPartFirst = 0, gPartKept = 0; // the first of them lies
+static float gPartSpot[3] = {};
 static float gOwnGunOff = -1.0f;       // Info: largest difference from the engine's own placing of the weapon, -1 not yet seen
 // What this view casts and what stops it, in object space with its matrices, drawn once by drawSunMaps.
 struct SunBatch { float modelview[16], proj[16]; GLuint vbo; GLint first; GLsizei count; bool own; };
@@ -3624,6 +3682,7 @@ struct StreamUploadState {
 	int sliceCount;
 	int overrideLoaded;
 	int normalLoaded;
+	bool relief; // wantsTerrainRelief() when the load began
 	int nextSlice;
 	bool glAllocated;
 	double maxBatchMs;
@@ -3784,6 +3843,11 @@ static void resetGLHandlesForNewContext() {
 	gWxFailed = false;
 	gWx.cover = gWx.hearAsked = false;
 	gBldMeshes.clear(); // their buffers are gone with the context
+	gParts.clear();
+	gPart = NULL;
+	gPartVbo = 0;
+	gPartView = 0;
+	gPartSurface = NULL;
 	gCasters.clear();
 	gBlockers.clear();
 	gCasterVerts.clear();
@@ -4603,6 +4667,8 @@ static void stepIncrementalGpuUpload(int maxSlicesPerStep) {
 			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 			glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		} else {
+			glDeleteTextures(1, &gNormalArrayTex); // the last map's; the next bind makes the name anew
 		}
 
 		// Unit 5: 6-slice world-space seamless micro-detail array (grass, sand, path, concrete, snow, ice)
@@ -4761,14 +4827,18 @@ static void stepIncrementalGpuUpload(int maxSlicesPerStep) {
 	}
 }
 
+// The terrain's relief pictures take as much graphics memory as its colours (150 MB): loaded only while a setting draws them.
+static bool wantsTerrainRelief() { return gNormalStrength > 0.001f || gLightingStrength > 0.001f; }
+
 static void syncMaterialTextures(const void* block, const uint8_t* matMap, const void* matList,
 	const std::string* overrideDirArg = NULL) {
 	if (!block || !matMap || !matList || !gGlReady) return;
 	const uint32_t hash = quickHashMatMap(matMap, 256 * 256 * 2);
+	const bool relief = wantsTerrainRelief();
 
 	// Fast path: same map & block - advance any in-progress async decode or incremental GPU upload!
 	if (!gForceReupload && block == gLastBlock && matMap == gLastMatMap &&
-		matList == gLastMatList && hash == gLastMatMapHash) {
+		matList == gLastMatList && hash == gLastMatMapHash && (gStream.relief || !relief)) {
 		if (gStream.stage == StreamWaitAsync) {
 			if (!pollAsyncDecodeJob()) return;
 			if (gForceReupload) {
@@ -4850,6 +4920,7 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 	gStream.stage = StreamIdle;
 	gStream.sliceCount = sliceCount;
 	gStream.denseCount = denseCount;
+	gStream.relief = relief;
 	gStream.usedMats = usedMats;
 	gStream.tilePaths.resize((size_t)denseCount);
 	gStream.nrmPaths.resize((size_t)denseCount);
@@ -4933,7 +5004,7 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 					}
 				}
 				auto itNrm = overridesByStem.find(stem + "_nrm");
-				if (itNrm != overridesByStem.end()) {
+				if (relief && itNrm != overridesByStem.end()) {
 					int nw = 0, nh = 0;
 					auto cit = gImageCache.find(itNrm->second);
 					if (cit != gImageCache.end() && cit->second.w == cit->second.h && cit->second.w >= 4) {
@@ -5065,7 +5136,7 @@ static void syncMaterialTextures(const void* block, const uint8_t* matMap, const
 		stepIncrementalGpuUpload(256);
 #else
 		gAsyncJob = job;
-		job->thread = CreateThread(NULL, 0, asyncDecodeWorker, job, 0, NULL);
+		job->thread = startLoader(asyncDecodeWorker, job);
 		if (!job->thread) {
 			// Fallback if thread creation fails
 			asyncDecodeWorker(job);
@@ -6110,13 +6181,18 @@ static void noteCaster(const int* verts) {
 		return;
 	}
 	const size_t at = gCasterVerts.size(), corners = (size_t)mesh.faces * 3;
-	if (corners > 65536 * 3 || at > 9 * 400000) return; // far past any real view
-	gCasterVerts.resize(at + corners * 3);
-	if (!copyCorners(mesh, corners, &gCasterVerts[at])) {
-		gCasterVerts.resize(at);
-		return;
+	if (mesh.held) { // the graphics card has all its corners
+		batch.vbo = gPartVbo;
+		batch.first = mesh.held - 1;
+	} else {
+		if (corners > 65536 * 3 || at > 9 * 400000) return; // far past any real view
+		gCasterVerts.resize(at + corners * 3);
+		if (!copyCorners(mesh, corners, &gCasterVerts[at])) {
+			gCasterVerts.resize(at);
+			return;
+		}
+		batch.first = (GLint)(at / 3);
 	}
-	batch.first = (GLint)(at / 3);
 	batch.count = (GLsizei)corners;
 	batch.own = gOwnDraw;
 	gCasters.push_back(batch);
@@ -6422,10 +6498,13 @@ static bool ensureSunMaps() {
 }
 
 static void drawSunBatches(const std::vector<SunBatch>& batches) {
+	GLuint bound = 0;
 	for (const SunBatch& b : batches) {
-		if (b.vbo) {
-			glfn.glBindBuffer(GL_ARRAY_BUFFER, b.vbo);
-			glVertexPointer(3, GL_FLOAT, 0, NULL);
+		const GLuint vbo = b.vbo ? b.vbo : gCasterVbo;
+		if (vbo != bound) {
+			glfn.glBindBuffer(GL_ARRAY_BUFFER, vbo);
+			glVertexPointer(3, GL_FLOAT, vbo == gPartVbo ? 16 : 0, NULL); // held parts have 4 floats a corner
+			bound = vbo;
 		}
 		glLoadMatrixf(b.modelview);
 		glDrawArrays(GL_TRIANGLES, b.first, b.count);
@@ -6496,7 +6575,6 @@ static bool drawSunMaps() {
 	glClear(GL_DEPTH_BUFFER_BIT);
 	glfn.glBindBuffer(GL_ARRAY_BUFFER, gCasterVbo);
 	glfn.glBufferData(GL_ARRAY_BUFFER, gCasterVerts.size() * sizeof(float), gCasterVerts.data(), GL_STREAM_DRAW);
-	glVertexPointer(3, GL_FLOAT, 0, NULL);
 	drawSunBatches(gCasters);
 	glDisable(GL_CLIP_PLANE0);
 	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gSunFbo[1]);
@@ -7677,6 +7755,9 @@ static void applyFxaa(GLint x, GLint y, GLsizei w, GLsizei h) {
 			}
 		}
 	}
+	// The graphics driver finishes a program at its first draw: a hitch of 70 ms when the sun first came into view. So the
+	// first view of all, behind the loading screen, draws the shafts with nothing in them.
+	if (!shafts && !gShaftsProg && view && !alone && gSunShafts > 0.0f && w >= 16 && h >= 16) shafts = ensureSunShafts();
 	const bool bloom = !alone && gBloom > 0.0f && (gGlowSeen || gBloomDebug) && ensureBloom();
 	gGlowSeen = false; // the next view's own
 	const bool grade = !alone && gradeActive() && ensureGrade();
@@ -9449,7 +9530,10 @@ static const char* gBldSurface = NULL; // OpenGL::Surface, taken from the interi
 static bool gBldSupported = false;     // the engine code above matches 1.40
 static bool gBldEnabled = true;        // TangerineTrees::SetBuildings
 static bool gBldPack = false;          // TangerineTrees::SetTexturePacking: BC7, a quarter of the graphics memory
-static bool gBldRedo = false;          // load every picture anew: the packing changed
+static bool gBldRedo = false;          // load every picture anew: the packing, their size or the need for reliefs changed
+static bool gBldSmall = false;         // the Fast preset: pictures of more than gBldMost pixels a side come at half their size
+static int gBldMost = 1024;            // or less (a few 2048 ones took 40% of the memory). Not const for the tests
+static bool gBldNoRelief = false;      // a relief was left out, since nothing used it
 static unsigned gStructDraws[2] = {};  // interior draws without / with the structure shader, since the last Info
 static unsigned gShapeDraws[2] = {};   // shape batches without / with the shape shader, since the last Info
 static unsigned gShapeLitDraws = 0;    // shape batches lit per-pixel (uLightMode == 1), since the last Info
@@ -9604,8 +9688,9 @@ struct BldRead { GLuint name; GLint w, h; GLuint buf; GLsync fence; };
 struct BldLight { std::string name; int w = 0, h = 0; std::vector<uint8_t> rgba, mask; float bright = 0.0f; }; // mask: w x h
 struct BldLoad { std::string dir; std::vector<BldMaster> out; std::vector<BldLight> lights; std::vector<std::pair<std::string, float>> fxBloom; volatile LONG done; volatile LONG decoded; DWORD started; bool outOfMemory; };
 // A master to decode for swap, NULL once the map that asked for it is gone; out carries name and reference size in, the
-// decoded pixels out. They are fitted to the colour sums in fit, and packed if asked. Then level and row count the upload.
-struct BldDecode { std::string dir; BldSwap* swap; double fit[3]; bool pack; BldMaster out; bool ok; volatile LONG done; int level, row; };
+// decoded pixels out, at most `most` a side. They are fitted to the colour sums in fit, and packed if asked. Then level
+// and row count the upload.
+struct BldDecode { std::string dir; BldSwap* swap; double fit[3]; bool pack; int most; BldMaster out; bool ok; volatile LONG done; int level, row; };
 static std::vector<BldMaster> gBldMasters;
 static std::list<BldSwap> gBldSwaps;
 static std::unordered_map<GLuint, BldSwap*> gSwapOf; // the engine's textures that have one, looked up for every batch
@@ -10322,12 +10407,15 @@ static void addReliefMips(BldMaster& m) {
 
 // Puts a decoded master's relief on the graphics card, as a texture of its own that is bound for the batches with its
 // picture. Kept in memory for a lost context, the reliefs took 200 MB of the 2 GB; a lost context drops the pictures,
-// and each is decoded anew. If it does not fit there, the master draws without it. The caller guards the upload state.
+// and each is decoded anew. If it does not fit there, the master draws without it, and so it does while no setting needs
+// reliefs (135 MB on Scarabrae) but for those with a glow or glass mask. The caller guards the upload state.
 // Effects are shapes and have none.
+static bool wantsBuildingRelief() { return gBldRelief > 0.0f || gBldShine > 0.0f || gAntiTile; }
 static void uploadBuildingRelief(int master, const std::vector<uint8_t>& relief) {
 	BldMaster& m = gBldMasters[master];
 	if (relief.empty() || m.reliefTex) return; // another picture of the master has brought it
 	const bool masks = m.glow || m.glass;
+	if (!masks && !wantsBuildingRelief()) { gBldNoRelief = true; return; }
 	GLint prev = 0;
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
 	m.reliefTex = TEX_ID_RELIEFS + (GLuint)master;
@@ -10458,6 +10546,7 @@ static DWORD WINAPI buildingDecodeWorker(LPVOID param) {
 			else if (!m.clear && decodeImageRgbaWic(wic, job->dir + "\\" + m.name + "_glass.png", img) && img.w > 0 && img.h > 0)
 				addBuildingGlass(img.rgba.data(), img.w, img.h, m);
 			addReliefMips(m);
+			for (; (std::max)(m.mw, m.mh) > job->most; m.mw = (std::max)(1, m.mw / 2), m.mh = (std::max)(1, m.mh / 2)) m.mips.erase(m.mips.begin());
 			fitBuildingPixels(m, job->fit);
 			if (job->pack) packBuildingPixels(m);
 			job->ok = true;
@@ -10498,6 +10587,7 @@ static void pumpBuildingDecode() {
 	job->swap = next;
 	std::copy(next->sum, next->sum + 3, job->fit);
 	job->pack = gBldPack && glfn.glCompressedTexImage2D && !m.clear; // a clear picture's alpha is part of it
+	job->most = gBldSmall ? gBldMost : INT_MAX;
 	job->out.name = m.name;
 	job->out.rw = m.rw;
 	job->out.rh = m.rh;
@@ -10512,7 +10602,7 @@ static void pumpBuildingDecode() {
 		return;
 	}
 #endif
-	HANDLE t = CreateThread(NULL, 0, buildingDecodeWorker, job, 0, NULL);
+	HANDLE t = startLoader(buildingDecodeWorker, job);
 	if (t) CloseHandle(t);
 	else job->done = 1; // given up
 }
@@ -10681,9 +10771,9 @@ static const double BLD_FRAME_MS = 2.0;
 static void tickBuildings() {
 	if (!gBldSupported) return;
 	WorkTimer timer(gBldWork);
-	if (!gBldEnabled || gBldRedo) {
+	if (!gBldEnabled || gBldRedo || (gBldNoRelief && wantsBuildingRelief())) {
 		if (gBldGeneration != INT_MIN && gGlReady && wglGetCurrentContext() == gLastContext) dropBuildingSwaps(false);
-		gBldRedo = false;
+		gBldRedo = gBldNoRelief = false;
 		return;
 	}
 	if (gMode != 5) return; // nothing draws the pictures, but they stay on the card: a look at stock and back is instant
@@ -10695,7 +10785,7 @@ static void tickBuildings() {
 			gBldLoad->decoded = 0;
 			gBldLoad->started = GetTickCount();
 			gBldLoad->outOfMemory = false;
-			HANDLE t = CreateThread(NULL, 0, buildingLoadWorker, gBldLoad, 0, NULL);
+			HANDLE t = startLoader(buildingLoadWorker, gBldLoad);
 			if (t) CloseHandle(t);
 			else gBldLoad->done = 1;
 			return;
@@ -10857,6 +10947,7 @@ struct SoftFxState { GLint program, active, tex6, sampler6; bool alphaTest; };
 static void resetSoftFxView() {
 	gFxDepthValid = false;
 	gFxDepthFailed = false; // avoid retrying every batch, but let the next view recover
+	gPartView = 0;
 }
 static bool beginSoftFx(SoftFxState& st) {
 	if (!gSoftFxProg || gSoftParticles <= 0.0f || gFxDepthFailed) return false;
@@ -11398,11 +11489,186 @@ static bool __fastcall hookWeatherQuery(void* self, void* /*edx*/, int* query) {
 	if (ours) ((float*)self)[0x74 / 4] = (std::min)(0.35f, quieterBy(sqrtf(1.0f - gRoofIn)));
 	return answer;
 }
+#endif
+
+// Forgets all held parts (HeldPart); what the graphics card is still drawing stays valid. What the sun's shadow map was to
+// draw of them in this view is left out: once, when the buffer is full or the map changes.
+static bool emptyParts() {
+	gCasters.erase(std::remove_if(gCasters.begin(), gCasters.end(), [](const SunBatch& b) { return b.vbo != 0; }), gCasters.end());
+	gParts.clear();
+	gPart = NULL;
+	gPartEnd = 0;
+	gPartGeneration = *gTexGeneration;
+	while (glGetError() != GL_NO_ERROR) {}
+	if (!gPartVbo) glfn.glGenBuffers(1, &gPartVbo);
+	glfn.glBindBuffer(GL_ARRAY_BUFFER, gPartVbo);
+	glfn.glBufferData(GL_ARRAY_BUFFER, PART_ROOM, NULL, GL_STATIC_DRAW);
+	glfn.glBindBuffer(GL_ARRAY_BUFFER, 0);
+	return glGetError() == GL_NO_ERROR;
+}
+
+// Once a view: nobody else's buffer or culling may be in the way, and ours must still be there.
+static bool partsReady() {
+	if (gPartView) return gPartView > 0;
+	gPartView = -1;
+	gPartSkip = 0;
+	if (!gGlReady || wglGetCurrentContext() != gLastContext || !glfn.glIsBuffer) return false;
+	GLint buffer = 0, side = 0;
+	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
+	glGetIntegerv(GL_CULL_FACE_MODE, &side);
+	if (buffer || side != GL_BACK || glIsEnabled(GL_CULL_FACE)) return false;
+	const bool there = gPartVbo && glfn.glIsBuffer(gPartVbo);
+	if (!there) gPartVbo = 0;
+	if ((!there || gPartGeneration != *gTexGeneration) && !emptyParts()) return false;
+	gPartView = 1;
+	return true;
+}
+
+// The corners of face f, counter-clockwise as seen from where it looks: some models mix both ways, and the graphics card
+// goes by that. The first corner stays the first.
+static void faceCorners(int f, const float* verts, const int* corners, const int* uvCorners, const float* planes, int* out,
+	int* uvOut) {
+	const float *a = verts + 4 * corners[f * 3], *b = verts + 4 * corners[f * 3 + 1], *c = verts + 4 * corners[f * 3 + 2];
+	const float u[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] }, v[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+	const float* n = planes + 4 * f;
+	const bool turned = (u[1] * v[2] - u[2] * v[1]) * n[0] + (u[2] * v[0] - u[0] * v[2]) * n[1] + (u[0] * v[1] - u[1] * v[0]) * n[2] < 0.0f;
+	for (int k = 0; k < 3; ++k) {
+		const int from = f * 3 + (turned && k ? 3 - k : k);
+		out[k] = corners[from];
+		uvOut[k] = uvCorners[from];
+	}
+}
+
+// The engine is about to prepare a mesh. Is it a part we hold? Then it gets one triangle of it, or all of them if we are
+// to hold it from now on. Returns how many corners it gets, 0: let it go its own way.
+static int pickPart(int faces, const float* verts, const int* corners, const int* uvCorners, const float* planes,
+	const float* eye, int* kept, int* uvKept) {
+	gPart = NULL;
+	if (!gHoldParts || gMode != 5 || gOwnDraw || !gPartSurface || faces <= 0 || faces > 65536 || !partsReady()) return 0;
+	HeldPart& p = gParts[planes];
+	if (p.changes > 4) return 0;
+	bool same = p.faces == faces && p.corners == corners;
+	if (same && p.held) {
+		gPartFirst = p.turn * 3;
+		faceCorners(p.turn, verts, corners, uvCorners, planes, kept, uvKept);
+		for (int k = 0; k < 3; ++k) same = same && !memcmp(verts + 4 * kept[k], &p.copy[(gPartFirst + k) * 16], 12);
+		p.turn = (p.turn + 1) % faces;
+	}
+	if (!same) {
+		const int changes = p.changes + (p.faces != 0);
+		p = HeldPart();
+		p.corners = corners;
+		p.faces = faces;
+		p.changes = changes;
+		float lo[3] = { FLT_MAX, FLT_MAX, FLT_MAX }, hi[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+		for (int i = 0; i < faces * 3; ++i)
+			for (int c = 0; c < 3; ++c) {
+				lo[c] = (std::min)(lo[c], verts[4 * corners[i] + c]);
+				hi[c] = (std::max)(hi[c], verts[4 * corners[i] + c]);
+			}
+		for (int c = 0; c < 3; ++c) p.mid[c] = 0.5f * (lo[c] + hi[c]);
+		p.radius = 0.5f * sqrtf((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) + (hi[2] - lo[2]) * (hi[2] - lo[2]));
+	}
+	const float d[3] = { eye[0] - p.mid[0], eye[1] - p.mid[1], eye[2] - p.mid[2] };
+	float clear = 0.0f; // how near its middle must be: a little before the haze begins
+	if (!readEngine(&clear, gPartSurface + 0x28, sizeof(clear))) return 0;
+	clear = clear * 0.99f - p.radius;
+	if (!(clear > 0.0f) || !(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < clear * clear)) return 0;
+	if (!p.held) {
+		// ponytail: a single view with more than 100,000 such corners would start over in every frame; more room then
+		if (gPartEnd + faces * 3 * PART_CORNER > PART_ROOM) { emptyParts(); return 0; }
+		gPartFirst = 0;
+		for (int f = 0; f < faces; ++f) faceCorners(f, verts, corners, uvCorners, planes, kept + f * 3, uvKept + f * 3);
+	}
+	gPartKept = p.held ? 3 : faces * 3;
+	memcpy(gPartSpot, verts + 4 * kept[0], sizeof(gPartSpot));
+	gPart = &p;
+	return gPartKept;
+}
+
+// For one batch: if it is the part picked last, the engine's arrays ({count, capacity, -, -, data}) point at the held
+// corners, and are put back at the end. Object lights, marks and shaders work as with the engine's own corners.
+struct PartDraw {
+	int *place[9], was[9];
+	bool on = false, card = false;
+
+	PartDraw(const char* s, const int* idx, int* verts, int* normals, int* uvs, int* colors, int* haze, int arrays) {
+		HeldPart* const p = gPart;
+		gPartSurface = s;
+		if (!p || verts[0] != gPartKept || memcmp((const void*)(intptr_t)verts[4], gPartSpot, sizeof(gPartSpot)) != 0) return; // another batch
+		const int all = p->faces * 3;
+		const char *const pos = (const char*)(intptr_t)verts[4], *const nrm = (const char*)(intptr_t)normals[4],
+			*const uv = (const char*)(intptr_t)uvs[4];
+		const bool lit = normals[0] != 0;
+		const bool plain = arrays && uvs[0] == gPartKept && !uvs[5] && !colors[0] && (!lit || normals[0] == gPartKept);
+		if (!p->held && gPartKept == all) { // its first draw, with all its corners
+			if (!plain) { p->changes = 5; return; }
+			p->copy.assign((size_t)all * PART_CORNER, 0);
+			memcpy(p->copy.data(), pos, (size_t)all * 16);
+			if (lit) memcpy(&p->copy[(size_t)all * 16], nrm, (size_t)all * 16);
+			memcpy(&p->copy[(size_t)all * 32], uv, (size_t)all * 8);
+			p->at = gPartEnd;
+			gPartEnd += (all * PART_CORNER + 15) & ~15; // positions start at whole corners of 16 bytes (SunMesh.held)
+			glfn.glBindBuffer(GL_ARRAY_BUFFER, gPartVbo);
+			glfn.glBufferSubData(GL_ARRAY_BUFFER, p->at, (GLsizeiptr)p->copy.size(), p->copy.data());
+			glfn.glBindBuffer(GL_ARRAY_BUFFER, 0);
+			p->held = true;
+			p->lit = lit;
+		} else if (p->held) {
+			bool same = plain && (p->lit || !lit) && !memcmp(uv, &p->copy[(size_t)all * 32 + gPartFirst * 8], 24);
+			for (int k = 0; k < 3 && lit && same; ++k) same = !memcmp(nrm + k * 16, &p->copy[(size_t)(all + gPartFirst + k) * 16], 12);
+			if (!same) { p->held = false; ++p->changes; } // drawn once more as it was, and taken anew the next time
+		}
+		// Where the engine reads the corners itself (an environment map, small batches), it gets those in memory.
+		card = *GFX_HAS_VERTEX_ARRAYS && *GFX_USE_VERTEX_ARRAYS && *GFX_MIN_ARRAY_INDICES <= idx[0] &&
+			*(const int*)(s + 0x244) != *(const int*)(s + 0x180);
+		const int from = card ? p->at : (int)(intptr_t)p->copy.data();
+		int* const at[9] = { verts, verts + 4, normals, normals + 4, uvs, uvs + 4, uvs + 5, colors, haze };
+		const int now[9] = { all, from, lit && p->lit ? all : 0, from + all * 16, all, from + all * 32, 0, 0, 0 };
+		for (int i = 0; i < 9; ++i) {
+			place[i] = at[i];
+			was[i] = *at[i];
+			*at[i] = now[i];
+		}
+		if (card) glfn.glBindBuffer(GL_ARRAY_BUFFER, gPartVbo);
+		if (!gPartSkip) gPartSkip = turnedAway();
+		if (gPartSkip == GL_FRONT) glCullFace(GL_FRONT);
+		glEnable(GL_CULL_FACE);
+		on = true;
+	}
+	~PartDraw() {
+		if (!on) return;
+		for (int i = 0; i < 9; ++i) *place[i] = was[i];
+		glDisable(GL_CULL_FACE);
+		if (gPartSkip == GL_FRONT) glCullFace(GL_BACK);
+		if (card) glfn.glBindBuffer(GL_ARRAY_BUFFER, 0);
+	}
+	// The side of the faces turned away from the camera. A face that looks at it has its corners (faceCorners) clockwise on
+	// the screen when the matrix that takes a direction from the eye to the screen's x, y and depth has a positive
+	// determinant. And the engine has told OpenGL that clockwise is the front (0x00422110).
+	static GLenum turnedAway() {
+		GLint front = 0;
+		glGetIntegerv(GL_FRONT_FACE, &front);
+		float mv[16], pr[16], m[3][3];
+		glGetFloatv(GL_MODELVIEW_MATRIX, mv);
+		glGetFloatv(GL_PROJECTION_MATRIX, pr);
+		const int row[3] = { 0, 1, 3 };
+		for (int r = 0; r < 3; ++r)
+			for (int c = 0; c < 3; ++c) {
+				m[r][c] = 0.0f;
+				for (int k = 0; k < 4; ++k) m[r][c] += pr[row[r] + 4 * k] * mv[k + 4 * c];
+			}
+		const bool clockwise = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+			m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]) > 0.0f;
+		return clockwise == (front == GL_CW) ? GL_BACK : GL_FRONT;
+	}
+};
 
 // The engine's math object (0x006d5bf8 points to it; one class per CPU type) has at vtable +4 the step that keeps a
 // mesh's faces turned towards the camera: TS::CelAnimMesh::render (0x00586500) calls it before each flush with the whole
 // mesh in object space. It returns the number of corners kept and lists their vertex numbers. The engine's own result
-// is passed on untouched (but for castOwnBody's unseen draw); noteCaster reads the inputs when that mesh is flushed.
+// is passed on untouched, but for parts we hold (pickPart) and castOwnBody's unseen draw; noteCaster reads the inputs
+// when that mesh is flushed.
 static void** const ENGINE_MATH = (void**)0x006d5bf8;
 static void** const PLAIN_CULL_SLOT = (void**)0x006648a8;            // the plain class's entry (vtable 0x006648a4, +4)
 static BYTE* const PLAIN_CULL = (BYTE*)0x0050cb70;                   // and its routine, 1020 bytes
@@ -11418,16 +11684,16 @@ static int __fastcall hookCullFaces(void* self, void* edx, int faces, const floa
 		eye = front;
 		++gSunStats.ownMeshes;
 	}
-	const int kept = ((CullFacesFn)gOrigCullFaces)(self, edx, faces, verts, corners, uvCorners, planes, eye, keptCorners,
+	int kept = pickPart(faces, verts, corners, uvCorners, planes, eye, keptCorners, keptUvCorners);
+	if (!kept) kept = ((CullFacesFn)gOrigCullFaces)(self, edx, faces, verts, corners, uvCorners, planes, eye, keptCorners,
 		keptUvCorners);
 	gSunMesh.faces = 0;
 	if (gShapeShadow && kept > 0) {
-		gSunMesh = { faces, verts, corners, kept, keptCorners[0] };
+		gSunMesh = { faces, verts, corners, kept, keptCorners[0], gPart && gPart->held ? gPart->at / 16 + 1 : 0 };
 		++gSunStats.meshes;
 	}
 	return kept;
 }
-#endif
 
 // OpenGL::Surface::drawSurfaceToBitmap (0x00424790): uvs = four texcoord arrays {count, cap, -, -, data}, haze = the
 // per-vertex haze amounts (1 = none). Its layer count and haze test are repeated here exactly.
@@ -11465,6 +11731,7 @@ static void __fastcall hookSurfaceFlush(void* self, void* /*edx*/, int prim, int
 		gBldDrawing = NULL;
 	}
 	if (!gInStructure && !gInForceField && !gInGlowFx && !gInSoftFx) noteCaster(verts); // before unmask's scope
+	const PartDraw part((const char*)self, idx, verts, normals, uvs, colors, haze, arrays); // after noteCaster: it reads verts
 	BldStencil unmask(false, looseBatchClearsMask());
 	const char* s = (const char*)self;
 	int layers = *(const int*)(s + 0x244) == *(const int*)(s + 0x180);
@@ -12596,6 +12863,13 @@ static const char* __cdecl cmdSetShapeLight(void*, int, int argc, const char** a
 	return "True";
 }
 
+static const char* __cdecl cmdSetHoldParts(void*, int, int argc, const char** argv) {
+	if (argc < 2 || !argv[1] || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return "False";
+	gHoldParts = argv[1][0] == '1';
+	print("TangerineTrees: body parts kept on the graphics card: %s", gHoldParts ? "on" : "off (sent anew in every frame)");
+	return "True";
+}
+
 static const char* __cdecl cmdSetShapeSkyFill(void*, int, int argc, const char** argv) {
 	float v = 0.0f;
 	if (argc < 2 || !parseFiniteFloat(argv[1], v)) return "False";
@@ -12835,7 +13109,7 @@ struct VisualPreset {
 	float saturation;
 	float shadowLift;
 	bool worldHaze;
-	bool quality = false;
+	bool quality = false, fast = false;
 };
 
 static const VisualPreset kPresets[] = {
@@ -12847,20 +13121,28 @@ static const VisualPreset kPresets[] = {
 	{ "hyper",       "Hyper-competitive capper: crisp 8m grid + sharp 512",8.0f, 0.75f, 0.80f, 0.65f, 0.45f, 0.75f, 0.30f, 0.10f, 0.35f, 0.00f, 1.00f, 0.0f, 1.00f, 0.00f, true },
 	{ "picmip",      "Quake picmip: faded matte ground, slope shading, no grid", 8.0f, 0.00f, 0.00f, 0.00f, 0.35f, 0.75f, 0.30f, 0.08f, 0.42f, 0.00f, 0.00f, 4.5f, 0.52f, 0.45f, true },
 	{ "quality",     "Full detail, 16x filtering, building relief, AO and shadows", 16.0f, 0.95f, 1.10f, 1.00f, 0.90f, 0.95f, 1.10f, 0.50f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true, true },
+	{ "fast",        "For slow graphics cards: remastered textures, no effects", 4.0f, 0.00f, 0.00f, 0.00f, 0.00f, 0.80f, 0.50f, 0.00f, 0.00f, 0.00f, 0.00f, 0.0f, 1.00f, 0.00f, true, false, true },
 };
 static const int kPresetCount = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
 static int gCurrentPreset = 0;
 
-// Only Quality takes over these controls. Cycling through it must not change the
-// settings shared by the original seven presets. Keep their values for this session.
-struct QualitySettings {
+// Only Quality and Fast take over these controls, and only Fast the second lot. Cycling through them must not change
+// the settings the other seven presets share: their values are kept for this session.
+struct OwnSettings {
 	float ao, sun, hill, tone, relief, shine, bounce, reflect;
 	bool buildings, normals, lamps, antiTile, shapeLight, fxaa;
+	float sharpen, bloom, shafts, smoke, weather;
+	bool pack;
 };
-static const QualitySettings kQuality = { 0.60f, 0.40f, 0.40f, 0.20f, 1.10f, 0.30f, 1.0f, 0.75f, true, true, true, true, true, true };
-static QualitySettings gBeforeQuality;
+static const OwnSettings kShared = { 0.0f, 0.0f, 0.30f, 0.0f, 1.0f, 0.20f, 0.0f, 0.0f, true, true, true, true, true, true,
+	0.3f, 1.0f, 0.25f, 0.75f, 0.5f, false };
+static const OwnSettings kQuality = { 0.60f, 0.40f, 0.40f, 0.20f, 1.10f, 0.30f, 1.0f, 0.75f, true, true, true, true, true, true,
+	0.3f, 1.0f, 0.25f, 0.75f, 0.5f, false };
+static const OwnSettings kFast = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, true, true, true, false, true, false,
+	0.0f, 0.0f, 0.0f, 0.0f, 0.0f, true };
+static OwnSettings gBeforeOwn;
 
-static void setQualitySettings(const QualitySettings& q) {
+static void setOwnSettings(const OwnSettings& q, bool second) {
 	gAo = q.ao;
 	gSunShadow = q.sun;
 	gHillShadow = q.hill;
@@ -12875,6 +13157,13 @@ static void setQualitySettings(const QualitySettings& q) {
 	gAntiTile = q.antiTile;
 	gShapeLight = q.shapeLight;
 	gFxaa = q.fxaa;
+	if (!second) return;
+	gSharpen = q.sharpen;
+	gBloom = q.bloom;
+	gSunShafts = q.shafts;
+	gSoftParticles = q.smoke;
+	gWeather = q.weather;
+	gBldPack = q.pack;
 }
 
 static void syncStatusVars() {
@@ -12913,14 +13202,17 @@ static void applyPresetInternal(int idx, bool announce, bool autoEnable) {
 	if (idx < 0) idx = 0;
 	if (idx >= kPresetCount) idx = kPresetCount - 1;
 	const VisualPreset& p = kPresets[idx];
-	if (p.quality) {
-		if (!kPresets[gCurrentPreset].quality)
-			gBeforeQuality = { gAo, gSunShadow, gHillShadow, gToneCurve, gBldRelief, gBldShine, gBounce, gReflect,
-				gBldEnabled, gBldNormals, gBldLamps, gAntiTile, gShapeLight, gFxaa };
-		setQualitySettings(kQuality);
-	} else if (kPresets[gCurrentPreset].quality) {
-		setQualitySettings(gBeforeQuality);
+	const VisualPreset& was = kPresets[gCurrentPreset];
+	const bool packed = gBldPack;
+	if (was.quality || was.fast) setOwnSettings(gBeforeOwn, was.fast);
+	if (p.quality || p.fast) {
+		gBeforeOwn = { gAo, gSunShadow, gHillShadow, gToneCurve, gBldRelief, gBldShine, gBounce, gReflect,
+			gBldEnabled, gBldNormals, gBldLamps, gAntiTile, gShapeLight, gFxaa,
+			gSharpen, gBloom, gSunShafts, gSoftParticles, gWeather, gBldPack };
+		setOwnSettings(p.fast ? kFast : kQuality, p.fast);
 	}
+	gBldRedo |= gBldPack != packed || gBldSmall != p.fast;
+	gBldSmall = p.fast;
 	gCurrentPreset = idx;
 	gAniso = p.aniso;
 	gAnisoDirty = true;
@@ -13102,42 +13394,24 @@ static void resetToDefaults() {
 	gLastActiveMode = 5;
 	gAlpha = 0.55f;
 	gMist = true;
-	gFxaa = true;
-	gSharpen = 0.3f;
-	gBloom = 1.0f;
-	gAo = 0.0f;
-	gBounce = gReflect = 0.0f;
+	gBldRedo |= gBldPack;
+	setOwnSettings(kShared, true);
 	gBounceDebug = gReflectDebug = 0;
 	gAoRadius = 1.5f;
-	gSunShadow = 0.0f;
-	gHillShadow = 0.3f;
 	gAoBias = 0.5f;
 	gAoDebug = 0;
 	gContactMask = 2;
 	gShapeShadow = 1;
-	gToneCurve = 0.0f;
 	gGrade = 0;
 	gGradeStrength = 1.0f;
-	gAntiTile = true;
 	gTerrainDrop = kTerrainDropDefault;
 	gShowGrid = true;
 	gSkyClamp = false;
-	gBldEnabled = true;
-	gBldRelief = 1.0f;
 	gBldGlow = 1.0f;
-	gBldShine = 0.2f;
-	gBldLamps = true;
-	gBldRedo |= gBldPack;
-	gBldPack = false;
-	gBldNormals = true;
 	gBldDetailRange = 6.0f;
-	gShapeLight = true;
 	gShapeSkyFill = 1.0f;
 	gShapeSpec = 1.0f;
 	gShapeRim = 0.0f;
-	gSoftParticles = 0.75f;
-	gSunShafts = 0.25f;
-	gWeather = 0.5f;
 	gCustomSunDirSet = false;
 	gHillShadowSunDirty = true;
 	applyPresetInternal(0, false, false);
@@ -13336,6 +13610,8 @@ static bool savePrefsToFile(const std::string& path) {
 	FILE* fp = NULL;
 	if (fopen_s(&fp, path.c_str(), "w") != 0 || !fp) return false;
 	const VisualPreset& p = kPresets[gCurrentPreset];
+	const OwnSettings& own = p.fast ? kFast : p.quality ? kQuality : kShared;
+	const auto onOff = [&](const char* key, bool v, bool usual) { if (v != usual) fprintf(fp, "%s=%s\n", key, v ? "true" : "false"); };
 	fprintf(fp, "# TangerineTrees %s settings (written by TangerineTrees::Save())\n", VERSION);
 	fprintf(fp, "[Settings]\n");
 	fprintf(fp, "Enabled=%s\n", gMode > 0 ? "true" : "false");
@@ -13358,38 +13634,38 @@ static bool savePrefsToFile(const std::string& path) {
 	if (gWorldHazeSync != p.worldHaze) fprintf(fp, "WorldHaze=%s\n", gWorldHazeSync ? "true" : "false");
 	if (fabsf(gAlpha - 0.55f) > 1e-3f) fprintf(fp, "Alpha=%.6g\n", gAlpha);
 	if (!gMist) fprintf(fp, "Mist=false\n");
-	if (!gFxaa) fprintf(fp, "Fxaa=false\n");
-	if (fabsf(gSharpen - 0.3f) > 1e-3f) fprintf(fp, "Sharpen=%.6g\n", gSharpen);
-	if (fabsf(gBloom - 1.0f) > 1e-3f) fprintf(fp, "Bloom=%.6g\n", gBloom);
-	if (gAo != (p.quality ? kQuality.ao : 0.0f)) fprintf(fp, "Ao=%.6g\n", gAo);
-	if (gBounce != (p.quality ? kQuality.bounce : 0.0f)) fprintf(fp, "Bounce=%.6g\n", gBounce);
-	if (gReflect != (p.quality ? kQuality.reflect : 0.0f)) fprintf(fp, "Reflect=%.6g\n", gReflect);
+	onOff("Fxaa", gFxaa, own.fxaa);
+	if (fabsf(gSharpen - own.sharpen) > 1e-3f) fprintf(fp, "Sharpen=%.6g\n", gSharpen);
+	if (fabsf(gBloom - own.bloom) > 1e-3f) fprintf(fp, "Bloom=%.6g\n", gBloom);
+	if (gAo != own.ao) fprintf(fp, "Ao=%.6g\n", gAo);
+	if (gBounce != own.bounce) fprintf(fp, "Bounce=%.6g\n", gBounce);
+	if (gReflect != own.reflect) fprintf(fp, "Reflect=%.6g\n", gReflect);
 	if (fabsf(gAoRadius - 1.5f) > 1e-3f) fprintf(fp, "AoRadius=%.6g\n", gAoRadius);
 	if (gAoBias != 0.5f) fprintf(fp, "AoBias=%.6g\n", gAoBias);
-	if (gSunShadow != (p.quality ? kQuality.sun : 0.0f)) fprintf(fp, "SunShadow=%.6g\n", gSunShadow);
-	if (gHillShadow != (p.quality ? kQuality.hill : 0.3f)) fprintf(fp, "HillShadow=%.6g\n", gHillShadow);
-	if (gToneCurve != (p.quality ? kQuality.tone : 0.0f)) fprintf(fp, "ToneCurve=%.6g\n", gToneCurve);
+	if (gSunShadow != own.sun) fprintf(fp, "SunShadow=%.6g\n", gSunShadow);
+	if (gHillShadow != own.hill) fprintf(fp, "HillShadow=%.6g\n", gHillShadow);
+	if (gToneCurve != own.tone) fprintf(fp, "ToneCurve=%.6g\n", gToneCurve);
 	if (gGrade > 0 && gGrade <= (int)gLutNames.size()) fprintf(fp, "Grade=%s\n", gLutNames[gGrade - 1].c_str());
 	if (fabsf(gGradeStrength - 1.0f) > 1e-3f) fprintf(fp, "GradeStrength=%.6g\n", gGradeStrength);
-	if (!gAntiTile) fprintf(fp, "AntiTile=false\n");
+	onOff("AntiTile", gAntiTile, own.antiTile);
 	if (fabsf(gTerrainDrop - kTerrainDropDefault) > 1e-5f) fprintf(fp, "TerrainDrop=%g\n", gTerrainDrop);
 	if (!gShowGrid) fprintf(fp, "Grid=false\n");
 	if (gSkyClamp) fprintf(fp, "SkyClamp=true\n");
-	if (!gBldEnabled) fprintf(fp, "Buildings=false\n");
-	if (fabsf(gBldRelief - (p.quality ? kQuality.relief : 1.0f)) > 1e-3f) fprintf(fp, "BuildingRelief=%.6g\n", gBldRelief);
+	onOff("Buildings", gBldEnabled, own.buildings);
+	if (fabsf(gBldRelief - own.relief) > 1e-3f) fprintf(fp, "BuildingRelief=%.6g\n", gBldRelief);
 	if (fabsf(gBldGlow - 1.0f) > 1e-3f) fprintf(fp, "BuildingGlow=%.6g\n", gBldGlow);
-	if (fabsf(gBldShine - (p.quality ? kQuality.shine : 0.2f)) > 1e-3f) fprintf(fp, "BuildingShine=%.6g\n", gBldShine);
-	if (!gBldLamps) fprintf(fp, "BuildingLamps=false\n");
-	if (gBldPack) fprintf(fp, "TexturePacking=true\n");
-	if (!gBldNormals) fprintf(fp, "BuildingNormals=false\n");
+	if (fabsf(gBldShine - own.shine) > 1e-3f) fprintf(fp, "BuildingShine=%.6g\n", gBldShine);
+	onOff("BuildingLamps", gBldLamps, own.lamps);
+	onOff("TexturePacking", gBldPack, own.pack);
+	onOff("BuildingNormals", gBldNormals, own.normals);
 	if (fabsf(gBldDetailRange - 6.0f) > 1e-3f) fprintf(fp, "BuildingDetail=%.6g\n", gBldDetailRange);
-	if (!gShapeLight) fprintf(fp, "ShapeLight=false\n");
+	onOff("ShapeLight", gShapeLight, own.shapeLight);
 	if (gShapeSkyFill != 1.0f) fprintf(fp, "ShapeSkyFill=%.6g\n", gShapeSkyFill);
 	if (gShapeSpec != 1.0f) fprintf(fp, "ShapeSpec=%.6g\n", gShapeSpec);
 	if (gShapeRim > 0.0f) fprintf(fp, "ShapeRim=%.6g\n", gShapeRim);
-	if (gSoftParticles != 0.75f) fprintf(fp, "SoftParticles=%.6g\n", gSoftParticles);
-	if (gSunShafts != 0.25f) fprintf(fp, "SunShafts=%.6g\n", gSunShafts);
-	if (gWeather != 0.5f) fprintf(fp, "Weather=%.6g\n", gWeather);
+	if (gSoftParticles != own.smoke) fprintf(fp, "SoftParticles=%.6g\n", gSoftParticles);
+	if (gSunShafts != own.shafts) fprintf(fp, "SunShafts=%.6g\n", gSunShafts);
+	if (gWeather != own.weather) fprintf(fp, "Weather=%.6g\n", gWeather);
 	if (gCustomSunDirSet)
 		fprintf(fp, "SunDir=%.4f %.4f %.4f\n", gSunDir[0], gSunDir[1], gSunDir[2]);
 	fclose(fp);
@@ -13548,6 +13824,10 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	snprintf(line, sizeof(line), "  Shape light: %s | fill=%.2f spec=%.2f rim=%.2f | per-pixel batches=%u | softFx=%.2fm (%u batches)",
 		gShapeLight ? "on" : "off", gShapeSkyFill, gShapeSpec, gShapeRim, gShapeLitDraws, gSoftParticles, gSoftFxDraws);
 	print("%s", line);
+	snprintf(line, sizeof(line), "  Body parts kept on the graphics card: %s | %d of %d known, %d KB", gHoldParts ? "on" : "off",
+		(int)std::count_if(gParts.begin(), gParts.end(), [](const std::pair<const void* const, HeldPart>& p) { return p.second.held; }),
+		(int)gParts.size(), gPartEnd >> 10);
+	print("%s", line);
 	snprintf(line, sizeof(line), "  Contact mask: %d (2 shapes only) | stencil texturing %s | stencil bits %d (-1 not yet read)",
 		gContactMask, gBldStencilOk ? "yes" : "no", gBldStencilBits);
 	print("%s", line);
@@ -13665,6 +13945,7 @@ static void addCommands() {
 	addCommand(console, 0, "TangerineTrees::SetBuildingLamps", cmdSetBuildingLamps, 0);
 	addCommand(console, 0, "TangerineTrees::SetTexturePacking", cmdSetTexturePacking, 0);
 	addCommand(console, 0, "TangerineTrees::SetBuildingDetail", cmdSetBuildingDetail, 0);
+	addCommand(console, 0, "TangerineTrees::SetHoldParts", cmdSetHoldParts, 0);
 	addCommand(console, 0, "TangerineTrees::SetShapeLight", cmdSetShapeLight, 0);
 	addCommand(console, 0, "TangerineTrees::SetShapeSkyFill", cmdSetShapeSkyFill, 0);
 	addCommand(console, 0, "TangerineTrees::SetShapeSpec", cmdSetShapeSpec, 0);
