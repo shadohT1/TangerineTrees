@@ -88,6 +88,7 @@
 #include <unordered_map>
 #include <vector>
 
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "opengl32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
@@ -3348,6 +3349,7 @@ static bool gGlReady = false;
 static bool gGlFailed = false;
 static std::string gGlVersionStr;
 static std::string gGlRendererStr;
+static int gCardMb = 0; // the graphics card's own memory; 0: not known
 
 static GLuint gTerrainProg = 0;
 static GLint gLocMatMap = -1;
@@ -4036,6 +4038,28 @@ static bool isContextObjectsLost() {
 
 static bool createViewTarget(GLuint texture, GLuint& fbo);
 
+// Whether Windows and OpenGL name the same graphics card: NVIDIA's OpenGL adds "/PCIe/SSE2", an older one leaves out "NVIDIA".
+static bool sameCard(const char* listed, const char* renderer) {
+	const std::string card(renderer, strcspn(renderer, "/"));
+	return !card.empty() && strstr(listed, card.c_str());
+}
+
+// The memory of the graphics card that OpenGL draws with, in MB; 0 if Windows does not list it. OpenGL has no way to ask that
+// every maker has, and Windows' older 32-bit entry says 4 GB for any larger card.
+static int cardMemory(const char* renderer) {
+	ULONGLONG most = 0;
+	for (int i = 0; i < 100; ++i) {
+		char key[96], name[256];
+		ULONGLONG bytes = 0;
+		DWORD room = sizeof(name), size = sizeof(bytes);
+		snprintf(key, sizeof(key), "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\%04d", i);
+		if (!RegGetValueA(HKEY_LOCAL_MACHINE, key, "DriverDesc", RRF_RT_REG_SZ, NULL, name, &room) && sameCard(name, renderer) &&
+			!RegGetValueA(HKEY_LOCAL_MACHINE, key, "HardwareInformation.qwMemorySize", RRF_RT_QWORD, NULL, &bytes, &size))
+			most = (std::max)(most, bytes);
+	}
+	return (int)(most >> 20);
+}
+
 static bool ensureGLReady() {
 	HGLRC cur = wglGetCurrentContext();
 	if (!cur) return false;
@@ -4064,6 +4088,7 @@ static bool ensureGLReady() {
 	const char* ren = (const char*)glGetString(GL_RENDERER);
 	gGlVersionStr = ver ? ver : "unknown";
 	gGlRendererStr = ren ? ren : "unknown";
+	gCardMb = cardMemory(gGlRendererStr.c_str());
 
 	gTerrainProg = buildProgram(TERRAIN_VERT_SRC, TERRAIN_FRAG_SRC, WET_SRC, TERRAIN_MAIN_SRC);
 	if (!gTerrainProg) {
@@ -9529,10 +9554,12 @@ static const volatile int* gTexGeneration = (const volatile int*)0x006c7354;
 static const char* gBldSurface = NULL; // OpenGL::Surface, taken from the interior hook
 static bool gBldSupported = false;     // the engine code above matches 1.40
 static bool gBldEnabled = true;        // TangerineTrees::SetBuildings
-static bool gBldPack = false;          // TangerineTrees::SetTexturePacking: BC7, a quarter of the graphics memory
-static bool gBldRedo = false;          // load every picture anew: the packing, their size or the need for reliefs changed
+static int gBldPack = -1;              // TangerineTrees::SetTexturePacking: BC7, a quarter of the graphics memory. -1: by the card
 static bool gBldSmall = false;         // the Fast preset: pictures of more than gBldMost pixels a side come at half their size
 static int gBldMost = 1024;            // or less (a few 2048 ones took 40% of the memory). Not const for the tests
+static int gBldForm = 0;               // how the loaded pictures were made (packing, gBldSmall): another way loads them anew
+// Unless the player says otherwise, for cards with 4 GB or less: unpacked, an evening on a full server takes 3.3 GB of it.
+static bool packing() { return gBldPack < 0 ? gCardMb > 0 && gCardMb <= 4096 : gBldPack > 0; }
 static bool gBldNoRelief = false;      // a relief was left out, since nothing used it
 static unsigned gStructDraws[2] = {};  // interior draws without / with the structure shader, since the last Info
 static unsigned gShapeDraws[2] = {};   // shape batches without / with the shape shader, since the last Info
@@ -10586,7 +10613,7 @@ static void pumpBuildingDecode() {
 	job->dir = gBldDir;
 	job->swap = next;
 	std::copy(next->sum, next->sum + 3, job->fit);
-	job->pack = gBldPack && glfn.glCompressedTexImage2D && !m.clear; // a clear picture's alpha is part of it
+	job->pack = packing() && glfn.glCompressedTexImage2D && !m.clear; // a clear picture's alpha is part of it
 	job->most = gBldSmall ? gBldMost : INT_MAX;
 	job->out.name = m.name;
 	job->out.rw = m.rw;
@@ -10771,9 +10798,11 @@ static const double BLD_FRAME_MS = 2.0;
 static void tickBuildings() {
 	if (!gBldSupported) return;
 	WorkTimer timer(gBldWork);
-	if (!gBldEnabled || gBldRedo || (gBldNoRelief && wantsBuildingRelief())) {
+	const int form = packing() + 2 * gBldSmall;
+	if (!gBldEnabled || gBldForm != form || (gBldNoRelief && wantsBuildingRelief())) {
 		if (gBldGeneration != INT_MIN && gGlReady && wglGetCurrentContext() == gLastContext) dropBuildingSwaps(false);
-		gBldRedo = gBldNoRelief = false;
+		gBldForm = form;
+		gBldNoRelief = false;
 		return;
 	}
 	if (gMode != 5) return; // nothing draws the pictures, but they stay on the card: a look at stock and back is instant
@@ -12793,9 +12822,7 @@ static const char* __cdecl cmdSetBuildings(void*, int, int argc, const char** ar
 
 static const char* __cdecl cmdSetTexturePacking(void*, int, int argc, const char** argv) {
 	if (argc < 2 || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return "False";
-	const bool pack = argv[1][0] == '1';
-	gBldRedo |= gBldPack != pack; // a second command before the next frame must not cancel the first one's
-	gBldPack = pack;
+	gBldPack = argv[1][0] == '1'; // the pictures follow at the next frame
 	print("TangerineTrees: texture packing %s%s", gBldPack ? "on" : "off",
 		gBldPack && gGlReady && !glfn.glCompressedTexImage2D ? ", but this graphics card cannot read packed textures" : "");
 	return "True";
@@ -13132,14 +13159,14 @@ struct OwnSettings {
 	float ao, sun, hill, tone, relief, shine, bounce, reflect;
 	bool buildings, normals, lamps, antiTile, shapeLight, fxaa;
 	float sharpen, bloom, shafts, smoke, weather;
-	bool pack;
+	int pack; // as gBldPack
 };
 static const OwnSettings kShared = { 0.0f, 0.0f, 0.30f, 0.0f, 1.0f, 0.20f, 0.0f, 0.0f, true, true, true, true, true, true,
-	0.3f, 1.0f, 0.25f, 0.75f, 0.5f, false };
+	0.3f, 1.0f, 0.25f, 0.75f, 0.5f, -1 };
 static const OwnSettings kQuality = { 0.60f, 0.40f, 0.40f, 0.20f, 1.10f, 0.30f, 1.0f, 0.75f, true, true, true, true, true, true,
-	0.3f, 1.0f, 0.25f, 0.75f, 0.5f, false };
+	0.3f, 1.0f, 0.25f, 0.75f, 0.5f, -1 };
 static const OwnSettings kFast = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, true, true, true, false, true, false,
-	0.0f, 0.0f, 0.0f, 0.0f, 0.0f, true };
+	0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1 };
 static OwnSettings gBeforeOwn;
 
 static void setOwnSettings(const OwnSettings& q, bool second) {
@@ -13203,7 +13230,6 @@ static void applyPresetInternal(int idx, bool announce, bool autoEnable) {
 	if (idx >= kPresetCount) idx = kPresetCount - 1;
 	const VisualPreset& p = kPresets[idx];
 	const VisualPreset& was = kPresets[gCurrentPreset];
-	const bool packed = gBldPack;
 	if (was.quality || was.fast) setOwnSettings(gBeforeOwn, was.fast);
 	if (p.quality || p.fast) {
 		gBeforeOwn = { gAo, gSunShadow, gHillShadow, gToneCurve, gBldRelief, gBldShine, gBounce, gReflect,
@@ -13211,7 +13237,6 @@ static void applyPresetInternal(int idx, bool announce, bool autoEnable) {
 			gSharpen, gBloom, gSunShafts, gSoftParticles, gWeather, gBldPack };
 		setOwnSettings(p.fast ? kFast : kQuality, p.fast);
 	}
-	gBldRedo |= gBldPack != packed || gBldSmall != p.fast;
 	gBldSmall = p.fast;
 	gCurrentPreset = idx;
 	gAniso = p.aniso;
@@ -13335,7 +13360,7 @@ static const char* __cdecl cmdGet(void*, int, int argc, const char** argv) {
 	else if (key == "buildingglow") v = gBldGlow;
 	else if (key == "buildingshine") v = gBldShine;
 	else if (key == "buildinglamps") v = gBldLamps ? 1.0f : 0.0f;
-	else if (key == "texturepacking") v = gBldPack ? 1.0f : 0.0f;
+	else if (key == "texturepacking") v = packing() ? 1.0f : 0.0f;
 	else if (key == "buildingdetail") v = gBldDetailRange;
 	else if (key == "buildingdebug") v = (float)gBldDebug;
 	else if (key == "shapelight") v = gShapeLight ? 1.0f : 0.0f;
@@ -13394,7 +13419,6 @@ static void resetToDefaults() {
 	gLastActiveMode = 5;
 	gAlpha = 0.55f;
 	gMist = true;
-	gBldRedo |= gBldPack;
 	setOwnSettings(kShared, true);
 	gBounceDebug = gReflectDebug = 0;
 	gAoRadius = 1.5f;
@@ -13534,8 +13558,8 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 	tryFloat("buildingglow", gBldGlow, 0.0f, 4.0f);
 	tryFloat("buildingshine", gBldShine, 0.0f, 4.0f);
 	tryBool("buildinglamps", gBldLamps);
-	const bool packed = gBldPack;
-	if (tryBool("texturepacking", gBldPack) && gBldPack != packed) gBldRedo = true;
+	bool pack = false;
+	if (tryBool("texturepacking", pack)) gBldPack = pack;
 	tryBool("buildingnormals", gBldNormals);
 	tryFloat("buildingdetail", gBldDetailRange, 1.0f, 64.0f);
 	tryBool("shapelight", gShapeLight);
@@ -13656,7 +13680,7 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gBldGlow - 1.0f) > 1e-3f) fprintf(fp, "BuildingGlow=%.6g\n", gBldGlow);
 	if (fabsf(gBldShine - own.shine) > 1e-3f) fprintf(fp, "BuildingShine=%.6g\n", gBldShine);
 	onOff("BuildingLamps", gBldLamps, own.lamps);
-	onOff("TexturePacking", gBldPack, own.pack);
+	if (gBldPack != own.pack) fprintf(fp, "TexturePacking=%s\n", gBldPack ? "true" : "false");
 	onOff("BuildingNormals", gBldNormals, own.normals);
 	if (fabsf(gBldDetailRange - 6.0f) > 1e-3f) fprintf(fp, "BuildingDetail=%.6g\n", gBldDetailRange);
 	onOff("ShapeLight", gShapeLight, own.shapeLight);
@@ -13729,7 +13753,7 @@ static const char* __cdecl cmdDumpMaterials(void*, int, int, const char**) {
 static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	const char* ver = gGlVersionStr.empty() ? "not yet rendered" : gGlVersionStr.c_str();
 	print("TangerineTrees %s | GL: %s", VERSION, ver);
-	if (!gGlRendererStr.empty()) print("  Renderer: %s", gGlRendererStr.c_str());
+	if (!gGlRendererStr.empty()) print("  Renderer: %s, %s MB", gGlRendererStr.c_str(), gCardMb ? std::to_string(gCardMb).c_str() : "unknown");
 	char line[400];
 	snprintf(line, sizeof(line),
 		"  Mode: %s | preset=%s [%d/%d] | aniso=%.0fx | det=%.2f nrm=%.2f lit=%.2f | sky=%.2f fog=%.2f occ=%.2f amb=%.2f | fac=%.2f grd=%.2f | pic=%.1f sat=%.2f lift=%.2f",
@@ -13777,8 +13801,9 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gBldDetailRange, gBldDetailPatched ? "" : " (unavailable)", gStructDraws[0], gStructDraws[1],
 		gShapeDraws[0], gShapeDraws[1]);
 	print("%s", line);
-	snprintf(line, sizeof(line), "  Graphics memory: %d building and armour pictures %d MB (%d MB of an earlier map), reliefs %d MB, terrain %d MB",
-		(int)gBldSwaps.size(), (int)(pictures >> 20), (int)(unused >> 20), (int)(reliefs >> 20),
+	snprintf(line, sizeof(line), "  Graphics memory: %d building and armour pictures %d MB (%d MB of an earlier map)%s, reliefs %d MB, terrain %d MB",
+		(int)gBldSwaps.size(), (int)(pictures >> 20), (int)(unused >> 20),
+		packing() && glfn.glCompressedTexImage2D ? " packed" : "", (int)(reliefs >> 20),
 		(int)(((size_t)gTileArrayRes * gTileArrayRes * 16 / 3 * gTileSliceCount * (gHasTileArray + gHasNormalArray)) >> 20));
 	print("%s", line);
 	snprintf(line, sizeof(line), "  Building textures: longest frame's work %.1f ms, %.0f ms since the last Info", gBldWork.longest, gBldWork.total);

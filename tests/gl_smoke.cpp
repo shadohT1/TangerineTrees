@@ -231,14 +231,14 @@ static void testLogic() {
 		resetToDefaults();
 		check(gMode == 5 && gCurrentPreset == 0 && fabsf(gPicmip) < 1e-4f && fabsf(gAtmoFog - 1.0f) < 1e-3f,
 			"resetToDefaults restores balanced");
-		check(gBldEnabled && fabsf(gBldShine - 0.2f) < 1e-3f && gBldDetailRange == 6.0f && gBldLamps && !gBldPack && !gSkyClamp,
+		check(gBldEnabled && fabsf(gBldShine - 0.2f) < 1e-3f && gBldDetailRange == 6.0f && gBldLamps && gBldPack < 0 && !gSkyClamp,
 			"resetToDefaults restores the building and horizon settings");
 
 		check(loadPrefsFromFile(iniPath), "loadPrefsFromFile reads saved .ini");
 		check(gMode == 5 && gCurrentPreset == 6 && fabsf(gPicmip - 4.5f) < 1e-3f &&
 			fabsf(gSkyBlend - 0.62f) < 1e-3f && fabsf(gAtmoFog - 1.25f) < 1e-3f && fabsf(gSaturation - 0.52f) < 1e-3f,
 			"ini round-trip restores preset and fine-tune override");
-		check(!gBldEnabled && fabsf(gBldShine - 0.75f) < 1e-3f && gBldDetailRange == 12.0f && !gBldLamps && gBldPack && gSkyClamp,
+		check(!gBldEnabled && fabsf(gBldShine - 0.75f) < 1e-3f && gBldDetailRange == 12.0f && !gBldLamps && gBldPack == 1 && gSkyClamp,
 			"ini round-trip restores the building and horizon settings");
 		{
 			const char* getArgs[2] = { "Get", "aobias" };
@@ -270,10 +270,10 @@ static void testLogic() {
 		cmdNextPreset(NULL, 0, 0, NULL);
 		check(gCurrentPreset == 8 && resolvePresetIndex("fast") == 8 && gAniso == 4 && gDetailStrength == 0 && gBldEnabled && gShapeLight &&
 			gAo + gSunShadow + gHillShadow + gToneCurve + gBounce + gReflect + gSharpen + gBloom + gSunShafts + gSoftParticles + gWeather == 0 &&
-			!gFxaa && !gAntiTile && gBldPack, "Fast turns the screen effects off, keeps the textures and packs them");
+			!gFxaa && !gAntiTile && packing(), "Fast turns the screen effects off, keeps the textures and packs them");
 		cmdNextPreset(NULL, 0, 0, NULL);
 		check(gCurrentPreset == 0 && gAo == 0.15f && !gBldEnabled && gSunShadow == 0 && gBounce == 0.25f && gReflect == 0 &&
-			gFxaa && gAntiTile && gBloom == 1.0f && gSoftParticles == 0.5f && gWeather == 0.5f && !gBldPack,
+			gFxaa && gAntiTile && gBloom == 1.0f && gSoftParticles == 0.5f && gWeather == 0.5f && gBldPack < 0,
 			"cycling past Quality and Fast restores the session's shared settings");
 		{ // a file saved before Quality had them names neither: on. Saved again untouched, it still names neither.
 			resetToDefaults();
@@ -297,9 +297,46 @@ static void testLogic() {
 			const bool lean = text.find("Fxaa=true") != std::string::npos && text.find("Bloom=") == std::string::npos &&
 				text.find("TexturePacking=") == std::string::npos && text.find("AntiTile=") == std::string::npos;
 			resetToDefaults();
-			check(saved && lean && loadPrefsFromFile(iniPath) && gCurrentPreset == 8 && gFxaa && gBldPack && gBloom == 0 && !gAntiTile,
+			check(saved && lean && loadPrefsFromFile(iniPath) && gCurrentPreset == 8 && gFxaa && packing() && gBloom == 0 && !gAntiTile,
 				"a saved Fast keeps what the player changed, and saves only that");
 			resetToDefaults();
+			gSoftParticles = 0.5f;
+		}
+		{ // Packing: by the card's memory, until the player decides. Only that is saved, and it wins on any card.
+			auto again = [&]() { // saves, forgets and loads the settings; whether the file names the packing
+				const bool saved = savePrefsToFile(iniPath);
+				std::ifstream f(iniPath);
+				const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+				resetToDefaults();
+				return saved && loadPrefsFromFile(iniPath) && text.find("TexturePacking=") != std::string::npos;
+			};
+			resetToDefaults();
+			bool byCard = !packing(), byPlayer = true; // no card known yet
+			for (int mb : { 512, 4096, 6144, 16368 }) {
+				gCardMb = mb;
+				for (int preset : { 7, 8, 0 }) {
+					const bool want = mb <= 4096 || preset == 8;
+					applyPresetInternal(preset, false, false);
+					byCard = byCard && packing() == want && !again() && packing() == want;
+				}
+				for (const char* word : { "0", "1" }) {
+					const char* args[2] = { "SetTexturePacking", word };
+					const bool want = word[0] == '1';
+					cmdSetTexturePacking(NULL, 0, 2, args);
+					byPlayer = byPlayer && packing() == want && again() && packing() == want;
+					applyPresetInternal(8, false, false);
+					byPlayer = byPlayer && packing();
+					applyPresetInternal(0, false, false);
+					byPlayer = byPlayer && packing() == want;
+				}
+				resetToDefaults();
+			}
+			gCardMb = 0;
+			check(byCard, "textures are packed by themselves on a card with 4 GB or less, and no such setting is saved");
+			check(byPlayer, "the player's own word on packing wins on any card, is saved and survives the Fast preset");
+			check(sameCard("AMD Radeon RX 7800 XT", "AMD Radeon RX 7800 XT") && sameCard("NVIDIA GeForce GTX 1650", "NVIDIA GeForce GTX 1650/PCIe/SSE2") &&
+				sameCard("NVIDIA GeForce GTX 960", "GeForce GTX 960/PCIe/SSE2") && !sameCard("Intel(R) UHD Graphics 630", "GeForce GTX 960/PCIe/SSE2") &&
+				!sameCard("NVIDIA GeForce GTX 960", ""), "Windows' and OpenGL's names for a graphics card are matched");
 			gSoftParticles = 0.5f;
 		}
 		applyPresetInternal(7, false, true);
@@ -513,6 +550,9 @@ static void testOpenGL() {
 	check(ensureGLReady(), "ensureGLReady compiled & linked unified terrain shader");
 	printf("  GL_VERSION:  %s\n  GL_RENDERER: %s\n  MAX_ANISO:   %.0fx\n",
 		gGlVersionStr.c_str(), gGlRendererStr.c_str(), glfn.maxAniso);
+	printf("  graphics card's own memory: %d MB\n", gCardMb);
+	check(gCardMb > 0 && !cardMemory("no such card"), "the graphics card's memory is found in Windows' list, and only this card's");
+	gCardMb = 0; // the tests below expect textures as a large card gets them
 
 	// M7/L1: the default framebuffer may be complete when creation returned no name.
 	if (gGlReady && glfn.hasFboBlit) {
@@ -2634,8 +2674,28 @@ static void testOpenGL() {
 				const bool whole = levelOf(pictureOf(lazy[0]), 0, across) == first && across == 32 && gBldMasters[0].reliefTex;
 				gBldMost = mostWas;
 				printf("  Fast preset: smaller pictures without relief %d, relief when wanted %d, whole again %d\n", lean, relit, whole);
-				check(lean && relit && whole && !gBldPack && glGetError() == GL_NO_ERROR,
+				check(lean && relit && whole && !packing() && glGetError() == GL_NO_ERROR,
 					"Buildings: the Fast preset leaves out the largest size and unused reliefs, other settings bring them back");
+			}
+
+			// On a card with 4 GB or less the pictures come packed, on a larger or unknown one they do not. Each change loads them anew.
+			if (glfn.glCompressedTexImage2D) {
+				bool right = true;
+				for (int mb : { 4096, 6144, 2048, 0 }) {
+					gCardMb = mb;
+					settle(); // the first tick drops the old ones
+					settle();
+					const GLuint picture = pictureOf(lazy[0]);
+					GLint packed = -1;
+					glfn.glActiveTexture(GL_TEXTURE0);
+					glBindTexture(GL_TEXTURE_2D, picture);
+					glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x86A1 /* GL_TEXTURE_COMPRESSED */, &packed);
+					glBindTexture(GL_TEXTURE_2D, keep);
+					glfn.glActiveTexture(GL_TEXTURE2);
+					printf("  card with %d MB: picture %s\n", mb, !picture ? "missing" : packed == 1 ? "packed" : "not packed");
+					right = right && picture && packed == (mb == 4096 || mb == 2048);
+				}
+				check(right && glGetError() == GL_NO_ERROR, "Buildings: a card with 4 GB or less gets packed pictures, any other the full ones");
 			}
 
 			// Of two pictures to decode, the one whose texture is being drawn goes first. One that cannot be decoded is given
