@@ -11,14 +11,14 @@ The [comparison page](https://shadoht1.github.io/TangerineTrees/) has more. Its 
 ## Requirements
 
 - Tribes 1.40 with the AfterHope 1.41 `Tribes.exe`, in OpenGL mode.
-- 1.4 GB of free disk space for the textures, and as much again for the ZIP until you delete it.
+- 1.5 GB of free disk space for the textures, and as much again for the ZIP until you delete it.
 - A graphics card with OpenGL 3.3. Reflections need OpenGL 4.3. Bloom and reflections also need a driver that gives the game's picture an alpha channel.
 
 So far it has been tested on one graphics card only, an AMD Radeon RX 7800 XT. If you run it on an NVIDIA or Intel card, please [say how it went](https://github.com/shadohT1/TangerineTrees/issues).
 
 ## Install
 
-1. Download `TangerineTrees-v0.9.0.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases). A first install needs this full ZIP. Use it too when upgrading from v0.6.5 to get the new building textures, colour grades and menu. From v0.7.0 or later the small `TangerineTrees-v0.9.0-update.zip` is enough: it holds the DLL, the changed files of `buildings\`, the menu script and the weather sounds, and goes in the same places. From before v0.7.3, also save [`hud.cs`](https://github.com/shadohT1/TangerineTrees/raw/v0.9.0/config/libs/std.hud/hud.cs) over the one in `config\libs\std.hud\`.
+1. Download `TangerineTrees-v1.0.0.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases). A first install needs this full ZIP. Use it too when upgrading from v0.6.5 to get the new building textures, colour grades and menu. From v0.7.0 or later the small `TangerineTrees-v1.0.0-update.zip` is enough: it holds the DLL, the changed files of `buildings\`, the menu script and the weather sounds, and goes in the same places. From before v0.7.3, also save [`hud.cs`](https://github.com/shadohT1/TangerineTrees/raw/v1.0.0/config/libs/std.hud/hud.cs) over the one in `config\libs\std.hud\`.
 2. With Tribes closed, extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\`, `detail\`, `buildings\` and `luts\`) into your Tribes `plugins\` folder. For the optional menu, copy the ZIP's `config\` contents into the game's `config\` folder. For the new rain and snow sounds, copy the ZIP's `base\sound\` folder into the game's `base\` folder; delete those three files to get the game's own sounds back.
 3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
 
@@ -67,10 +67,10 @@ Tribes 1.40 can sometimes crash while starting, most likely because the stock pl
 
 ### If something is wrong
 
-- **`TangerineTrees::Info();` in the console is an unknown command.** The plugin is not running. `TangerineTrees.dll` must be directly in `plugins\`, and `Tribes.exe` must be the AfterHope 1.41 one: with any other the plugin does nothing. Versions after v0.9.0 then say so in `plugins\TangerineTrees_error.txt`.
-- **The ground or the buildings are as blurry as in the stock game.** Their textures are missing. `plugins\TangerineTrees\` must hold the `textures\`, `detail\` and `buildings\` folders of the full ZIP; the update ZIP has only the building files that changed. Versions after v0.9.0 name the empty folders in the console when the game starts.
+- **`TangerineTrees::Info();` in the console is an unknown command.** The plugin is not running. `TangerineTrees.dll` must be directly in `plugins\`, and `Tribes.exe` must be the AfterHope 1.41 one: with any other the plugin does nothing but say so in `plugins\TangerineTrees_error.txt`.
+- **The ground or the buildings are as blurry as in the stock game.** Their textures are missing. `plugins\TangerineTrees\` must hold the `textures\`, `detail\` and `buildings\` folders of the full ZIP; the update ZIP has only the building files that changed. The console names the empty folders when the game starts.
 - **With the `quality` preset, lamps do not glow or metal does not reflect.** Run `TangerineTrees::SetBloomDebug(1);` in a room with lamps. The view turns black, with the glowing lights in white. If it is black all over, your graphics driver gives the game no alpha channel, and both effects stay off. `TangerineTrees::SetBloomDebug(0);` goes back.
-- **It is slow.** `TangerineTrees::Preset("balanced");`, the default, leaves out the effects that cost a graphics card the most. For an old or built-in one, `TangerineTrees::Preset("fast");` (after v0.9.0) keeps the remastered textures, packed and the largest at half size, and leaves out every effect. To keep part of `quality`, turn them off one by one instead, the most costly first: `TangerineTrees::SetBounce(0);`, `SetAo(0)`, `SetReflect(0)`, `SetFxaa(0)`, `SetSunShadow(0)`. If the game stutters as buildings and players come into view, the card may be short of memory: `TangerineTrees::SetTexturePacking(1);` (after v0.9.0) more than halves what their textures take. On a card with 4 GB or less that is already on.
+- **It is slow.** `TangerineTrees::Preset("balanced");`, the default, leaves out the effects that cost a graphics card the most. For an old or built-in one, `TangerineTrees::Preset("fast");` keeps the remastered textures, packed and the largest at half size, and leaves out every effect. To keep part of `quality`, turn them off one by one instead, the most costly first: `TangerineTrees::SetBounce(0);`, `SetAo(0)`, `SetReflect(0)`, `SetFxaa(0)`, `SetSunShadow(0)`. If the game stutters as buildings and players come into view, the card may be short of memory: `TangerineTrees::SetTexturePacking(1);` more than halves what their textures take. On a card with 4 GB or less that is already on.
 - **Tribes crashes while starting.** See [xLoader](#recommended-xloader) above.
 
 Still stuck? Open an [issue](https://github.com/shadohT1/TangerineTrees/issues) with what `TangerineTrees::Info();` prints.
@@ -85,7 +85,9 @@ Close Tribes and delete everything in `plugins\` whose name starts with `Tangeri
 2. **Keep classic-map geometry unchanged.** Reuses 100% of Tribes 1.40's live `TerrainRenderState` (`*0x00753d1c`) geomorphed vertices, edge subdivision tree, haze values, and terrain transform (`SimTerrain::RenderImage + 0xc4`).
 3. **Instant return to stock.** Starts enabled in `Mode 5` (`balanced` preset) automatically, and returns immediately to untouched stock rendering whenever disabled (`Mode 0` / `TangerineTrees::Disable()`).
 
-## Current status (`v0.9.0`)
+## Current status (`v1.0.0`)
+
+v1.0.0 needs much less memory and less time for each frame. In a simulated evening on a full server, seven maps with 32 computer players fighting, v0.9.0 ran out of memory and crashed at the fifth map; v1.0.0 gets through it with about half of the game's 2 GB to spare. With 32 players in view it reaches up to twice the frame rate, and textures that load while you play cause far fewer hitches. The new `fast` preset is for slow graphics cards, and cards with 4 GB of memory or less get packed textures by themselves. All 40 team armours are remastered now, without the black squares that v0.9.0 had on them, and so are the flags of all eight teams, the Blood Eagle and Diamond Sword doors and the blue monitor. A broken install says what is wrong.
 
 v0.9.0 redraws rain and snow. Nothing falls inside buildings any more, rain wets the ground, floors and roofs and leaves puddles that mirror what is around them, and snow settles. The sound follows what is around you, with new recordings. Window glass now reflects, walls no longer change their look at the point in a base where the game stops drawing terrain, 53 building textures and the `cold_ft` floor are redrawn, and 10 more team armours are remastered, which makes 29 of the 40.
 
