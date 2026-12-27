@@ -2,9 +2,23 @@
 
 OpenGL terrain inspection and remaster plugin for Starsiege: Tribes 1.40 (AfterHope 1.41 `Tribes.exe`, OpenGL only). Companion project to [MarmaladeSkies](https://github.com/shadohT1/MarmaladeSkies).
 
+| Stock | TangerineTrees |
+|---|---|
+| ![A hall inside the Raindance base in stock Tribes](https://shadoht1.github.io/TangerineTrees/img/rpgwater-hall_stock.webp) | ![The same hall with TangerineTrees](https://shadoht1.github.io/TangerineTrees/img/rpgwater-hall_new.webp) |
+
+The [comparison page](https://shadoht1.github.io/TangerineTrees/) has more. Its pictures use the `quality` preset with stronger bloom, light bounce and reflections and a cool colour grade. The plugin starts in the lighter `balanced` preset.
+
+## Requirements
+
+- Tribes 1.40 with the AfterHope 1.41 `Tribes.exe`, in OpenGL mode.
+- 1.4 GB of free disk space for the textures, and as much again for the ZIP until you delete it.
+- A graphics card with OpenGL 3.3. Reflections need OpenGL 4.3. Bloom and reflections also need a driver that gives the game's picture an alpha channel.
+
+So far it has been tested on one graphics card only, an AMD Radeon RX 7800 XT. If you run it on an NVIDIA or Intel card, please [say how it went](https://github.com/shadohT1/TangerineTrees/issues).
+
 ## Install
 
-1. Download `TangerineTrees-v0.9.0.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases). Use the full ZIP when upgrading from v0.6.5 to get the new building textures, colour grades and menu. From v0.7.0 or later the small `TangerineTrees-v0.9.0-update.zip` is enough: it holds the DLL, the changed files of `buildings\`, the menu script and the weather sounds, and goes in the same places. From before v0.7.3, also save [`hud.cs`](https://github.com/shadohT1/TangerineTrees/raw/v0.9.0/config/libs/std.hud/hud.cs) over the one in `config\libs\std.hud\`.
+1. Download `TangerineTrees-v0.9.0.zip` from [Releases](https://github.com/shadohT1/TangerineTrees/releases). A first install needs this full ZIP. Use it too when upgrading from v0.6.5 to get the new building textures, colour grades and menu. From v0.7.0 or later the small `TangerineTrees-v0.9.0-update.zip` is enough: it holds the DLL, the changed files of `buildings\`, the menu script and the weather sounds, and goes in the same places. From before v0.7.3, also save [`hud.cs`](https://github.com/shadohT1/TangerineTrees/raw/v0.9.0/config/libs/std.hud/hud.cs) over the one in `config\libs\std.hud\`.
 2. With Tribes closed, extract `TangerineTrees.dll` and the `TangerineTrees\` folder (`textures\`, `detail\`, `buildings\` and `luts\`) into your Tribes `plugins\` folder. For the optional menu, copy the ZIP's `config\` contents into the game's `config\` folder. For the new rain and snow sounds, copy the ZIP's `base\sound\` folder into the game's `base\` folder; delete those three files to get the game's own sounds back.
 3. Start Tribes 1.40 in OpenGL mode — remastered terrain starts enabled automatically (`Mode 5`, `balanced` preset). Use `TangerineTrees::NextPreset();` to switch presets, `TangerineTrees::Save();` to persist, or `TangerineTrees::Disable();` to return to stock.
 
@@ -49,7 +63,20 @@ The keyboard-only menu also supports **Bloom per effect**. Select it on the Scre
 
 ### Recommended: xLoader
 
-Tribes 1.40 can sometimes crash while starting, most likely because the stock plugin loader (`rasadhlp.dll`) loads plugins on a second thread while the game is still running its own startup scripts. This can happen with or without TangerineTrees. Smokey's [xLoader](https://tr1bes.us/plugins/3) loads plugins on the game's own thread instead, so we recommend it. Follow its readme: it replaces `Tribes.exe` (keep a copy of yours) and needs `rasadhlp.dll` removed. Without xLoader, TangerineTrees still works; if the game crashes while starting, start it again.
+Tribes 1.40 can sometimes crash while starting, most likely because the stock plugin loader (`rasadhlp.dll`) loads plugins on a second thread while the game is still running its own startup scripts. This can happen with or without TangerineTrees: in our test launches with that loader, the game crashed in 21 of 580 with TangerineTrees and in 3 of 280 without. Smokey's [xLoader](https://tr1bes.us/plugins/3) loads plugins on the game's own thread instead, so we recommend it. Follow its readme: it replaces `Tribes.exe` (keep a copy of yours) and needs `rasadhlp.dll` removed. Without xLoader, TangerineTrees still works; if the game crashes while starting, start it again.
+
+### If something is wrong
+
+- **`TangerineTrees::Info();` in the console is an unknown command.** The plugin is not running. `TangerineTrees.dll` must be directly in `plugins\`, and `Tribes.exe` must be the AfterHope 1.41 one: with any other the plugin does nothing. Versions after v0.9.0 then say so in `plugins\TangerineTrees_error.txt`.
+- **The ground or the buildings are as blurry as in the stock game.** Their textures are missing. `plugins\TangerineTrees\` must hold the `textures\`, `detail\` and `buildings\` folders of the full ZIP; the update ZIP has only the building files that changed. Versions after v0.9.0 name the empty folders in the console when the game starts.
+- **With the `quality` preset, lamps do not glow or metal does not reflect.** Run `TangerineTrees::SetBloomDebug(1);` in a room with lamps. The view turns black, with the glowing lights in white. If it is black all over, your graphics driver gives the game no alpha channel, and both effects stay off. `TangerineTrees::SetBloomDebug(0);` goes back.
+- **Tribes crashes while starting.** See [xLoader](#recommended-xloader) above.
+
+Still stuck? Open an [issue](https://github.com/shadohT1/TangerineTrees/issues) with what `TangerineTrees::Info();` prints.
+
+### Uninstall
+
+Close Tribes and delete everything in `plugins\` whose name starts with `TangerineTrees`, `config\Modules\TerrainPicker.acs.cs`, and `rain.ogg`, `rain_indoor.ogg` and `snow.ogg` in `base\sound\`. Leave `config\libs\` in place if you use other scripts, which may need it.
 
 ## Goals & constraints
 
@@ -59,7 +86,7 @@ Tribes 1.40 can sometimes crash while starting, most likely because the stock pl
 
 ## Current status (`v0.9.0`)
 
-v0.9.0 redraws rain and snow. Nothing falls inside buildings any more, rain wets the ground, floors and roofs and leaves puddles that mirror what is around them, and snow settles. The sound follows what is around you, with new recordings. Window glass now reflects, walls no longer change their look at the point in a base where the game stops drawing terrain, 53 building textures and the `cold_ft` floor are redrawn, and the last 10 team armours are remastered.
+v0.9.0 redraws rain and snow. Nothing falls inside buildings any more, rain wets the ground, floors and roofs and leaves puddles that mirror what is around them, and snow settles. The sound follows what is around you, with new recordings. Window glass now reflects, walls no longer change their look at the point in a base where the game stops drawing terrain, 53 building textures and the `cold_ft` floor are redrawn, and 10 more team armours are remastered, which makes 29 of the 40.
 
 v0.8.2 adds remasters for 19 of the armours a server can give its teams (blue, green, orange, purple, Blood Eagle, Children of Phoenix, Diamond Sword and Starwolf); the other team armours stay stock for now. The plugin also uses much less of the 2 GB of memory Tribes can address, and the `metal_ft` floor and `warm_wt` wall are redrawn.
 
@@ -211,6 +238,9 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::SetPicmip(0..9);` | Quake-style minimum mip LOD clamp (`0` = crisp 512px, `4.5` in `picmip`, `9` = flat single-color tiles) |
 | `TangerineTrees::SetSaturation(0..2);` | Terrain albedo saturation (`1.0` = normal, `0.52` in `picmip`, `0.0` = monochrome) |
 | `TangerineTrees::SetShadowLift(0..1);` | Shadow lift & gentle matte terrain fade for high-contrast player/projectile visibility (`0.0` = stock, `0.45` in `picmip`) |
+| `TangerineTrees::SetBuildings(0\|1);` | The remastered textures of `buildings\` on buildings, objects, players and effects; `0` puts the game's own back (default `1`) |
+| `TangerineTrees::SetBuildingRelief(0..4);` | Strength of the relief on the remastered building textures (default `1`, `0` = off) |
+| `TangerineTrees::SetBuildingGlow(0..4);` | Strength of the painted lights' glow on those textures (default `1`, `0` = off) |
 | `TangerineTrees::SetBuildingDetail(1..64);` | Keeps each building detail level to `k` times its stock range, so a base's lighting does not flip as you move or turn near it (`1` = stock, default `6`) |
 | `TangerineTrees::SetBuildingNormals(0\|1);` | Lights the remastered building textures' relief by the map's own sun and the sky, through each wall's facing; `0` lights it from the texture's top left as before (default `1`) |
 | `TangerineTrees::SetBuildingShine(0..4);` | Strength of the sun highlights and sky reflections on the remastered building textures listed in `buildings\materials.csv` (`name,metal,roughness`, each `0..1`) (default `0.2`, `0` = off) |
@@ -219,6 +249,7 @@ Reload textures live in-game at any time with `TangerineTrees::Reload();`.
 | `TangerineTrees::Bench([frames], [label]);` | Profile wall-clock FPS, P50/P95/P99/max frame time, and terrain pass time over `N` frames (default `240`) |
 | `TangerineTrees::Reload();` | Re-scan `textures\` and `detail\` and rebuild GPU arrays live |
 | `TangerineTrees::DumpMaterials();` | Dump live map material usage & physics table to console and `TangerineTrees_materials.txt` |
+| `TangerineTrees::DumpTextures();` | Write every texture the game has loaded to `plugins\TangerineTrees\census\` as TGA files with an `index.csv`, for making new ones |
 | `TangerineTrees::Get(name);` | Return a setting for scripts. Use the setting name in lowercase, such as `hillshadow`, `shapelight`, `shapeskyfill`, `shapespec`, `shaperim`, `sunshafts`, `weather` or `softparticles`. The menu also uses `enabled`, `preset`, `presetname`, `presetcount`, `aniso`, `detail`, `normals`, `lighting`, `occlusion`, `skyblend`, `atmofog`, `mist`, `fxaa`, `sharpen`, `bloom`, `bloomdebug`, `ao`, `aoradius`, `sunshadow`, `aodebug`, `bounce`, `bouncedebug`, `reflect`, `reflectdebug`, `tonecurve`, `grade`, `gradename`, `gradecount`, `gradestrength`, `antitile`, `terraindrop`, `facets`, `edges`, `polygrid`, `picmip`, `saturation`, `shadowlift`, `skyambient`, `worldhaze`, `skyclamp`, `buildings`, `buildingrelief`, `buildingglow`, `buildingshine`, `buildinglamps`, `buildingnormals`, `buildingdetail` and `buildingdebug` |
 | `TangerineTrees::Info();` | Show GL version, active mode/tunables, array status, triangle/LOD counts, and pass timing |
 
@@ -245,8 +276,26 @@ Only custom overrides that differ from the chosen preset are written to the file
 
 ## License
 
-MIT, see [`LICENSE`](LICENSE). Copyright (c) 2026 shadohT1. This covers the source, the tools and everything under `assets/`, including the textures, except the files below.
+MIT, see [`LICENSE`](LICENSE). Copyright (c) 2026 shadohT1. This covers the source, the tools and everything under `assets/`, including the textures, except the parts below.
 
 The weather sounds in `base/sound/` are cut from recordings on [freesound.org](https://freesound.org), all CC0 (public domain): `rain.ogg` from Victormaa (671409), `rain_indoor.ogg` from richwise (584945) and `snow.ogg` from cobratronik (117136).
 
 `assets/buildings/*.ref.png` and `*.ref2.png` are original Starsiege: Tribes textures, kept for recognition and not covered by the MIT licence.
+
+The sharpening shader (`kSharpFS` in `TangerineTrees.cpp`) is adapted from the kernel in `ffx_cas.h` of
+[AMD FidelityFX CAS](https://github.com/GPUOpen-Effects/FidelityFX-CAS), under its MIT licence:
+
+> Copyright (c) 2017-2019 Advanced Micro Devices, Inc. All rights reserved.
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation
+> files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy,
+> modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+> Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+> Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+> WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+> COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+> ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

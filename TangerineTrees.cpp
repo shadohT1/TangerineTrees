@@ -985,6 +985,34 @@ static std::string getPluginSubdir(const char* sub) {
 	return std::string("plugins\\") + sub;
 }
 
+// The picture folders under root that hold no PNG: only the DLL was copied, or the update ZIP went onto a fresh install.
+// The plugin then runs on the game's own textures, which looks like a poor remaster instead of a broken install.
+static std::string emptyPictureFolders(const std::string& root) {
+	std::string empty;
+	for (const char* sub : { "textures", "detail", "buildings" }) {
+		WIN32_FIND_DATAA fd;
+		HANDLE h = FindFirstFileA((root + "\\" + sub + "\\*.png").c_str(), &fd);
+		if (h != INVALID_HANDLE_VALUE) FindClose(h);
+		else empty += (empty.empty() ? "" : ", ") + std::string(sub);
+	}
+	return empty;
+}
+
+// On an unknown exe the console's address cannot be trusted, so the reason goes into a file beside the DLL.
+// Called from DllMain: kernel32 only.
+static void writeWrongExeNote(const std::string& path) {
+	char exe[MAX_PATH] = {};
+	GetModuleFileNameA(NULL, exe, MAX_PATH - 1);
+	const std::string text = std::string("TangerineTrees ") + VERSION +
+		" did not start, because it does not recognise this program:\r\n" + exe +
+		"\r\nIt needs the AfterHope 1.41 Tribes.exe (Tribes 1.40). The game runs as if the plugin were not installed.\r\n";
+	HANDLE f = CreateFileA(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return;
+	DWORD written = 0;
+	WriteFile(f, text.data(), (DWORD)text.size(), &written, NULL);
+	CloseHandle(f);
+}
+
 static std::string getTextureOverrideDir() {
 	return getPluginSubdir("TangerineTrees\\textures");
 }
@@ -13203,6 +13231,10 @@ static void setup() {
 		isReadableMemoryRange((const void*)0x00423c30, 13) && isReadableMemoryRange((const void*)gTexGeneration, 4) &&
 		memcmp((const void*)0x00427050, flushFn, 13) == 0 && memcmp((const void*)0x00423c30, bindFn, 13) == 0;
 	if (!gBldSupported) warn("TangerineTrees: building remaster unavailable on this Tribes.exe.");
+	const std::string root = getPluginSubdir("TangerineTrees"), empty = emptyPictureFolders(root);
+	if (!empty.empty())
+		warn("TangerineTrees: no textures in %s (%s). Extract the TangerineTrees folder of the full ZIP into plugins; the "
+			"update ZIP alone is not enough.", root.c_str(), empty.c_str());
 
 	setVariable("TangerineTrees::Loaded", "True");
 	if (*CONSOLE)
@@ -13252,7 +13284,12 @@ __declspec(naked) static void frameHook() {
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
 	if (reason == DLL_PROCESS_ATTACH) {
 		gDllModule = hModule;
-		if (!isSupportedTribesExe()) return TRUE;
+		const std::string note = getPluginSubdir("TangerineTrees_error.txt");
+		if (!isSupportedTribesExe()) {
+			writeWrongExeNote(note);
+			return TRUE;
+		}
+		DeleteFileA(note.c_str()); // left by an earlier start with the wrong exe
 		InterlockedExchange(&gBootstrap, installHook(ENDFRAME_SLOT, (void*)frameHook, gOldEndFrame));
 	}
 	return TRUE;
